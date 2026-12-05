@@ -150,27 +150,11 @@ fun ActiveAppMonitoringCard(
           applyIncomingFrame(recentItem.activeAppName, recentItem.base64Bitmap, null)
         }
       }
-      cloudSync.sendRemoteCommand(cId, "TAKE_SCREENSHOT", "")
+      // Pro.93: При открытии панели родителя НЕ делаем фоновый снимок экрана (0% лишнего CPU на телефоне ребёнка!).
+      // Запрашиваем только лёгкое текстовое название активного приложения и телеметрию.
       cloudSync.sendRemoteCommand(cId, "QUERY_ACTIVE_APP", "")
       cloudSync.sendRemoteCommand(cId, "REQUEST_POWER_STATS", "")
     } catch (_: Exception) {}
-    launch {
-      // Пока карточка мониторинга открыта у родителя и картинки ещё нет — запрашиваем снимок быстрее (каждые 3.5 сек),
-      // а после получения картинки — в экономном режиме раз в 15 секунд (без включения тяжёлого LIVE-потока 1.4 сек).
-      while (true) {
-        val delayMs = if (cloudThumbBitmap == null) 3_500L else 15_000L
-        kotlinx.coroutines.delay(delayMs)
-        if (!isPollingActive) {
-          try {
-            cloudSync.sendRemoteCommand(cId, "TAKE_SCREENSHOT", "")
-            val polled = cloudSync.pollLatestScreenSnapshot(cId)
-            if (polled != null) {
-              applyIncomingFrame(polled.first, polled.second, polled.third)
-            }
-          } catch (_: Exception) {}
-        }
-      }
-    }
     cloudSync.observeScreenSnapshot(cId).collect { pair ->
       applyIncomingFrame(pair?.first, pair?.second, null)
     }
@@ -374,8 +358,8 @@ fun ActiveAppMonitoringCard(
             .clickable {
               val cId = child?.id ?: return@clickable
               scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                // Pro.93: Кнопка «Обновить ↻» делает ровно 1 снимок БЕЗ включения непрерывного LIVE-потока!
                 cloudSync.sendRemoteCommand(cId, "TAKE_SCREENSHOT", "")
-                cloudSync.sendRemoteCommand(cId, "START_LIVE_STREAM", "")
                 val polled = cloudSync.pollLatestScreenSnapshot(cId)
                 if (polled != null) {
                   pollCount++

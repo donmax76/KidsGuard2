@@ -56,9 +56,11 @@ data class PcEntry(
   val domainsCount: Int = 0,
   val programsCount: Int = 0,
   val ipsCount: Int = 0,
+  val keywordsCount: Int = 0,
   val domains: List<String> = emptyList(),
   val programs: List<String> = emptyList(),
   val ips: List<String> = emptyList(),
+  val keywords: List<String> = emptyList(),
   val todaySec: Int = 0,
   val totalSec: Int = 0
 )
@@ -369,35 +371,41 @@ object PcBlockerClient {
   private fun normalizePcCode(code: String): String =
     code.replace("-", "").replace(" ", "").trim().uppercase()
 
-  /** Принимаем пакет, только если он от нашего ПК: совпал код (pc_id уточняем отдельно). */
-  private fun matchesConfiguredPc(code: String, pcId: String): Boolean {
-    if (code.isNotBlank() && normalizePcCode(code) != normalizePcCode(configuredCode)) {
-      // Пока код не задан пользователем и ПК ещё не опознан — принимаем первый пакет.
-      if (codeExplicitlySet || configuredPcId.isNotBlank()) return false
+  fun getActivePairingCode(): String {
+    loadPersistedPcIdentity()
+    return configuredCode.trim().ifBlank { "101-701" }
+  }
+
+  /**
+   * Строгая изоляция комнат ПК: принимаем пакет ТОЛЬКО если его код совпадает с нашей комнатой
+   * (по умолчанию строго 101-701). Никогда не перехватываем случайные чужие комнаты (например 101-702)
+   * с публичного брокера при первой установке!
+   */
+  internal fun matchesConfiguredPc(code: String, pcId: String): Boolean {
+    loadPersistedPcIdentity()
+    val incomingClean = normalizePcCode(code)
+    val expectedClean = normalizePcCode(configuredCode.ifBlank { "101-701" })
+    if (incomingClean.isNotBlank() && incomingClean != expectedClean) {
+      return false
     }
-    // pc_id расхождение больше НЕ отбрасывает пакет: если код совпал, а pc_id другой —
-    // это тот же ПК после переустановки/смены id; learnPcIdentity обновит id.
     return true
   }
 
   private fun learnPcIdentity(code: String, pcId: String) {
     var changed = false
-    if (code.isNotBlank() && !codeExplicitlySet && normalizePcCode(code) != normalizePcCode(configuredCode)) {
-      // Автоопределение другого ПК по коду — начинаем с чистого состояния.
-      clearPcScopedState("Найден ПК с кодом ${code.trim()}")
-      configuredCode = code.trim()
-      changed = true
+    // НИКОГДА не перезаписываем configuredCode из случайного входящего пакета с публичного брокера!
+    if (code.isNotBlank() && normalizePcCode(code) != normalizePcCode(configuredCode)) {
+      return
     }
     if (pcId.isNotBlank()) {
       if (configuredPcId.isBlank()) {
-        // Опознали конкретный ПК — фиксируем его и больше не слушаем чужие с тем же кодом.
+        // Опознали конкретный ПК в нашей комнате — фиксируем его pc_id.
         configuredPcId = pcId.trim()
         codeExplicitlySet = true
         changed = true
       } else if (configuredPcId != pcId.trim()) {
         // Тот же код, но другой pc_id (ПК переустановлен/пересоздан) — ТИХО обновляем id,
-        // НЕ стирая только что полученное состояние (раньше clearPcScopedState сбрасывал
-        // isOnline=false и lanIp="", из-за чего ПК «мигал» оффлайном).
+        // НЕ стирая только что полученное состояние.
         configuredPcId = pcId.trim()
         changed = true
       }
@@ -587,11 +595,12 @@ object PcBlockerClient {
       clearPcScopedState("Переключение на ПК с кодом $clean")
     }
     configuredCode = clean
-    // Пользователь явно указал код — заново опознаём ПК по этому коду.
+    // Пользователь явно указал код — заново опознаём ПК по этому коду и подписываемся строго на его комнату.
     configuredPcId = ""
     codeExplicitlySet = true
     _state.value = _state.value.copy(pairingCode = clean)
     persistPcIdentity()
+    DirectP2pSocketEngine.resubscribePcRoomTopics(clean)
     requestSync()
   }
 
@@ -1814,36 +1823,139 @@ object PcBlockerClient {
     }
   }
 
-  fun addEntry(name: String, domains: List<String>, programs: List<String>, ips: List<String> = emptyList()) {
+  private fun normalizeProgramToken(raw: String): String {
+    val clean = raw.trim().trim('"', '\'')
+    if (clean.isBlank()) return ""
+    val low = clean.lowercase()
+    return when (low) {
+      "chrome", "google chrome", "хром", "гугл хром" -> "chrome.exe"
+      "edge", "microsoft edge", "эдж" -> "msedge.exe"
+      "yandex", "yandex browser", "яндекс", "яндекс браузер" -> "browser.exe"
+      "firefox", "mozilla", "mozilla firefox", "файрфокс" -> "firefox.exe"
+      "opera", "opera gx", "опера" -> "opera.exe"
+      "brave" -> "brave.exe"
+      "vivaldi" -> "vivaldi.exe"
+      "discord", "дискорд" -> "discord.exe"
+      "steam", "стим" -> "steam.exe"
+      "telegram", "телеграм" -> "telegram.exe"
+      "roblox", "роблокс" -> "robloxplayerbeta.exe"
+      else -> if (!clean.contains('\\') && !clean.contains('/') && !clean.contains('.')) "$clean.exe" else clean
+    }
+  }
+
+  fun addEntry(
+    name: String,
+    domains: List<String>,
+    programs: List<String>,
+    ips: List<String> = emptyList(),
+    keywords: List<String> = emptyList()
+  ) {
     val cleanName = name.trim()
-    if (cleanName.isBlank()) return
+    val normProgs = programs.map { normalizeProgramToken(it) }.filter { it.isNotBlank() }.distinctBy { it.lowercase() }
+    val normDoms = domains.map { it.trim().lowercase() }.filter { it.isNotBlank() }.distinct()
+    val normIps = ips.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+    val normKws = keywords.map { it.trim().lowercase() }.filter { it.length >= 3 }.distinct()
+    if (cleanName.isBlank() || (normDoms.isEmpty() && normProgs.isEmpty() && normIps.isEmpty() && normKws.isEmpty())) return
     val newEntry = PcEntry(
       name = cleanName,
       enabled = true,
       blocked = true,
-      domainsCount = domains.size,
-      programsCount = programs.size,
-      ipsCount = ips.size,
-      domains = domains,
-      programs = programs,
-      ips = ips
+      domainsCount = normDoms.size,
+      programsCount = normProgs.size,
+      ipsCount = normIps.size,
+      keywordsCount = normKws.size,
+      domains = normDoms,
+      programs = normProgs,
+      ips = normIps,
+      keywords = normKws
     )
+    setOptimisticEntry(newEntry)
+    optimisticDeleted.remove(cleanName.lowercase())
     val existing = _state.value.entries.filterNot { it.name.equals(cleanName, ignoreCase = true) }
     _state.value = _state.value.copy(
       entries = existing + newEntry,
-      statusMessage = "Добавлена блокировка на ПК: «$cleanName»"
+      statusMessage = "🔒 Заблокировано на ПК: «$cleanName»"
     )
     val data = JSONObject().apply {
       put("name", cleanName)
       put("enabled", true)
-      put("domains", JSONArray(domains))
-      put("programs", JSONArray(programs))
-      put("ips", JSONArray(ips))
+      put("domains", JSONArray(normDoms))
+      put("programs", JSONArray(normProgs))
+      put("ips", JSONArray(normIps))
+      put("keywords", JSONArray(normKws))
     }
-    scope.launch {
-      sendP2pCommand("/api/add", data)
-      postLanAction("/api/add", data)
+    sendCommandWithRetry("/api/add", data)
+  }
+
+  /** Мгновенно закрывает конкретную открытую вкладку браузера на ПК (без закрытия всего браузера). */
+  fun closeBrowserTab(proc: String = "", title: String = "", keywords: List<String> = emptyList()) {
+    val data = JSONObject().apply {
+      put("proc", proc.trim().lowercase())
+      put("title", title.trim())
+      if (keywords.isNotEmpty()) put("keywords", JSONArray(keywords))
     }
+    _state.value = _state.value.copy(
+      statusMessage = "✕ Закрываем вкладку на ПК…"
+    )
+    dispatchCommand("/api/close_tab", data)
+  }
+
+  /** Закрывает вкладку сейчас и добавляет сайт/заголовок в постоянную блокировку на ПК. */
+  fun blockBrowserTab(title: String, proc: String = "", domain: String = "") {
+    val cleanTitle = title.trim().replace(Regex("^[🌐🎬📺🎮]\\s*"), "").trim()
+    if (cleanTitle.isBlank() && domain.isBlank()) return
+    val ruleLabel = domain.trim().ifBlank { cleanTitle.take(36).trim() }
+    val newEntry = PcEntry(
+      name = ruleLabel,
+      enabled = true,
+      blocked = true,
+      domainsCount = if (domain.isNotBlank()) 1 else 0,
+      keywordsCount = if (cleanTitle.isNotBlank()) 1 else 0,
+      domains = if (domain.isNotBlank()) listOf(domain.trim().lowercase()) else emptyList(),
+      keywords = if (cleanTitle.isNotBlank()) listOf(cleanTitle.take(48).lowercase()) else emptyList()
+    )
+    setOptimisticEntry(newEntry)
+    optimisticDeleted.remove(ruleLabel.lowercase())
+    val existing = _state.value.entries.filterNot { it.name.equals(ruleLabel, ignoreCase = true) }
+    _state.value = _state.value.copy(
+      entries = existing + newEntry,
+      statusMessage = "🚫 Вкладка закрывается и заблокирована навсегда: «$ruleLabel»"
+    )
+    val data = JSONObject().apply {
+      put("title", cleanTitle)
+      put("proc", proc.trim().lowercase())
+      if (domain.isNotBlank()) put("domain", domain.trim().lowercase())
+    }
+    sendCommandWithRetry("/api/block_tab", data)
+  }
+
+  /** Мгновенно закрывает запущенный процесс (.exe) на ПК прямо сейчас (разово). */
+  fun killProgramNow(proc: String) {
+    val norm = normalizeProgramToken(proc)
+    if (norm.isBlank()) return
+    _state.value = _state.value.copy(
+      statusMessage = "✕ Закрываем программу $norm на ПК…"
+    )
+    val data = JSONObject().apply {
+      put("proc", norm)
+      put("programs", JSONArray(listOf(norm)))
+    }
+    dispatchCommand("/api/kill_proc", data)
+  }
+
+  /** Мгновенно закрывает программу (.exe) и запрещает её повторный запуск на ПК. */
+  fun blockProgramNow(proc: String, customName: String = "") {
+    val norm = normalizeProgramToken(proc)
+    if (norm.isBlank()) return
+    val ruleName = customName.trim().ifBlank {
+      norm.substringBeforeLast(".").replaceFirstChar { it.uppercase() }
+    }
+    killProgramNow(norm)
+    addEntry(
+      name = ruleName,
+      domains = emptyList(),
+      programs = listOf(norm)
+    )
   }
 
   fun deleteEntry(name: String) {
@@ -1911,12 +2023,15 @@ object PcBlockerClient {
         val domArr = e.optJSONArray("domains")
         val progArr = e.optJSONArray("programs")
         val ipArr = e.optJSONArray("ips")
+        val kwArr = e.optJSONArray("keywords")
         val domList = mutableListOf<String>()
         val progList = mutableListOf<String>()
         val ipList = mutableListOf<String>()
+        val kwList = mutableListOf<String>()
         if (domArr != null) for (j in 0 until domArr.length()) domList.add(domArr.optString(j))
         if (progArr != null) for (j in 0 until progArr.length()) progList.add(progArr.optString(j))
         if (ipArr != null) for (j in 0 until ipArr.length()) ipList.add(ipArr.optString(j))
+        if (kwArr != null) for (j in 0 until kwArr.length()) kwList.add(kwArr.optString(j))
 
         val todayIso = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
         val rawActDate = msg.optString("activity_date", "").trim()
@@ -1938,9 +2053,11 @@ object PcBlockerClient {
             domainsCount = e.optInt("domains_count", domList.size),
             programsCount = e.optInt("programs_count", progList.size),
             ipsCount = e.optInt("ips_count", ipList.size),
+            keywordsCount = e.optInt("keywords_count", kwList.size),
             domains = domList,
             programs = progList,
             ips = ipList,
+            keywords = kwList,
             todaySec = if (isPacketFromToday) e.optInt("today_sec", 0) else 0,
             totalSec = e.optInt("total_sec", 0)
           )
@@ -2158,20 +2275,28 @@ object PcBlockerClient {
       computerTotalSec = msg.optInt("computer_total_sec", current.computerTotalSec),
       fullLock = fullState,
       entries = if (parsedEntries.isNotEmpty()) {
-        // Optimistic Lock: пока изменение правила не подтверждено, держим локальную
+        // Optimistic Lock: пока изменение/добавление правила не подтверждено, держим локальную
         // версию и не даём старому PC_STATE откатить UI. Удалённые — не возвращаем.
-        parsedEntries
+        val nowMs = System.currentTimeMillis()
+        val mergedParsed = parsedEntries
           .filterNot { e ->
             val exp = optimisticDeleted[e.name.trim().lowercase()] ?: 0L
-            System.currentTimeMillis() < exp
+            nowMs < exp
           }
           .map { parsed ->
             val key = parsed.name.trim().lowercase()
             val opt = optimisticEntries[key]
             val exp = optimisticExpiryMs[key] ?: 0L
-            if (opt != null && System.currentTimeMillis() < exp) opt else parsed
+            if (opt != null && nowMs < exp) opt else parsed
           }
-          .distinctBy { it.name.trim().lowercase() }
+        val existingKeys = mergedParsed.map { it.name.trim().lowercase() }.toSet()
+        val pendingAdded = optimisticEntries.entries
+          .filter { (key, _) ->
+            val exp = optimisticExpiryMs[key] ?: 0L
+            nowMs < exp && key !in existingKeys
+          }
+          .map { it.value }
+        (mergedParsed + pendingAdded).distinctBy { it.name.trim().lowercase() }
       } else {
         current.entries
       },

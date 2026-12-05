@@ -45,8 +45,8 @@ import webbrowser
 from datetime import datetime
 
 APP_NAME = "KidsGuard Родитель"
-APP_VERSION = "1.1.0"
-COMPAT_VERSION = "3.3.35 Pro.80"
+APP_VERSION = "1.2.0"
+COMPAT_VERSION = "3.3.35 Pro.81"
 
 TOPIC_V34 = "kidsguard/eb6ecfcf/v34_p2p"
 TOPIC_V33 = "kidsguard/eb6ecfcf/v33_p2p"
@@ -78,7 +78,7 @@ DB_FILE = os.path.join(DATA_DIR, "history.db")
 
 DEFAULT_CONFIG = {
     "parent_name": "Родитель",
-    "phone_pairing_code": "838-597",
+    "phone_pairing_code": "",
     "pc_pairing_code": "101-701",
     "pc_lan_ip": "",
     "pc_lan_port": 8765,
@@ -1005,14 +1005,18 @@ class ParentSyncEngine:
 
         # --- PC_STATE ---
         if mtype == "PC_STATE" or "/pc_state/" in topic:
-            if want_pc_code and code and code.replace("-", "") != want_pc_code.replace("-", ""):
+            topic_room = topic.rsplit("/", 1)[-1].strip() if "/pc_state/" in topic else ""
+            eff_code = code or topic_room
+            if want_pc_code and eff_code and eff_code.replace("-", "") != want_pc_code.replace("-", ""):
                 return
             self._ingest_pc_state(msg, now_ms)
             return
 
         # --- PC_SCREEN ---
         if mtype == "PC_SCREEN" or "/pc_screen/" in topic:
-            if want_pc_code and code and code.replace("-", "") != want_pc_code.replace("-", ""):
+            topic_room = topic.rsplit("/", 1)[-1].strip() if "/pc_screen/" in topic else ""
+            eff_code = code or topic_room
+            if want_pc_code and eff_code and eff_code.replace("-", "") != want_pc_code.replace("-", ""):
                 return
             b64 = str(msg.get("screen_b64") or msg.get("b64") or "")
             if b64:
@@ -1556,20 +1560,25 @@ class ParentSyncEngine:
                 self.pc_chat_tray_override_until = time.time() + 10.0
                 if isinstance(self.pc_state, dict):
                     self.pc_state["chat_tray_enabled"] = val
-            elif action == "/api/full_lock" and isinstance(self.pc_state, dict):
+            elif action in ("/api/full_lock", "/api/fulllock") and isinstance(self.pc_state, dict):
                 fl = self.pc_state.setdefault("full", {})
-                if "lock_now" in data_obj:
+                if "now" in data_obj:
+                    fl["now"] = bool(data_obj["now"])
+                    fl["blocked"] = bool(data_obj["now"])
+                elif "lock_now" in data_obj:
                     fl["now"] = bool(data_obj["lock_now"])
                     fl["blocked"] = bool(data_obj["lock_now"])
             elif action == "/api/toggle" and isinstance(self.pc_state, dict):
                 rname = data_obj.get("name")
                 for ent in self.pc_state.get("entries", []):
                     if ent.get("name") == rname:
-                        ent["enabled"] = not ent.get("enabled", False)
-                        ent["blocked"] = ent["enabled"]
+                        new_val = bool(data_obj["enabled"]) if "enabled" in data_obj else (not ent.get("enabled", False))
+                        ent["enabled"] = new_val
+                        ent["blocked"] = new_val
 
         # 1. Try direct LAN HTTP first (fast, local Wi-Fi)
         lan_res = None
+        lan_err = ""
         if self.pc_lan_online and action not in ("/api/sync",):
             lan_res = self._pc_lan_request(action, method="POST", data_obj=data_obj, timeout=2.5)
             if isinstance(lan_res, dict) and action == "/api/screen" and lan_res.get("screen_b64"):
@@ -1577,9 +1586,16 @@ class ParentSyncEngine:
                     self.pc_screen_b64 = lan_res["screen_b64"]
                     self.pc_screen_fmt = lan_res.get("fmt", "image/jpeg")
                     self.pc_screen_ts = now_ms
+            elif isinstance(lan_res, dict) and lan_res.get("ok") is False:
+                lan_err = str(lan_res.get("error") or "Ошибка выполнения на ПК")
 
-        # 2. Always also publish over P2P/VPS if LAN didn't confirm (or for sync/chat/config)
-        if not lan_res or action in ("/api/sync", "/api/stream_start", "/api/stream_stop", "/api/chat/send", "/api/chat/config"):
+        # 2. Always also publish over P2P/VPS for critical mutations or if LAN didn't confirm
+        if not lan_res or action in (
+            "/api/sync", "/api/stream_start", "/api/stream_stop",
+            "/api/chat/send", "/api/chat/config",
+            "/api/add", "/api/toggle", "/api/delete", "/api/fulllock", "/api/full_lock",
+            "/api/fulllock_schedule", "/api/close_tab", "/api/block_tab", "/api/kill_proc"
+        ):
             pkt = {
                 "type": "PC_CMD",
                 "pairing_code": code,
@@ -1592,6 +1608,8 @@ class ParentSyncEngine:
             for root in (TOPIC_V33, TOPIC_V34):
                 self.publish_all(f"{root}/pc_cmd/{code}", pkt, retain=False)
 
+        if lan_err:
+            return {"ok": False, "error": lan_err, "lan": True}
         return {"ok": True, "lan": bool(lan_res)}
 
     def send_phone_cmd(self, child_id, command, payload="", extra=None):
@@ -1599,7 +1617,7 @@ class ParentSyncEngine:
         now_ms = int(time.time() * 1000)
         cfg = self.get_config()
         cid = int(child_id or 8)
-        pcode = str(extra.get("pairingCode") or cfg.get("phone_pairing_code") or "838-597").strip()
+        pcode = str(extra.get("pairingCode") or cfg.get("phone_pairing_code") or "").strip()
         alias_ids = sorted(set([cid] + list(extra.get("aliasIds") or [])))
         if not alias_ids:
             alias_ids = [cid]
@@ -1705,7 +1723,7 @@ class ParentSyncEngine:
 
         if tgt in ("PHONE", "BOTH"):
             cid = int(child_id or 8)
-            pcode = str(pairing_code or cfg.get("phone_pairing_code") or "838-597").strip()
+            pcode = str(pairing_code or cfg.get("phone_pairing_code") or "").strip()
             aids = sorted(set([cid] + list(alias_ids or [])))
             mid = f"win_ph_{now_ms}"
             pkt = {
@@ -1860,7 +1878,7 @@ class ParentSyncEngine:
             "pinEnabled": bool(cfg.get("pin_enabled", True)),
             "configPublic": {
                 "parent_name": cfg.get("parent_name", "Родитель"),
-                "phone_pairing_code": cfg.get("phone_pairing_code", "838-597"),
+                "phone_pairing_code": cfg.get("phone_pairing_code", ""),
                 "pc_pairing_code": cfg.get("pc_pairing_code", "101-701"),
                 "pc_lan_ip": cfg.get("pc_lan_ip", ""),
                 "pc_lan_port": cfg.get("pc_lan_port", 8765),
@@ -2548,8 +2566,38 @@ PARENT_UI_HTML = r"""<!DOCTYPE html>
 
     async function sendPcCmd(action, data = {}, silent = false) {
       const res = await api("/api/pc/cmd", "POST", { action, data });
-      if (!silent) toast(res.ok ? "Команда отправлена на ПК" : "Ошибка отправки на ПК");
+      if (!silent) {
+        if (res.ok) toast("Команда отправлена на ПК");
+        else toast(res.error || "Ошибка отправки на ПК");
+      }
       setTimeout(pollState, 600);
+    }
+
+    const PC_BROWSERS = new Set(["chrome.exe","msedge.exe","firefox.exe","brave.exe","opera.exe","vivaldi.exe","browser.exe","yandex.exe","waterfox.exe"]);
+
+    async function closePcTab(proc, title) {
+      await sendPcCmd("/api/close_tab", { proc: proc || "", title: title || "" }, true);
+      toast("Команда закрыть вкладку отправлена на ПК");
+    }
+
+    async function blockPcTab(proc, title) {
+      await sendPcCmd("/api/block_tab", { proc: proc || "", title: title || "" }, true);
+      toast("Вкладка закрывается и добавлена в постоянный блок");
+    }
+
+    async function killPcProc(proc) {
+      await sendPcCmd("/api/kill_proc", { proc: proc || "" }, true);
+      toast("Закрываем программу " + proc + " на ПК");
+    }
+
+    async function blockPcProc(proc) {
+      const clean = String(proc || "").trim();
+      if (!clean) return;
+      const base = clean.replace(/\.exe$/i, "");
+      const title = base.charAt(0).toUpperCase() + base.slice(1);
+      await sendPcCmd("/api/kill_proc", { proc: clean }, true);
+      await sendPcCmd("/api/add", { name: title, domains: [], programs: [clean], ips: [], enabled: true }, true);
+      toast("Программа " + clean + " закрыта и заблокирована навсегда");
     }
 
     async function togglePcStream() {
@@ -2606,10 +2654,10 @@ PARENT_UI_HTML = r"""<!DOCTYPE html>
     async function addPcRule() {
       const name = document.getElementById("pc-rule-name").value.trim();
       const domains = document.getElementById("pc-rule-domains").value.split(/[\s,;]+/).map(s => s.trim()).filter(Boolean);
-      const programs = document.getElementById("pc-rule-progs").value.split(/[\s,;]+/).map(s => s.trim()).filter(Boolean);
+      const programs = document.getElementById("pc-rule-progs").value.split(/[\r\n,;]+/).map(s => s.trim()).filter(Boolean);
       const daily = parseInt(document.getElementById("pc-rule-daily").value || "0", 10) || 0;
       if (!name) { toast("Укажите название правила"); return; }
-      await sendPcCmd("/api/add", { name, domains, programs, daily, from: "", to: "" });
+      await sendPcCmd("/api/add", { name, domains, programs, daily, from: "", to: "", enabled: true });
       document.getElementById("pc-rule-name").value = "";
       document.getElementById("pc-rule-domains").value = "";
       document.getElementById("pc-rule-progs").value = "";
@@ -2621,7 +2669,7 @@ PARENT_UI_HTML = r"""<!DOCTYPE html>
       const from = document.getElementById("pc-lock-from").value.trim();
       const to = document.getElementById("pc-lock-to").value.trim();
       const acc = document.getElementById("pc-lock-acc").value.trim();
-      await sendPcCmd("/api/full_lock", { daily, from, to, child_account: acc });
+      await sendPcCmd("/api/fulllock_schedule", { daily, from, to, child_account: acc });
     }
 
     async function addPhoneRule() {
@@ -2687,7 +2735,7 @@ PARENT_UI_HTML = r"""<!DOCTYPE html>
     async function saveSettingsForm() {
       const patch = {
         parent_name: document.getElementById("cfg-parent-name").value.trim() || "Родитель",
-        phone_pairing_code: document.getElementById("cfg-phone-code").value.trim() || "838-597",
+        phone_pairing_code: document.getElementById("cfg-phone-code").value.trim(),
         pc_pairing_code: document.getElementById("cfg-pc-code").value.trim() || "101-701",
         pc_lan_ip: document.getElementById("cfg-pc-ip").value.trim(),
         pc_lan_port: parseInt(document.getElementById("cfg-pc-port").value || "8765", 10) || 8765,
@@ -2845,7 +2893,7 @@ PARENT_UI_HTML = r"""<!DOCTYPE html>
             </div>
           </div>
           <div class="row-actions">
-            <button class="btn btn-sm ${pcLocked ? "btn-success" : "btn-danger"}" onclick="sendPcCmd('/api/full_lock', { lock_now: ${!pcLocked} })">
+            <button class="btn btn-sm ${pcLocked ? "btn-success" : "btn-danger"}" onclick="sendPcCmd('/api/fulllock', { now: ${!pcLocked}, lock_now: ${!pcLocked} })">
               ${pcLocked ? "Разблокировать ПК" : "Заблокировать ПК"}
             </button>
             <button class="btn btn-sm" onclick="sendPcCmd('/api/screen', {})">Снимок экрана ПК</button>
@@ -3143,7 +3191,7 @@ PARENT_UI_HTML = r"""<!DOCTYPE html>
                   <span class="${locked ? "status-err" : "status-ok"}">${locked ? "ПК заблокирован" : "ПК открыт"}</span>
                 </div>
               </div>
-              <button class="btn btn-sm ${locked ? "btn-success" : "btn-danger"}" onclick="sendPcCmd('/api/full_lock', { lock_now: ${!locked} })">
+              <button class="btn btn-sm ${locked ? "btn-success" : "btn-danger"}" onclick="sendPcCmd('/api/fulllock', { now: ${!locked}, lock_now: ${!locked} })">
                 ${locked ? "Разблокировать ПК" : "Заблокировать ПК"}
               </button>
             </div>
@@ -3195,14 +3243,67 @@ PARENT_UI_HTML = r"""<!DOCTYPE html>
           </div>
         </div>
 
+        ${pc.auth_error ? `
+          <div class="panel" style="border-color:var(--danger); background:rgba(244,63,94,0.08);">
+            <div class="panel-title" style="color:var(--danger);">Требуется пароль панели ПК</div>
+            <div style="font-size:13px; color:var(--text);">${esc(pc.auth_error)}</div>
+            <div class="row-actions" style="margin-top:8px;">
+              <button class="btn btn-sm btn-primary" onclick="switchTab('settings')">Открыть настройки пароля ПК</button>
+            </div>
+          </div>
+        ` : ""}
+
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <div class="panel-title">Сейчас открыто на ПК (мгновенное управление вкладками и программами)</div>
+              <div class="meta-line"><span>Можно закрыть конкретную вкладку браузера, заблокировать сайт навсегда или мгновенно закрыть и запретить всю программу</span></div>
+            </div>
+            <button class="btn btn-sm" onclick="sendPcCmd('/api/sync', {})">Обновить</button>
+          </div>
+          ${(pc.active_windows && pc.active_windows.length) ? `
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Пользователь</th><th>Программа</th><th>Открытая вкладка / окно</th><th class="num-col">Действия</th></tr></thead>
+                <tbody>
+                  ${pc.active_windows.map(w => {
+                    const pLow = String(w.proc || "").toLowerCase();
+                    const isBr = PC_BROWSERS.has(pLow);
+                    const jsProc = JSON.stringify(String(w.proc || ""));
+                    const jsTitle = JSON.stringify(String(w.title || ""));
+                    return `
+                      <tr>
+                        <td style="color:var(--text-muted); white-space:nowrap;">${esc(w.user || "—")}</td>
+                        <td class="mono" style="font-weight:600; white-space:nowrap;">${esc(w.proc || "—")}</td>
+                        <td>${esc(w.title || "Рабочий стол Windows")}</td>
+                        <td class="num-col" style="white-space:nowrap;">
+                          <div style="display:inline-flex; gap:6px; flex-wrap:wrap; justify-content:flex-end;">
+                            ${isBr ? `
+                              <button class="btn btn-sm" onclick='closePcTab(${jsProc}, ${jsTitle})'>Закрыть вкладку</button>
+                              <button class="btn btn-sm btn-danger" onclick='blockPcTab(${jsProc}, ${jsTitle})'>Заблок. сайт</button>
+                            ` : `
+                              <button class="btn btn-sm" onclick='killPcProc(${jsProc})'>Закрыть</button>
+                            `}
+                            <button class="btn btn-sm btn-danger" onclick='blockPcProc(${jsProc})'>Блок. программу</button>
+                          </div>
+                        </td>
+                      </tr>
+                    `;
+                  }).join("")}
+                </tbody>
+              </table>
+            </div>
+          ` : `<div style="color:var(--text-muted); font-size:13px;">Активных окон сейчас не зафиксировано (или ПК не в сети).</div>`}
+        </div>
+
         <div class="panel">
           <div class="panel-head">
             <div class="panel-title">Правила блокировки сайтов и программ на ПК</div>
           </div>
           <div class="grid-4">
-            <input id="pc-rule-name" class="text-input" placeholder="Название (например Roblox)" />
+            <input id="pc-rule-name" class="text-input" placeholder="Название (например Chrome или Roblox)" />
             <input id="pc-rule-domains" class="text-input mono" placeholder="Домены через запятую" />
-            <input id="pc-rule-progs" class="text-input mono" placeholder="Программы (.exe) через запятую" />
+            <input id="pc-rule-progs" class="text-input mono" placeholder="Программы (chrome.exe и др.)" />
             <div style="display:flex; gap:8px;">
               <input id="pc-rule-daily" type="number" class="text-input mono" placeholder="Лимит мин" style="width:110px;" />
               <button class="btn btn-sm btn-primary" onclick="addPcRule()" style="flex:1;">Добавить</button>
@@ -3211,11 +3312,12 @@ PARENT_UI_HTML = r"""<!DOCTYPE html>
           ${entries.length ? `
             <div class="table-wrap">
               <table>
-                <thead><tr><th>Правило</th><th>Домены / программы</th><th class="num-col">Сегодня</th><th>Статус</th><th class="num-col">Управление</th></tr></thead>
+                <thead><tr><th>Правило</th><th>Домены / программы / вкладки</th><th class="num-col">Сегодня</th><th>Статус</th><th class="num-col">Управление</th></tr></thead>
                 <tbody>
                   ${entries.map(e => {
                     const isOn = !!(e.enabled || e.blocked);
-                    const detail = [...(e.domains || []).slice(0, 3), ...(e.programs || []).slice(0, 2)].join(", ");
+                    const detail = [...(e.domains || []).slice(0, 3), ...(e.programs || []).slice(0, 2), ...(e.keywords || []).slice(0, 2).map(k => "«" + k + "»")].join(", ");
+                    const jsName = JSON.stringify(String(e.name || ""));
                     return `
                       <tr>
                         <td style="font-weight:600;">${esc(e.name)}</td>
@@ -3224,8 +3326,8 @@ PARENT_UI_HTML = r"""<!DOCTYPE html>
                         <td><span class="${isOn ? "status-err" : "status-ok"}">${isOn ? "Заблокировано" : "Разрешено"}</span></td>
                         <td class="num-col">
                           <div style="display:inline-flex; gap:6px;">
-                            <button class="btn btn-sm ${isOn ? "btn-success" : "btn-danger"}" onclick="sendPcCmd('/api/toggle', { name: '${esc(e.name)}' })">${isOn ? "Разрешить" : "Заблокировать"}</button>
-                            <button class="btn btn-sm" onclick="sendPcCmd('/api/delete', { name: '${esc(e.name)}' })">Удалить</button>
+                            <button class="btn btn-sm ${isOn ? "btn-success" : "btn-danger"}" onclick='sendPcCmd("/api/toggle", { name: ${jsName}, enabled: ${!isOn} })'>${isOn ? "Разрешить" : "Заблокировать"}</button>
+                            <button class="btn btn-sm" onclick='sendPcCmd("/api/delete", { name: ${jsName} })'>Удалить</button>
                           </div>
                         </td>
                       </tr>
@@ -3243,15 +3345,19 @@ PARENT_UI_HTML = r"""<!DOCTYPE html>
             ${allProcs.length ? `
               <div class="table-wrap">
                 <table>
-                  <thead><tr><th>Пользователь</th><th>Программа</th><th class="num-col">Время</th></tr></thead>
+                  <thead><tr><th>Пользователь</th><th>Программа</th><th class="num-col">Время</th><th class="num-col">Блок</th></tr></thead>
                   <tbody>
-                    ${allProcs.slice(0, 20).map(p => `
-                      <tr>
-                        <td style="color:var(--text-muted);">${esc(p.user)}</td>
-                        <td class="mono" style="font-weight:500;">${esc(p.label)}</td>
-                        <td class="num-col">${fmtDur(p.sec)}</td>
-                      </tr>
-                    `).join("")}
+                    ${allProcs.slice(0, 20).map(p => {
+                      const jsProc = JSON.stringify(String(p.label || ""));
+                      return `
+                        <tr>
+                          <td style="color:var(--text-muted);">${esc(p.user)}</td>
+                          <td class="mono" style="font-weight:500;">${esc(p.label)}</td>
+                          <td class="num-col">${fmtDur(p.sec)}</td>
+                          <td class="num-col"><button class="btn btn-sm btn-danger" onclick='blockPcProc(${jsProc})'>В блок</button></td>
+                        </tr>
+                      `;
+                    }).join("")}
                   </tbody>
                 </table>
               </div>
@@ -3266,15 +3372,25 @@ PARENT_UI_HTML = r"""<!DOCTYPE html>
             ${allTitles.length ? `
               <div class="table-wrap">
                 <table>
-                  <thead><tr><th>Пользователь</th><th>Заголовок окна / страницы</th><th class="num-col">Суммарно</th></tr></thead>
+                  <thead><tr><th>Пользователь</th><th>Заголовок окна / страницы</th><th class="num-col">Время</th><th class="num-col">Управление</th></tr></thead>
                   <tbody>
-                    ${(ui.pcShowAllTitles ? allTitles : allTitles.slice(0, 12)).map(t => `
-                      <tr>
-                        <td style="color:var(--text-muted); white-space:nowrap;">${esc(t.user)}</td>
-                        <td>${esc(t.label)}</td>
-                        <td class="num-col">${fmtDur(t.sec)}</td>
-                      </tr>
-                    `).join("")}
+                    ${(ui.pcShowAllTitles ? allTitles : allTitles.slice(0, 12)).map(t => {
+                      const cleanLbl = String(t.label || "").replace(/^Сайт:\s*/i, "");
+                      const jsTitle = JSON.stringify(cleanLbl);
+                      return `
+                        <tr>
+                          <td style="color:var(--text-muted); white-space:nowrap;">${esc(t.user)}</td>
+                          <td>${esc(t.label)}</td>
+                          <td class="num-col">${fmtDur(t.sec)}</td>
+                          <td class="num-col" style="white-space:nowrap;">
+                            <div style="display:inline-flex; gap:4px;">
+                              <button class="btn btn-sm" onclick='closePcTab("", ${jsTitle})' title="Закрыть вкладку сейчас">✕</button>
+                              <button class="btn btn-sm btn-danger" onclick='blockPcTab("", ${jsTitle})'>В блок</button>
+                            </div>
+                          </td>
+                        </tr>
+                      `;
+                    }).join("")}
                   </tbody>
                 </table>
               </div>
@@ -3508,7 +3624,7 @@ PARENT_UI_HTML = r"""<!DOCTYPE html>
             <div class="grid-2">
               <div>
                 <label class="field-label">Код привязки телефона</label>
-                <input id="cfg-phone-code" class="text-input mono" value="${esc(c.phone_pairing_code || "838-597")}" />
+                <input id="cfg-phone-code" class="text-input mono" placeholder="Введите код ребёнка" value="${esc(c.phone_pairing_code || "")}" />
               </div>
               <div>
                 <label class="field-label">Код привязки ПК</label>

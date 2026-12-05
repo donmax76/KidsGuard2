@@ -27,6 +27,17 @@ object DeviceSecurityPermissionHelper {
   @Volatile
   var autoConfirmUpdatesViaAccessibility: Boolean = false
 
+  /**
+   * Помечает запуск системного экрана настройки прав из KidsGuard и выдаёт временный
+   * 3-минутный пропуск для защиты Настроек, чтобы родителя не выкидывало в цикл PIN-кода.
+   */
+  fun prepareSystemSettingsSetup(durationMs: Long = 3L * 60_000L) {
+    isSettingUpPermissions = true
+    try {
+      com.example.service.KidsGuardAccessibilityService.grantSettingsGuardPass(durationMs)
+    } catch (_: Exception) {}
+  }
+
   fun hasLocationPermission(context: Context): Boolean {
     val fine = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
     val coarse = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
@@ -43,7 +54,7 @@ object DeviceSecurityPermissionHelper {
   }
 
   fun openAppLocationSettings(context: Context) {
-    isSettingUpPermissions = true
+    prepareSystemSettingsSetup()
     try {
       val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
         data = Uri.parse("package:${context.packageName}")
@@ -84,21 +95,52 @@ object DeviceSecurityPermissionHelper {
     return autoConfirmUpdatesViaAccessibility
   }
 
+  private val processStartedAtMs: Long = System.currentTimeMillis()
+
+  fun isAccessibilityServiceDeadOrUnbound(context: Context): Boolean {
+    if (com.example.service.KidsGuardAccessibilityService.instance != null) return false
+    return isAccessibilityServiceInSecureSettings(context)
+  }
+
+  private fun isAccessibilityServiceInSecureSettings(context: Context): Boolean {
+    return try {
+      val expectedServiceName = "${context.packageName}/com.example.service.KidsGuardAccessibilityService"
+      val expectedShortName = "${context.packageName}/.service.KidsGuardAccessibilityService"
+      val enabledServices = Settings.Secure.getString(
+        context.contentResolver,
+        Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+      ) ?: return false
+      enabledServices.contains(expectedServiceName) ||
+        enabledServices.contains(expectedShortName) ||
+        enabledServices.contains("KidsGuardAccessibilityService")
+    } catch (_: Exception) {
+      false
+    }
+  }
+
   fun collectChildPermissionsStatusJson(context: Context): org.json.JSONObject {
-    val a11y = isAccessibilityServiceEnabled(context)
+    val a11yLive = com.example.service.KidsGuardAccessibilityService.instance != null
+    val a11ySetting = isAccessibilityServiceInSecureSettings(context)
+    // Честная проверка: если прошло >15с с момента старта процесса, а MIUI отвязала Accessibility (instance == null),
+    // сообщаем родителю a11y=false, чтобы не показывать ложную зелёную галочку при сбое службы!
+    val withinStartupGrace = (System.currentTimeMillis() - processStartedAtMs) < 15_000L
+    val a11y = a11yLive || (a11ySetting && withinStartupGrace)
+    val a11yStuckInSystem = a11ySetting && !a11yLive
     val gps = hasLocationPermission(context)
     val installUpdates = isAutoUpdatePermissionActive(context)
     val liveStream = ScreenShotManager.isLiveStreamEnabled(context) || ScreenShotManager.isLiveCaptureReady()
     val usageStats = hasUsageStatsPermission(context)
     val overlay = isOverlayPermissionGranted(context)
     val deviceAdmin = isDeviceAdminActive(context)
-    val batteryOpt = isBatteryOptimizationIgnored(context)
+    val batteryOpt = isBatteryOptimizationEffectivelyGranted(context)
 
     val list = listOf(a11y, gps, installUpdates, liveStream, usageStats, overlay, deviceAdmin, batteryOpt)
     val grantedCount = list.count { it }
 
     return org.json.JSONObject().apply {
       put("a11y", a11y)
+      put("a11yStuckInSystem", a11yStuckInSystem)
+      put("isXiaomi", isXiaomiDevice())
       put("gps", gps)
       put("installUpdates", installUpdates)
       put("liveStream", liveStream)
@@ -113,7 +155,7 @@ object DeviceSecurityPermissionHelper {
   }
 
   fun requestInstallUnknownAppsPermission(context: Context) {
-    isSettingUpPermissions = true
+    prepareSystemSettingsSetup()
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
       try {
         val intent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
@@ -146,7 +188,7 @@ object DeviceSecurityPermissionHelper {
   }
 
   fun requestDeviceAdmin(context: Context) {
-    isSettingUpPermissions = true
+    prepareSystemSettingsSetup()
     val component = ComponentName(context, KidsGuardDeviceAdminReceiver::class.java)
 
     try {
@@ -191,7 +233,7 @@ object DeviceSecurityPermissionHelper {
   }
 
   fun requestOverlayPermission(context: Context) {
-    isSettingUpPermissions = true
+    prepareSystemSettingsSetup()
     try {
       val intent = Intent(
         Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
@@ -219,6 +261,7 @@ object DeviceSecurityPermissionHelper {
       val currentlyEnabled = forceEnabled ?: isAccessibilityServiceEnabled(context)
       if (currentlyEnabled) {
         context.applicationContext
+          .createDeviceProtectedStorageContext()
           .getSharedPreferences(A11Y_PREFS_NAME, Context.MODE_PRIVATE)
           .edit()
           .putBoolean(KEY_WAS_A11Y_ENABLED, true)
@@ -233,6 +276,7 @@ object DeviceSecurityPermissionHelper {
   fun wasAccessibilityEnabledBeforeOta(context: Context): Boolean {
     return try {
       context.applicationContext
+        .createDeviceProtectedStorageContext()
         .getSharedPreferences(A11Y_PREFS_NAME, Context.MODE_PRIVATE)
         .getBoolean(KEY_WAS_A11Y_ENABLED, false)
     } catch (_: Exception) {
@@ -346,7 +390,7 @@ object DeviceSecurityPermissionHelper {
   }
 
   fun requestAccessibilityPermission(context: Context) {
-    isSettingUpPermissions = true
+    prepareSystemSettingsSetup()
     try {
       val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
         if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -370,17 +414,60 @@ object DeviceSecurityPermissionHelper {
     }
   }
 
+  /**
+   * Чистая функция проверки статуса фоновой работы батареи (для Xiaomi и стандартного Android).
+   * На Xiaomi MIUI/HyperOS PowerKeeper («Контроль активности» → «Нет ограничений») часто хранится
+   * отдельно от системного флага AOSP Doze (PowerManager.isIgnoringBatteryOptimizations).
+   */
+  fun resolveBatteryOptimizationStatus(
+    aospIgnoringDoze: Boolean,
+    isXiaomi: Boolean,
+    xiaomiUserConfirmedNoRestrictions: Boolean
+  ): Boolean {
+    return aospIgnoringDoze || (isXiaomi && xiaomiUserConfirmedNoRestrictions)
+  }
+
+  fun isBatteryOptimizationEffectivelyGranted(context: Context): Boolean {
+    val aosp = isBatteryOptimizationIgnored(context)
+    if (aosp) return true
+    if (!isXiaomiDevice()) return false
+    val confirmed = BootPrefs.isXiaomiBatteryNoRestrictionsVisited(context) ||
+      BootPrefs.isMiuiStepDone(context, "battery")
+    return resolveBatteryOptimizationStatus(
+      aospIgnoringDoze = false,
+      isXiaomi = true,
+      xiaomiUserConfirmedNoRestrictions = confirmed
+    )
+  }
+
   fun requestIgnoreBatteryOptimization(context: Context) {
-    isSettingUpPermissions = true
+    prepareSystemSettingsSetup()
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+      // Если системное исключение Doze уже выдано на Xiaomi — сразу открываем «Контроль активности» MIUI в 1 нажатие
+      if (isBatteryOptimizationIgnored(context) && isXiaomiDevice()) {
+        openXiaomiBatteryNoRestrictionsSettings(context)
+        return
+      }
       try {
         val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
           data = Uri.parse("package:${context.packageName}")
           if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         context.startActivity(intent)
+        if (isXiaomiDevice()) {
+          Toast.makeText(
+            context,
+            "Выберите верхний пункт «Нет ограничений» (если открылся Контроль активности Xiaomi) или «Разрешить»!",
+            Toast.LENGTH_LONG
+          ).show()
+        }
         return
       } catch (_: Exception) {}
+
+      if (isXiaomiDevice()) {
+        openXiaomiBatteryNoRestrictionsSettings(context)
+        return
+      }
 
       try {
         val listIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
@@ -416,7 +503,7 @@ object DeviceSecurityPermissionHelper {
   }
 
   fun requestUsageStatsPermission(context: Context) {
-    isSettingUpPermissions = true
+    prepareSystemSettingsSetup()
     try {
       val intent = Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
         data = Uri.parse("package:${context.packageName}")
@@ -438,7 +525,7 @@ object DeviceSecurityPermissionHelper {
    * the top-right 3 dots (⋮) -> "Разрешить ограниченные настройки" (Allow restricted settings).
    */
   fun openAppInfoForRestrictedSettings(context: Context) {
-    isSettingUpPermissions = true
+    prepareSystemSettingsSetup()
     try {
       val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
         data = Uri.parse("package:${context.packageName}")
@@ -460,7 +547,7 @@ object DeviceSecurityPermissionHelper {
    * on Samsung One UI 6.0 / 6.1 / 7.0.
    */
   fun openSamsungAutoBlockerSettings(context: Context) {
-    isSettingUpPermissions = true
+    prepareSystemSettingsSetup()
     try {
       val intent = Intent(Settings.ACTION_SECURITY_SETTINGS).apply {
         if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -495,5 +582,103 @@ object DeviceSecurityPermissionHelper {
       }
     } catch (_: Exception) {
     }
+  }
+
+  /** Определяет устройства Xiaomi / Redmi / POCO (MIUI / HyperOS). */
+  fun isXiaomiDevice(): Boolean {
+    val man = Build.MANUFACTURER.orEmpty().lowercase()
+    val brand = Build.BRAND.orEmpty().lowercase()
+    if (man.contains("xiaomi") || man.contains("redmi") || man.contains("poco") || man.contains("blackshark") ||
+        brand.contains("xiaomi") || brand.contains("redmi") || brand.contains("poco")) {
+      return true
+    }
+    return try {
+      val cls = Class.forName("android.os.SystemProperties")
+      val get = cls.getMethod("get", String::class.java)
+      val miuiVer = (get.invoke(null, "ro.miui.ui.version.name") as? String).orEmpty()
+      val hyperOsVer = (get.invoke(null, "ro.mi.os.version.name") as? String).orEmpty()
+      miuiVer.isNotBlank() || hyperOsVer.isNotBlank()
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  /** Шаг 1 Xiaomi/MIUI: открывает «Автозапуск в фоне» (без него MIUI не запускает приложение после разряда до 0%). */
+  fun openXiaomiAutostartSettings(context: Context) {
+    prepareSystemSettingsSetup()
+    val candidates = listOf(
+      Intent().setComponent(ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity")),
+      Intent("miui.intent.action.OP_AUTO_START").addCategory(Intent.CATEGORY_DEFAULT),
+      Intent().setComponent(ComponentName("com.miui.securitycenter", "com.miui.permcenter.MainAcitivty"))
+    )
+    for (intent in candidates) {
+      try {
+        if (context !is Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(intent)
+        Toast.makeText(
+          context,
+          "Найдите KidsGuard в списке и включите «Автозапуск в фоне»!",
+          Toast.LENGTH_LONG
+        ).show()
+        return
+      } catch (_: Exception) {}
+    }
+    openAppInfoForRestrictedSettings(context)
+  }
+
+  /** Шаг 2 Xiaomi/MIUI: открывает «Контроль активности» PowerKeeper -> «Нет ограничений» (главная защита Accessibility!). */
+  fun openXiaomiBatteryNoRestrictionsSettings(context: Context) {
+    prepareSystemSettingsSetup()
+    val candidates = listOf(
+      Intent().apply {
+        setComponent(ComponentName("com.miui.powerkeeper", "com.miui.powerkeeper.ui.HiddenAppsConfigActivity"))
+        putExtra("package_name", context.packageName)
+        putExtra("package_label", "KidsGuard")
+      },
+      Intent().setComponent(ComponentName("com.miui.powerkeeper", "com.miui.powerkeeper.ui.HiddenAppsContainerManagementActivity")),
+      Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+    )
+    for (intent in candidates) {
+      try {
+        if (context !is Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(intent)
+        Toast.makeText(
+          context,
+          "Выберите «Нет ограничений» (Контроль активности) — защита временно отключена на 3 мин для удобной настройки!",
+          Toast.LENGTH_LONG
+        ).show()
+        return
+      } catch (_: Exception) {}
+    }
+    requestIgnoreBatteryOptimization(context)
+  }
+
+  /** Шаг 3 Xiaomi/MIUI: открывает «Другие разрешения» (Фоновый запуск, Всплывающие окна в фоне, Экран блокировки). */
+  fun openXiaomiOtherPermissionsSettings(context: Context) {
+    prepareSystemSettingsSetup()
+    val candidates = listOf(
+      Intent("miui.intent.action.APP_PERM_EDITOR").apply {
+        setClassName("com.miui.securitycenter", "com.miui.permcenter.permissions.PermissionsEditorActivity")
+        putExtra("extra_pkgname", context.packageName)
+      },
+      Intent("miui.intent.action.APP_PERM_EDITOR").apply {
+        setClassName("com.miui.securitycenter", "com.miui.permcenter.permissions.AppPermissionsEditorActivity")
+        putExtra("extra_pkgname", context.packageName)
+      },
+      Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+    )
+    for (intent in candidates) {
+      try {
+        if (context !is Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(intent)
+        Toast.makeText(
+          context,
+          "Включите: «Экран блокировки», «Всплывающие окна в фоне» и «Запуск в фоне» (Всегда разрешать)!",
+          Toast.LENGTH_LONG
+        ).show()
+        return
+      } catch (_: Exception) {}
+    }
+    openAppInfoForRestrictedSettings(context)
   }
 }

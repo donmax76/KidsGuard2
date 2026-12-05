@@ -648,11 +648,53 @@ fun ChildPairingScreen(
 
             RealPermissionActionRow(
               stepTitle = "Работа в фоне 24/7 без экономии батареи",
-              stepSubtitle = if (isBatteryIgnored) "✓ Без ограничений батареи" else "Чтобы система не закрывала защиту в фоне",
+              stepSubtitle = if (isBatteryIgnored) "✓ Без ограничений батареи" else "Открывается в 1 нажатие без повторного ввода PIN",
               isGranted = isBatteryIgnored,
               buttonText = if (isBatteryIgnored) "Готово" else "Отключить сон",
               onClick = { DeviceSecurityPermissionHelper.requestIgnoreBatteryOptimization(context) }
             )
+
+            if (DeviceSecurityPermissionHelper.isXiaomiDevice()) {
+              var miuiAuto by remember { mutableStateOf(com.example.util.BootPrefs.isMiuiStepDone(context, "autostart")) }
+              var miuiPow by remember { mutableStateOf(com.example.util.BootPrefs.isMiuiStepDone(context, "battery")) }
+              var miuiPerm by remember { mutableStateOf(com.example.util.BootPrefs.isMiuiStepDone(context, "other_perms")) }
+
+              RealPermissionActionRow(
+                stepTitle = "⚡ Xiaomi: Автозапуск в фоне (MIUI Autostart)",
+                stepSubtitle = if (miuiAuto) "✓ Автозапуск настроен" else "Обязательно! Иначе после разряда до 0% телефон уйдёт в офлайн",
+                isGranted = miuiAuto,
+                buttonText = if (miuiAuto) "Открыть" else "Включить",
+                onClick = {
+                  miuiAuto = true
+                  com.example.util.BootPrefs.setMiuiStepDone(context, "autostart", true)
+                  DeviceSecurityPermissionHelper.openXiaomiAutostartSettings(context)
+                }
+              )
+
+              RealPermissionActionRow(
+                stepTitle = "⚡ Xiaomi: Контроль активности → «Нет ограничений»",
+                stepSubtitle = if (miuiPow) "✓ Контроль активности настроен" else "Открывается сразу без PIN — защищает «Спец. возможности»",
+                isGranted = miuiPow,
+                buttonText = if (miuiPow) "Открыть" else "Настроить",
+                onClick = {
+                  miuiPow = true
+                  com.example.util.BootPrefs.setMiuiStepDone(context, "battery", true)
+                  DeviceSecurityPermissionHelper.openXiaomiBatteryNoRestrictionsSettings(context)
+                }
+              )
+
+              RealPermissionActionRow(
+                stepTitle = "⚡ Xiaomi: Другие разрешения MIUI (Фон + Экран блок.)",
+                stepSubtitle = if (miuiPerm) "✓ Разрешения MIUI настроены" else "Включите «Всплывающие окна в фоне» и «Экран блокировки»",
+                isGranted = miuiPerm,
+                buttonText = if (miuiPerm) "Открыть" else "Настроить",
+                onClick = {
+                  miuiPerm = true
+                  com.example.util.BootPrefs.setMiuiStepDone(context, "other_perms", true)
+                  DeviceSecurityPermissionHelper.openXiaomiOtherPermissionsSettings(context)
+                }
+              )
+            }
           }
         }
       }

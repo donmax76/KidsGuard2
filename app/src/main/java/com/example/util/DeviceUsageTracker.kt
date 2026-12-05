@@ -485,6 +485,12 @@ object DeviceUsageTracker {
   @Volatile
   private var cachedHomePkg: String? = null
 
+  @Volatile
+  private var lastLoggedUsageSessionEndMs: Long = 0L
+
+  @Volatile
+  private var lastAppsCloudUploadMs: Long = 0L
+
   suspend fun syncRealUsageStats(context: Context, childId: Long, force: Boolean = false) {
     if (childId <= 0) return
     val now = System.currentTimeMillis()
@@ -514,10 +520,11 @@ object DeviceUsageTracker {
         val startTime = getStartOfTodayMidnightMillis()
         val endTime = System.currentTimeMillis()
 
-        // Compute exact foreground time strictly from today's UsageEvents (since 00:00)
-        // so yesterday's 24h bucket or launcher idle time never inflates today's counters.
+        // Compute exact foreground time AND discrete app sessions strictly from today's UsageEvents (since 00:00).
+        // Works 100% autonomously even if Xiaomi/MIUI disabled AccessibilityService!
         val fgDurationMsByPkg = mutableMapOf<String, Long>()
         val activeStartByPkg = mutableMapOf<String, Long>()
+        val completedSessions = mutableListOf<Triple<String, Long, Int>>() // (pkg, sessionEndTs, durationSec)
         val usageEvents = usm.queryEvents(startTime, endTime)
         val event = UsageEvents.Event()
 
@@ -539,20 +546,54 @@ object DeviceUsageTracker {
               if (resumeTs != null && eventTs > resumeTs) {
                 val delta = (eventTs - resumeTs).coerceAtMost(2 * 3600_000L)
                 fgDurationMsByPkg[pkg] = (fgDurationMsByPkg[pkg] ?: 0L) + delta
+                val sec = (delta / 1000L).toInt()
+                if (sec >= 15) {
+                  completedSessions.add(Triple(pkg, eventTs, sec))
+                }
               }
             }
           }
         }
         // Если приложение открыто прямо сейчас на экране — учитываем текущую незавершённую сессию до текущего момента
+        // (даже если Accessibility выключен и lastKnownPackage пуст — берём самое свежее открытое приложение из UsageEvents!)
         if (isInteractive(context)) {
-          val curFgPkg = lastKnownPackage
+          val curFgPkg = lastKnownPackage?.takeIf { it.isNotBlank() && activeStartByPkg.containsKey(it) }
+            ?: activeStartByPkg.maxByOrNull { it.value }?.key
           if (!curFgPkg.isNullOrBlank()) {
             val openResumeTs = activeStartByPkg.remove(curFgPkg)
             if (openResumeTs != null && endTime > openResumeTs) {
               val delta = (endTime - openResumeTs).coerceAtMost(30 * 60_000L)
               fgDurationMsByPkg[curFgPkg] = (fgDurationMsByPkg[curFgPkg] ?: 0L) + delta
+              val sec = (delta / 1000L).toInt()
+              if (sec >= 20) {
+                completedSessions.add(Triple(curFgPkg, endTime, sec))
+              }
             }
           }
+        }
+
+        // Автономно записываем новые сессии в оффлайн-хронологию активности (работает БЕЗ Accessibility!)
+        val prevCutoff = lastLoggedUsageSessionEndMs.coerceAtLeast(startTime)
+        var maxSessionEndSeen = prevCutoff
+        var recordedNewSessionsCount = 0
+        for ((pkg, sessEndTs, durSec) in completedSessions) {
+          if (sessEndTs <= prevCutoff && !force) continue
+          val friendly = getFriendlyAppLabel(context, pkg, homePkg)
+          com.example.data.cloud.OfflineStoreAndForwardManager.recordChildActivityOffline(
+            context = context,
+            childId = childId,
+            packageName = pkg,
+            appName = friendly,
+            windowTitle = "",
+            durationSeconds = durSec,
+            deviceType = "PHONE",
+            eventTimestampMs = sessEndTs
+          )
+          if (sessEndTs > maxSessionEndSeen) maxSessionEndSeen = sessEndTs
+          recordedNewSessionsCount++
+        }
+        if (maxSessionEndSeen > lastLoggedUsageSessionEndMs) {
+          lastLoggedUsageSessionEndMs = maxSessionEndSeen
         }
 
         val cloudSync = CloudSyncManager(context)
@@ -560,6 +601,7 @@ object DeviceUsageTracker {
         val bootBlocked = BootPrefs.getBlockedPackages(context)
         val bootLimits = BootPrefs.getAppLimitsMap(context)
         var totalScreenMinutes = 0
+        var anyAppChanged = false
 
         val visitedPackages = mutableSetOf<String>()
         for (app in existingApps) {
@@ -576,6 +618,7 @@ object DeviceUsageTracker {
           val preservedBlocked = app.isBlocked || bootBlocked.contains(pkgKey)
           val preservedLimit = if (app.dailyLimitMinutes > 0) app.dailyLimitMinutes else (bootLimits[pkgKey] ?: 0)
           if (app.usedMinutesToday != minutes || app.isBlocked != preservedBlocked || app.dailyLimitMinutes != preservedLimit) {
+            anyAppChanged = true
             dao.updateApp(
               app.copy(
                 usedMinutesToday = minutes,
@@ -589,8 +632,9 @@ object DeviceUsageTracker {
         for ((pkg, ms) in fgDurationMsByPkg) {
           if (pkg in visitedPackages) continue
           val minutes = (ms / 60_000L).toInt()
-          if (minutes > 0) {
+          if (minutes > 0 || ms >= 20_000L) {
             totalScreenMinutes += minutes
+            anyAppChanged = true
             val friendlyName = getFriendlyAppLabel(context, pkg, homePkg)
             val pkgKey = pkg.trim().lowercase()
             dao.insertApp(
@@ -609,14 +653,27 @@ object DeviceUsageTracker {
         }
 
         val child = dao.getChildByIdOnce(childId)
+        var profileChanged = false
         if (child != null && child.usedScreenTimeMinutes != totalScreenMinutes) {
           val updated = child.copy(usedScreenTimeMinutes = totalScreenMinutes)
           dao.updateChild(updated)
-          if (DirectP2pSocketEngine.isParentActivelyConnected()) {
-            cloudSync.upsertChildProfile(updated)
-          }
+          cloudSync.upsertChildProfile(updated)
+          profileChanged = true
         }
-        Log.d(TAG, "Synced exact real usage stats since midnight. Total: $totalScreenMinutes mins")
+
+        // Выгружаем обновлённую статистику приложений и буфер хронологии на облачный брокер (retained),
+        // чтобы родитель увидел ВСЮ активность даже если он открыл приложение позже или Accessibility был сброшен!
+        val shouldUploadApps = anyAppChanged || profileChanged || force ||
+          (recordedNewSessionsCount > 0 && (now - lastAppsCloudUploadMs) >= 120_000L)
+        if (shouldUploadApps && (now - lastAppsCloudUploadMs) >= 30_000L || force) {
+          lastAppsCloudUploadMs = now
+          val freshApps = dao.getAppsForChildOnce(childId)
+          if (freshApps.isNotEmpty()) {
+            cloudSync.uploadChildApps(childId, freshApps)
+          }
+          com.example.data.cloud.OfflineStoreAndForwardManager.flushUnsyncedHistoryToParent(context, childId)
+        }
+        Log.d(TAG, "Synced exact real usage stats since midnight. Total: $totalScreenMinutes mins, newSessions=$recordedNewSessionsCount")
       } catch (e: Exception) {
         Log.e(TAG, "syncRealUsageStats error: ${e.message}")
       }

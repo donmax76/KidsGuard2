@@ -160,103 +160,256 @@ object SosEmergencySender {
     }
   }
 
+  private val lastTamperAlertByType = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+  /**
+   * Отправляет мгновенное тревожное уведомление родителю о попытке взлома/обхода защиты
+   * (отключение Accessibility/Админа, вход в запрещённые Настройки, подбор PIN, локальная разблокировка).
+   */
+  fun sendTamperAlert(
+    context: Context,
+    alertType: String,
+    title: String,
+    message: String,
+    minIntervalMs: Long = 15_000L
+  ) {
+    val appContext = context.applicationContext
+    val now = System.currentTimeMillis()
+    val prev = lastTamperAlertByType[alertType] ?: 0L
+    if (now - prev < minIntervalMs) return
+    lastTamperAlertByType[alertType] = now
+
+    CoroutineScope(Dispatchers.IO).launch {
+      try {
+        val bootCfg = BootPrefs.load(appContext)
+        val dao = try {
+          KidsGuardDatabase.getDatabase(appContext).kidsGuardDao()
+        } catch (_: Exception) {
+          null
+        }
+        val cfg = try { dao?.getFamilyConfigOnce() } catch (_: Exception) { null }
+        val allChildren = try { dao?.getAllChildrenOnce().orEmpty() } catch (_: Exception) { emptyList() }
+        val boundId = cfg?.thisDeviceChildId?.takeIf { it > 0L }
+          ?: bootCfg.childId.takeIf { it > 0L }
+          ?: cfg?.currentActiveChildId?.takeIf { it > 0L }
+          ?: allChildren.firstOrNull()?.id
+          ?: 1L
+        val childName = allChildren.firstOrNull { it.id == boundId }?.name?.takeIf { it.isNotBlank() }
+          ?: RealtimeCloudRelay.getCachedChild(boundId)?.name?.takeIf { it.isNotBlank() }
+          ?: "Ребёнок"
+
+        val entity = AlertNotificationEntity(
+          id = now,
+          childId = boundId,
+          type = alertType,
+          title = title,
+          message = "[$childName] $message",
+          extraPayload = alertType,
+          timestamp = now,
+          isRead = false
+        )
+        try {
+          dao?.insertAlert(entity.copy(id = 0))
+        } catch (_: Exception) {}
+        RealtimeCloudRelay.publishAlert(entity)
+        Log.w(TAG, "Tamper alert sent ($alertType): $title -> $message")
+      } catch (e: Exception) {
+        Log.e(TAG, "sendTamperAlert failed: ${e.message}")
+      }
+    }
+  }
+
+  data class PinVerifyResult(
+    val unlocked: Boolean,
+    val feedbackMessage: String = "",
+    val lockedOutRemainingMs: Long = 0L
+  )
+
   fun verifyPinAndUnlockDevice(
     context: Context,
     enteredPin: String,
     blockedPackageName: String? = null,
     onResult: (Boolean) -> Unit
   ) {
+    verifyPinAndUnlockDeviceDetailed(
+      context = context,
+      enteredPin = enteredPin,
+      blockedPackageName = blockedPackageName,
+      isTotalDeviceLock = blockedPackageName.isNullOrBlank() && BootPrefs.isDeviceLocked(context)
+    ) { res ->
+      onResult(res.unlocked)
+    }
+  }
+
+  fun verifyPinAndUnlockDeviceDetailed(
+    context: Context,
+    enteredPin: String,
+    blockedPackageName: String? = null,
+    isTotalDeviceLock: Boolean = false,
+    onResult: (PinVerifyResult) -> Unit
+  ) {
     val appContext = context.applicationContext
     val cleanPin = enteredPin.trim()
     CoroutineScope(Dispatchers.IO).launch {
       try {
+        // 1. Проверка: если родитель запретил локальную разблокировку экрана по PIN
+        if (isTotalDeviceLock && !BootPrefs.isAllowLocalPinUnlock(appContext)) {
+          CoroutineScope(Dispatchers.Main).launch {
+            triggerShortVibration(appContext)
+            onResult(PinVerifyResult(false, "🔐 Разблокировка только с телефона родителя"))
+          }
+          return@launch
+        }
+
+        // 2. Проверка блокировки от перебора PIN (сохраняется даже после перезагрузки!)
+        BootPrefs.clearStalePro95PinLockoutOnce(appContext)
+        val lockoutRem = BootPrefs.getPinLockoutRemainingMs(appContext)
+        if (lockoutRem > 0L) {
+          val mins = lockoutRem / 60_000L
+          val secs = (lockoutRem % 60_000L) / 1000L
+          val msg = "⛔ Ввод PIN заблокирован ещё на ${mins}м ${secs}с"
+          CoroutineScope(Dispatchers.Main).launch {
+            triggerShortVibration(appContext)
+            onResult(PinVerifyResult(false, msg, lockoutRem))
+          }
+          return@launch
+        }
+
         val db = KidsGuardDatabase.getDatabase(appContext)
         val dao = db.kidsGuardDao()
         val cfg = dao.getFamilyConfigOnce()
-        val masterPin = cfg?.parentMasterPin?.trim()?.takeIf { it.isNotBlank() }
-          ?: BootPrefs.getMasterPin(appContext)
+        val bootPin = BootPrefs.getMasterPin(appContext)
+        val masterPin = BootPrefs.resolveAuthoritativePin(
+          roomMasterPin = cfg?.parentMasterPin,
+          roomUninstallPin = cfg?.childUninstallPin,
+          bootPrefsPin = bootPin
+        )
+        // Авто-выравнивание хранилищ, чтобы BootPrefs и Room всегда имели один актуальный PIN
+        if (bootPin != masterPin) {
+          BootPrefs.saveMasterPin(appContext, masterPin, explicitUserChange = false)
+        }
+        if (cfg != null && cfg.parentMasterPin != masterPin && masterPin != BootPrefs.DEFAULT_PIN) {
+          runCatching {
+            dao.updateMasterPin(masterPin)
+            dao.updateChildUninstallPin(masterPin)
+          }
+        }
 
-        val isValid = cleanPin == masterPin
+        val isValid = cleanPin.length in 4..8 && cleanPin == masterPin
         if (isValid) {
+          BootPrefs.resetPinFailures(appContext)
           val allChildren = dao.getAllChildrenOnce()
           val boundId = cfg?.thisDeviceChildId?.takeIf { it > 0L }
+            ?: BootPrefs.load(appContext).childId.takeIf { it > 0L }
             ?: cfg?.currentActiveChildId?.takeIf { it > 0L }
             ?: allChildren.firstOrNull()?.id
             ?: 1L
 
-          // 1. Если окно блокировки было открыто для конкретного приложения —
-          // полностью разблокируем это приложение до новой блокировки родителем, синхронизируем с родителями и сразу открываем программу!
-          val targetPkg = blockedPackageName?.trim()?.takeIf { it.isNotBlank() }
-            ?: com.example.service.KidsGuardAccessibilityService.instance?.getCurrentBlockedOverlayPackage()
-          if (!targetPkg.isNullOrBlank()) {
-            BootPrefs.saveBlockedPackage(appContext, targetPkg, false)
-            com.example.service.KidsGuardAccessibilityService.instance?.unblockPackageLocallyByPin(targetPkg)
-            dao.setAppBlockedByPackageGlobal(targetPkg, false)
-            val existingApp = dao.getAppByPackageOnce(boundId, targetPkg)
-            if (existingApp != null && existingApp.dailyLimitMinutes > 0 && existingApp.usedMinutesToday >= existingApp.dailyLimitMinutes) {
-              dao.setAppLimitByPackageGlobal(targetPkg, 0)
-            }
-            try {
-              RealtimeCloudRelay.publishAppUpdate(
-                childId = boundId,
-                packageName = targetPkg,
-                isBlocked = false,
-                limitMinutes = null
-              )
-              val updatedApps = dao.getAppsForChildOnce(boundId)
-              CloudSyncManager(appContext).uploadChildApps(boundId, updatedApps)
-            } catch (_: Exception) {}
+          val targetPkg = blockedPackageName?.trim()?.lowercase()?.takeIf { it.isNotBlank() }
+            ?: com.example.service.KidsGuardAccessibilityService.instance?.getCurrentBlockedOverlayPackage()?.trim()?.lowercase()
+
+          if (!targetPkg.isNullOrBlank() && !isTotalDeviceLock) {
+            // Защищённый режим: при вводе PIN на заблокированном приложении выдаём ВРЕМЕННЫЙ пропуск на 15 минут,
+            // НЕ стирая правило родителя навсегда, и сразу уведомляем родителя!
+            com.example.service.KidsGuardAccessibilityService.grantTemporaryPinUnlock(targetPkg, 15L * 60_000L)
+            com.example.service.KidsGuardAccessibilityService.instance?.hideLockOverlay()
+            sendTamperAlert(
+              context = appContext,
+              alertType = "LOCAL_PIN_UNLOCK",
+              title = "🔓 Введён родительский PIN (временный доступ 15 мин)",
+              message = "Приложение «$targetPkg» временно открыто на 15 минут с помощью PIN-кода. Правило блокировки сохранено.",
+              minIntervalMs = 5_000L
+            )
             DeviceControlDebugger.logEvent(
               "РАЗБЛОКИРОВКА_ПО_PIN",
-              "Приложение «$targetPkg» разблокировано PIN-кодом родителя и запущено",
+              "Приложение «$targetPkg» временно открыто по PIN на 15 мин (правило сохранено)",
               "SUCCESS",
               "CHILD"
             )
-          }
-
-          // 2. Снимаем общую блокировку экрана, если она была включена
-          for (c in allChildren) {
-            dao.setChildDeviceLocked(c.id, false)
-            RealtimeCloudRelay.publishAuthoritativeLock(c.id, false)
-          }
-          dao.setChildDeviceLocked(boundId, false)
-          RealtimeCloudRelay.publishAuthoritativeLock(boundId, false)
-          try {
-            CloudSyncManager(appContext).updateRemoteLock(boundId, false)
-          } catch (_: Exception) {}
-
-          CoroutineScope(Dispatchers.Main).launch {
-            triggerShortVibration(appContext)
-            DeviceTotalLockManager.releaseTotalLock(appContext)
-            onResult(true)
-            // Автоматически запускаем разблокированную программу сразу после снятия окна PIN-шлюза
-            if (!targetPkg.isNullOrBlank() && targetPkg != appContext.packageName) {
+            CoroutineScope(Dispatchers.Main).launch {
+              triggerShortVibration(appContext)
+              onResult(PinVerifyResult(true, "✅ Доступ открыт на 15 мин"))
+              if (targetPkg != appContext.packageName) {
+                try {
+                  val launchIntent = appContext.packageManager.getLaunchIntentForPackage(targetPkg)?.apply {
+                    addFlags(
+                      android.content.Intent.FLAG_ACTIVITY_NEW_TASK or
+                        android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                        android.content.Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
+                    )
+                  }
+                  if (launchIntent != null) {
+                    appContext.startActivity(launchIntent)
+                  }
+                } catch (e: Exception) {
+                  Log.e(TAG, "Failed to auto-launch unlocked package $targetPkg: ${e.message}")
+                }
+              }
+            }
+          } else {
+            // Локальная разблокировка общей блокировки экрана (или разблокировка защищённых Настроек на 5 мин)
+            if (targetPkg == "__settings_guard__") {
+              com.example.service.KidsGuardAccessibilityService.grantSettingsGuardPass(5L * 60_000L)
+              sendTamperAlert(
+                context = appContext,
+                alertType = "LOCAL_PIN_UNLOCK",
+                title = "⚙️ Введён PIN для доступа к Настройкам Android",
+                message = "Доступ в защищённый раздел Настроек открыт по PIN на 5 минут.",
+                minIntervalMs = 5_000L
+              )
+              CoroutineScope(Dispatchers.Main).launch {
+                triggerShortVibration(appContext)
+                com.example.service.KidsGuardAccessibilityService.instance?.hideLockOverlay()
+                onResult(PinVerifyResult(true, "✅ Доступ к Настройкам открыт на 5 мин"))
+              }
+            } else {
+              BootPrefs.saveDeviceLockState(appContext, false)
+              for (c in allChildren) {
+                dao.setChildDeviceLocked(c.id, false)
+                RealtimeCloudRelay.publishAuthoritativeLock(c.id, false)
+              }
+              dao.setChildDeviceLocked(boundId, false)
+              RealtimeCloudRelay.publishAuthoritativeLock(boundId, false)
               try {
-                val launchIntent = appContext.packageManager.getLaunchIntentForPackage(targetPkg)?.apply {
-                  addFlags(
-                    android.content.Intent.FLAG_ACTIVITY_NEW_TASK or
-                      android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP or
-                      android.content.Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
-                  )
-                }
-                if (launchIntent != null) {
-                  appContext.startActivity(launchIntent)
-                }
-              } catch (e: Exception) {
-                Log.e(TAG, "Failed to auto-launch unlocked package $targetPkg: ${e.message}")
+                CloudSyncManager(appContext).updateRemoteLock(boundId, false)
+              } catch (_: Exception) {}
+              sendTamperAlert(
+                context = appContext,
+                alertType = "LOCAL_PIN_UNLOCK",
+                title = "🔓 Телефон разблокирован локально по PIN-коду",
+                message = "Полная блокировка экрана была снята на телефоне ребёнка вводом PIN-кода.",
+                minIntervalMs = 5_000L
+              )
+              CoroutineScope(Dispatchers.Main).launch {
+                triggerShortVibration(appContext)
+                DeviceTotalLockManager.releaseTotalLock(appContext)
+                onResult(PinVerifyResult(true, "✅ Экран разблокирован"))
               }
             }
           }
         } else {
+          val (remainingAttempts, newLockoutMs) = BootPrefs.recordFailedPinAttempt(appContext)
+          val errMsg = if (newLockoutMs > 0L) {
+            sendTamperAlert(
+              context = appContext,
+              alertType = "PIN_BRUTE_FORCE",
+              title = "🚨 ПОПЫТКА ПОДБОРА PIN-КОДА!",
+              message = "На телефоне ребёнка ${BootPrefs.MAX_PIN_ATTEMPTS} раз введён неверный PIN. Ввод заблокирован на 5 минут!",
+              minIntervalMs = 30_000L
+            )
+            "⛔ 5 ошибок! Ввод PIN заблокирован на 5 мин"
+          } else {
+            "❌ Неверный PIN (осталось попыток: $remainingAttempts)"
+          }
           CoroutineScope(Dispatchers.Main).launch {
             triggerShortVibration(appContext)
-            onResult(false)
+            onResult(PinVerifyResult(false, errMsg, newLockoutMs))
           }
         }
       } catch (e: Exception) {
         Log.e(TAG, "verifyPinAndUnlockDevice error: ${e.message}")
         CoroutineScope(Dispatchers.Main).launch {
-          onResult(false)
+          onResult(PinVerifyResult(false, "❌ Ошибка проверки PIN"))
         }
       }
     }

@@ -21,19 +21,33 @@ object DeviceTotalLockManager {
   @Volatile
   var activeLockActivityCloser: (() -> Unit)? = null
 
-  fun enforceTotalLock(context: Context, reason: String = "Экран заблокирован родительским контролем KidsGuard") {
+  fun enforceTotalLock(
+    context: Context,
+    reason: String = "Экран заблокирован родительским контролем KidsGuard",
+    persistToBootPrefs: Boolean = true
+  ) {
     val appContext = context.applicationContext
 
     CoroutineScope(Dispatchers.IO).launch {
       try {
-        val dao = KidsGuardDatabase.getDatabase(appContext).kidsGuardDao()
-        val cfg = dao.getFamilyConfigOnce()
+        val bootCfg = BootPrefs.load(appContext)
+        val roomRole = try {
+          KidsGuardDatabase.getDatabase(appContext).kidsGuardDao().getFamilyConfigOnce()?.selectedRole
+        } catch (_: Exception) {
+          null
+        }
+        val effectiveRole = roomRole?.takeIf { it.isNotBlank() }
+          ?: bootCfg.permanentHardwareRole.takeIf { it.isNotBlank() }
+          ?: bootCfg.role
         // NEVER lock a phone that is in PARENT mode!
-        if (cfg?.selectedRole != "CHILD") {
-          Log.w(TAG, "Ignored enforceTotalLock because device role is ${cfg?.selectedRole} (not CHILD)")
+        if (effectiveRole != "CHILD") {
+          Log.w(TAG, "Ignored enforceTotalLock because device role is $effectiveRole (not CHILD)")
           return@launch
         }
         isCurrentlyLocked = true
+        if (persistToBootPrefs) {
+          BootPrefs.saveDeviceLockState(appContext, true, reason)
+        }
         launch(Dispatchers.Main) {
           val canDraw = Settings.canDrawOverlays(appContext)
           val a11yService = KidsGuardAccessibilityService.instance
@@ -72,9 +86,12 @@ object DeviceTotalLockManager {
     }
   }
 
-  fun releaseTotalLock(context: Context) {
+  fun releaseTotalLock(context: Context, persistToBootPrefs: Boolean = true) {
     val appContext = context.applicationContext
     isCurrentlyLocked = false
+    if (persistToBootPrefs) {
+      BootPrefs.saveDeviceLockState(appContext, false)
+    }
     CoroutineScope(Dispatchers.Main).launch {
       try {
         LockOverlayService.stop(appContext)

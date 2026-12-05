@@ -117,14 +117,13 @@ abstract class KidsGuardDatabase : RoomDatabase() {
           )
         )
 
-        // Web Filter system categories (active for all children)
+        // Web Filter system categories (disabled by default — Parent enables or adds sites when needed)
         val initialRules = listOf(
-          ContentRuleEntity(ruleType = "CATEGORY", value = "ADULT", displayName = "Контент 18+ и материалы для взрослых", isBlocked = true, hitsCount = 0),
-          ContentRuleEntity(ruleType = "CATEGORY", value = "GAMBLING", displayName = "Азартные игры и казино", isBlocked = true, hitsCount = 0),
-          ContentRuleEntity(ruleType = "CATEGORY", value = "VIOLENCE", displayName = "Насилие и оружие", isBlocked = true, hitsCount = 0),
-          ContentRuleEntity(ruleType = "CATEGORY", value = "MALWARE", displayName = "Фишинговые и опасные сайты", isBlocked = true, hitsCount = 0),
-          ContentRuleEntity(ruleType = "DOMAIN", value = "casino-vulkan.example", displayName = "casino-vulkan.example", isBlocked = true, hitsCount = 0),
-          ContentRuleEntity(ruleType = "KEYWORD", value = "вейп", displayName = "Ключевое слово: вейп", isBlocked = true, hitsCount = 0)
+          ContentRuleEntity(ruleType = "CATEGORY", value = "ADULT", displayName = "Контент 18+ и материалы для взрослых", isBlocked = false, hitsCount = 0),
+          ContentRuleEntity(ruleType = "CATEGORY", value = "GAMBLING", displayName = "Азартные игры и казино", isBlocked = false, hitsCount = 0),
+          ContentRuleEntity(ruleType = "CATEGORY", value = "VIOLENCE", displayName = "Насилие и оружие", isBlocked = false, hitsCount = 0),
+          ContentRuleEntity(ruleType = "CATEGORY", value = "MALWARE", displayName = "Фишинговые и опасные сайты", isBlocked = false, hitsCount = 0),
+          ContentRuleEntity(ruleType = "KEYWORD", value = "вейп", displayName = "Ключевое слово: вейп", isBlocked = false, hitsCount = 0)
         )
         dao.insertContentRules(initialRules)
       }

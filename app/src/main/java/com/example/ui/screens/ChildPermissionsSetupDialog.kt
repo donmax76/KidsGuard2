@@ -33,6 +33,7 @@ import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.filled.VpnLock
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -97,10 +98,18 @@ fun ChildPermissionsSetupDialog(
   var isBgLocationGranted by remember { mutableStateOf(DeviceSecurityPermissionHelper.hasBackgroundLocationPermission(context)) }
   var isInstallPackagesGranted by remember { mutableStateOf(DeviceSecurityPermissionHelper.isAutoUpdatePermissionActive(context)) }
   var isAccessibilityGranted by remember { mutableStateOf(DeviceSecurityPermissionHelper.isAccessibilityServiceEnabled(context)) }
+  var isAccessibilityStuck by remember { mutableStateOf(DeviceSecurityPermissionHelper.isAccessibilityServiceDeadOrUnbound(context)) }
   var isOverlayGranted by remember { mutableStateOf(DeviceSecurityPermissionHelper.isOverlayPermissionGranted(context)) }
   var isUsageStatsGranted by remember { mutableStateOf(DeviceSecurityPermissionHelper.hasUsageStatsPermission(context)) }
-  var isBatteryIgnored by remember { mutableStateOf(DeviceSecurityPermissionHelper.isBatteryOptimizationIgnored(context)) }
+  var isBatteryIgnored by remember { mutableStateOf(DeviceSecurityPermissionHelper.isBatteryOptimizationEffectivelyGranted(context)) }
+  var openedXiaomiBatterySettings by remember { mutableStateOf(false) }
   var isDeviceAdminGranted by remember { mutableStateOf(DeviceSecurityPermissionHelper.isDeviceAdminActive(context)) }
+  var isDnsVpnPrepared by remember { mutableStateOf(com.example.service.KidsGuardDnsFilterVpnService.isVpnPrepared(context)) }
+  var miuiAutostartDone by remember { mutableStateOf(com.example.util.BootPrefs.isMiuiStepDone(context, "autostart")) }
+  var miuiBatteryDone by remember { mutableStateOf(com.example.util.BootPrefs.isMiuiStepDone(context, "battery")) }
+  var miuiOtherPermsDone by remember { mutableStateOf(com.example.util.BootPrefs.isMiuiStepDone(context, "other_perms")) }
+  var miuiRecentsLockDone by remember { mutableStateOf(com.example.util.BootPrefs.isMiuiStepDone(context, "recents_lock")) }
+  val isXiaomi = remember { DeviceSecurityPermissionHelper.isXiaomiDevice() }
 
   val installerProgress by ApkUpdateInstaller.updateProgress.collectAsState()
   val installerStatusText by ApkUpdateInstaller.updateStatusText.collectAsState()
@@ -111,10 +120,12 @@ fun ChildPermissionsSetupDialog(
     isBgLocationGranted = DeviceSecurityPermissionHelper.hasBackgroundLocationPermission(context)
     isInstallPackagesGranted = DeviceSecurityPermissionHelper.isAutoUpdatePermissionActive(context)
     isAccessibilityGranted = DeviceSecurityPermissionHelper.isAccessibilityServiceEnabled(context)
+    isAccessibilityStuck = DeviceSecurityPermissionHelper.isAccessibilityServiceDeadOrUnbound(context)
     isOverlayGranted = DeviceSecurityPermissionHelper.isOverlayPermissionGranted(context)
     isUsageStatsGranted = DeviceSecurityPermissionHelper.hasUsageStatsPermission(context)
-    isBatteryIgnored = DeviceSecurityPermissionHelper.isBatteryOptimizationIgnored(context)
+    isBatteryIgnored = DeviceSecurityPermissionHelper.isBatteryOptimizationEffectivelyGranted(context)
     isDeviceAdminGranted = DeviceSecurityPermissionHelper.isDeviceAdminActive(context)
+    isDnsVpnPrepared = com.example.service.KidsGuardDnsFilterVpnService.isVpnPrepared(context)
   }
 
   // Launcher for MediaProjection (Real-Time Screen Streaming & Video Capture)
@@ -126,11 +137,8 @@ fun ChildPermissionsSetupDialog(
     if (result.resultCode == Activity.RESULT_OK && result.data != null) {
       ScreenShotManager.onPermissionGrantedFromUi(context, result.resultCode, result.data!!)
       KidsGuardBackgroundService.startWithMediaProjection(context, result.resultCode, result.data!!)
-      // Короткое окно (90 с) — только чтобы показать первый кадр родителю.
-      // Постоянная трансляция НЕ включается: экран передаётся по запросу и гаснет
-      // сразу после просмотра, иначе телефон ребёнка разряжается за считаные часы.
-      com.example.service.KidsGuardAccessibilityService.activateLiveStreamingWindow(90_000L)
-      Toast.makeText(context, "Живая трансляция экрана разрешена и сохранена! Показ — по запросу родителя.", Toast.LENGTH_SHORT).show()
+      // Pro.93: Сохраняем разрешение БЕЗ авто-запуска 90-секундной трансляции (0% CPU в фоне).
+      Toast.makeText(context, "Живая трансляция экрана разрешена и сохранена! Показ — строго по кнопке родителя.", Toast.LENGTH_SHORT).show()
     } else {
       KidsGuardBackgroundService.start(context, enableProjectionFgs = true)
       Toast.makeText(context, "Разрешение на трансляцию не выдано — экран будет недоступен для просмотра", Toast.LENGTH_SHORT).show()
@@ -165,6 +173,21 @@ fun ChildPermissionsSetupDialog(
       }
     } else {
       DeviceSecurityPermissionHelper.openAppLocationSettings(context)
+    }
+  }
+
+  // Launcher for Local DNS-Only VPN Website Filter (blocks domains at network level without locking Chrome)
+  val dnsVpnLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.StartActivityForResult()
+  ) { result ->
+    refreshStatuses()
+    if (result.resultCode == Activity.RESULT_OK || com.example.service.KidsGuardDnsFilterVpnService.isVpnPrepared(context)) {
+      com.example.service.KidsGuardDnsFilterVpnService.startOrSyncIfPrepared(context)
+      Toast.makeText(
+        context,
+        "🌐 Сетевой DNS-фильтр сайтов включён! Запрещённые сайты не откроются ни в одном браузере.",
+        Toast.LENGTH_SHORT
+      ).show()
     }
   }
 
@@ -275,12 +298,139 @@ fun ChildPermissionsSetupDialog(
             }
           }
 
+          // 0. XIAOMI / REDMI / POCO (MIUI / HyperOS) 4-STEP ANTI-KILL & AUTOSTART WIZARD
+          if (isXiaomi) {
+            item {
+              Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF172033)),
+                border = androidx.compose.foundation.BorderStroke(
+                  1.5.dp,
+                  if (miuiAutostartDone && miuiBatteryDone && miuiOtherPermsDone) EmeraldShield else Color(0xFFF59E0B)
+                ),
+                modifier = Modifier.fillMaxWidth()
+              ) {
+                Column(
+                  modifier = Modifier.padding(12.dp),
+                  verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                  Text(
+                    text = "⚡ Обязательно для Xiaomi / Redmi / POCO (MIUI / HyperOS)",
+                    color = Color(0xFFFBBF24),
+                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = 12.5.sp
+                  )
+                  Text(
+                    text = "Без этих 4 шагов после разряда батареи до 0% Xiaomi не запускает KidsGuard в фоне и сам выключает «Спец. возможности»:",
+                    color = Slate200,
+                    fontSize = 10.5.sp,
+                    lineHeight = 14.sp
+                  )
+
+                  OutlinedButton(
+                    onClick = {
+                      miuiAutostartDone = true
+                      com.example.util.BootPrefs.setMiuiStepDone(context, "autostart", true)
+                      DeviceSecurityPermissionHelper.openXiaomiAutostartSettings(context)
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    border = androidx.compose.foundation.BorderStroke(
+                      1.dp,
+                      if (miuiAutostartDone) EmeraldShield else CyanLight
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                  ) {
+                    Text(
+                      text = if (miuiAutostartDone) "✓ 1. Автозапуск в фоне (MIUI Autostart) — проверено" else "1. Включить «Автозапуск в фоне» (MIUI Autostart)",
+                      fontSize = 10.5.sp,
+                      color = if (miuiAutostartDone) EmeraldShieldLight else CyanLight,
+                      fontWeight = FontWeight.Bold
+                    )
+                  }
+
+                  OutlinedButton(
+                    onClick = {
+                      miuiBatteryDone = true
+                      com.example.util.BootPrefs.setMiuiStepDone(context, "battery", true)
+                      DeviceSecurityPermissionHelper.openXiaomiBatteryNoRestrictionsSettings(context)
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    border = androidx.compose.foundation.BorderStroke(
+                      1.dp,
+                      if (miuiBatteryDone) EmeraldShield else CyanLight
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                  ) {
+                    Text(
+                      text = if (miuiBatteryDone) "✓ 2. Контроль активности → «Нет ограничений» — проверено" else "2. Контроль активности → «Нет ограничений» (1 нажатие, без PIN)",
+                      fontSize = 10.5.sp,
+                      color = if (miuiBatteryDone) EmeraldShieldLight else CyanLight,
+                      fontWeight = FontWeight.Bold
+                    )
+                  }
+
+                  OutlinedButton(
+                    onClick = {
+                      miuiOtherPermsDone = true
+                      com.example.util.BootPrefs.setMiuiStepDone(context, "other_perms", true)
+                      DeviceSecurityPermissionHelper.openXiaomiOtherPermissionsSettings(context)
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    border = androidx.compose.foundation.BorderStroke(
+                      1.dp,
+                      if (miuiOtherPermsDone) EmeraldShield else CyanLight
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                  ) {
+                    Text(
+                      text = if (miuiOtherPermsDone) "✓ 3. Другие разрешения MIUI (Фон + Окна + Экран блок.)" else "3. Другие разрешения MIUI (Фон + Окна + Экран блок.)",
+                      fontSize = 10.5.sp,
+                      color = if (miuiOtherPermsDone) EmeraldShieldLight else CyanLight,
+                      fontWeight = FontWeight.Bold
+                    )
+                  }
+
+                  OutlinedButton(
+                    onClick = {
+                      miuiRecentsLockDone = true
+                      com.example.util.BootPrefs.setMiuiStepDone(context, "recents_lock", true)
+                      DeviceSecurityPermissionHelper.openAppInfoForRestrictedSettings(context)
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    border = androidx.compose.foundation.BorderStroke(
+                      1.dp,
+                      if (miuiRecentsLockDone) EmeraldShield else Slate400
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                  ) {
+                    Text(
+                      text = if (miuiRecentsLockDone) "✓ 4. Откл. «Приостанавливать неиспользуемые» + 🔒 замок в недавних" else "4. Откл. автосброс прав + поставить 🔒 замок в недавних",
+                      fontSize = 10.sp,
+                      color = if (miuiRecentsLockDone) EmeraldShieldLight else Slate200,
+                      fontWeight = FontWeight.SemiBold
+                    )
+                  }
+                  Text(
+                    text = "🛡️ Щит от перезагрузки активен: если MIUI сбросит «Спец. возможности», доступ к играм автоматически перекроется. Для тихого автовосстановления тумблера после каждой перезагрузки запустите 1 раз fix_xiaomi_accessibility_forever.bat с ПК по USB.",
+                    color = Slate400,
+                    fontSize = 9.5.sp,
+                    lineHeight = 13.sp
+                  )
+                }
+              }
+            }
+          }
+
           // 1. Accessibility Service (Recommended for App Control & Screen Snapshots)
           item {
             PermissionItemCard(
               title = "1. Спец. возможности и мониторинг 24/7",
-              description = "Контроль запущенных программ, лимитов времени и снимков экрана через службу доступности Android",
-              isGranted = isAccessibilityGranted,
+              description = if (isAccessibilityStuck) {
+                "⚠️ Сбой службы MIUI: выключите и снова включите тумблер KidsGuard в «Спец. возможностях»!"
+              } else {
+                "Контроль запущенных программ, лимитов времени и снимков экрана через службу доступности Android"
+              },
+              isGranted = isAccessibilityGranted && !isAccessibilityStuck,
               icon = Icons.Default.Security,
               onClick = {
                 DeviceSecurityPermissionHelper.requestAccessibilityPermission(context)
@@ -344,7 +494,6 @@ fun ChildPermissionsSetupDialog(
                   ScreenShotManager.setLiveStreamEnabled(context, true)
                   isLiveStreamPersisted = true
                   KidsGuardBackgroundService.start(context, enableProjectionFgs = true)
-                  com.example.service.KidsGuardAccessibilityService.activateLiveStreamingWindow(90_000L)
                   val mpm = context.getSystemService(android.content.Context.MEDIA_PROJECTION_SERVICE) as? android.media.projection.MediaProjectionManager
                   if (mpm != null) {
                     mediaProjectionLauncher.launch(mpm.createScreenCaptureIntent())
@@ -397,13 +546,77 @@ fun ChildPermissionsSetupDialog(
 
           // 8. Battery Optimization
           item {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+              PermissionItemCard(
+                title = "8. Фоновая работа 24/7 (без экономии батареи)",
+                description = when {
+                  isBatteryIgnored && isXiaomi ->
+                    "Включено («Нет ограничений») — нажмите, чтобы снова открыть «Контроль активности» без PIN"
+                  isBatteryIgnored ->
+                    "Энергосбережение отключено — KidsGuard стабильно работает в фоне"
+                  isXiaomi ->
+                    "В открывшемся окне «Контроль активности» выберите верхний пункт «Нет ограничений» (не «Экономия энергии»!)"
+                  else ->
+                    "Отключает экономию заряда в 1 нажатие без повторного ввода пароля"
+                },
+                isGranted = isBatteryIgnored,
+                icon = Icons.Default.BatteryChargingFull,
+                onClick = {
+                  if (isXiaomi) {
+                    openedXiaomiBatterySettings = true
+                  }
+                  DeviceSecurityPermissionHelper.requestIgnoreBatteryOptimization(context)
+                }
+              )
+              if (isXiaomi && !isBatteryIgnored && openedXiaomiBatterySettings) {
+                Button(
+                  onClick = {
+                    com.example.util.BootPrefs.setXiaomiBatteryNoRestrictionsVisited(context, true)
+                    com.example.util.BootPrefs.setMiuiStepDone(context, "battery", true)
+                    miuiBatteryDone = true
+                    isBatteryIgnored = true
+                    Toast.makeText(context, "Готово! «Нет ограничений» подтверждено.", Toast.LENGTH_SHORT).show()
+                  },
+                  colors = ButtonDefaults.buttonColors(containerColor = EmeraldShield),
+                  shape = RoundedCornerShape(10.dp),
+                  contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                  modifier = Modifier.fillMaxWidth().height(36.dp)
+                ) {
+                  Text(
+                    text = "✓ Я выбрал «Нет ограничений» на Xiaomi",
+                    color = Color.White,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold
+                  )
+                }
+              }
+            }
+          }
+
+          // 9. Local DNS-Only VPN Web Filter
+          item {
             PermissionItemCard(
-              title = "8. Фоновая работа 24/7",
-              description = "Отключает экономию заряда для бесперебойной связи",
-              isGranted = isBatteryIgnored,
-              icon = Icons.Default.BatteryChargingFull,
+              title = "9. Сетевой DNS-фильтр сайтов (локальный VPN)",
+              description = if (isDnsVpnPrepared) {
+                "Активен: блокирует запрещённые сайты (включая Инкогнито) без блокировки Chrome и потери скорости"
+              } else {
+                "Блокирует доступ к запрещённым сайтам на уровне сети, оставляя Chrome открытым для разрешённых сайтов"
+              },
+              isGranted = isDnsVpnPrepared,
+              icon = Icons.Default.VpnLock,
               onClick = {
-                DeviceSecurityPermissionHelper.requestIgnoreBatteryOptimization(context)
+                try {
+                  val prepIntent = android.net.VpnService.prepare(context)
+                  if (prepIntent != null) {
+                    dnsVpnLauncher.launch(prepIntent)
+                  } else {
+                    com.example.service.KidsGuardDnsFilterVpnService.startOrSyncIfPrepared(context)
+                    isDnsVpnPrepared = true
+                    Toast.makeText(context, "🌐 Сетевой DNS-фильтр сайтов уже активен!", Toast.LENGTH_SHORT).show()
+                  }
+                } catch (e: Exception) {
+                  Toast.makeText(context, "Ошибка запуска DNS-фильтра: ${e.message}", Toast.LENGTH_SHORT).show()
+                }
               }
             )
           }

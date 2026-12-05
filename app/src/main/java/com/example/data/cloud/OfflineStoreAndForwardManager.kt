@@ -65,11 +65,16 @@ object OfflineStoreAndForwardManager {
     appName: String,
     windowTitle: String = "",
     durationSeconds: Int = 60,
-    deviceType: String = "PHONE"
+    deviceType: String = "PHONE",
+    eventTimestampMs: Long = 0L
   ) {
     if (childId <= 0L) return
     val isWeb = packageName.startsWith("web:", ignoreCase = true)
-    if (!isWeb) {
+    if (isWeb) {
+      if (com.example.service.KidsGuardDnsFilterVpnService.isLegacyDnsOnlyActivityLog(packageName, windowTitle)) {
+        return
+      }
+    } else {
       if (durationSeconds <= 5) return
       if (com.example.util.DeviceUsageTracker.isSystemShellOrNoiseEntry(packageName, appName) ||
           com.example.util.DeviceUsageTracker.isSystemShellOrNoiseEntry(packageName, windowTitle)) {
@@ -78,9 +83,10 @@ object OfflineStoreAndForwardManager {
     }
     scope.launch {
       try {
-        val now = System.currentTimeMillis()
+        val ts = if (eventTimestampMs > 0L) eventTimestampMs else System.currentTimeMillis()
         val dao = KidsGuardDatabase.getDatabase(context).kidsGuardDao()
-        if (dao.existsActivityLogNearTimestamp(childId, packageName, now - 2000L, now + 2000L) > 0) {
+        val dedupHalfWindow = if (isWeb) 20_000L else 15_000L
+        if (dao.existsActivityLogNearTimestamp(childId, packageName, ts - dedupHalfWindow, ts + dedupHalfWindow) > 0) {
           return@launch
         }
         dao.insertOfflineActivityLog(
@@ -91,9 +97,9 @@ object OfflineStoreAndForwardManager {
             appName = appName,
             windowTitle = if (isWeb) windowTitle else "",
             durationSeconds = durationSeconds,
-            hourOfDay = currentHourOfDay(now),
-            dateIso = currentDateIso(now),
-            timestamp = now,
+            hourOfDay = currentHourOfDay(ts),
+            dateIso = currentDateIso(ts),
+            timestamp = ts,
             isSyncedToParent = false
           )
         )
@@ -288,7 +294,11 @@ object OfflineStoreAndForwardManager {
             val devType = obj.optString("deviceType", "PHONE")
             val isWeb = pkg.startsWith("web:", ignoreCase = true)
 
-            if (!isWeb && devType == "PHONE") {
+            if (isWeb && devType == "PHONE") {
+              if (com.example.service.KidsGuardDnsFilterVpnService.isLegacyDnsOnlyActivityLog(pkg, winTitle)) {
+                continue
+              }
+            } else if (!isWeb && devType == "PHONE") {
               if (durSec <= 5) continue
               if (com.example.util.DeviceUsageTracker.isSystemShellOrNoiseEntry(pkg, appName) ||
                   com.example.util.DeviceUsageTracker.isSystemShellOrNoiseEntry(pkg, winTitle)) {

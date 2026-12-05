@@ -340,12 +340,8 @@ def mqtt_bridge_worker():
             sock.sendall(_mqtt_sub_pkt(1, f"{TOPIC_V34}/#"))
             sock.sendall(_mqtt_sub_pkt(2, f"{TOPIC_V33}/#"))
 
-            # Request fresh screen frame & sync on connect from both PC and Phone
+            # Request fresh sync from PC only; NEVER broadcast START_LIVE_STREAM / TAKE_SCREENSHOT to real child phones!
             publish_mqtt(f"{TOPIC_V33}/pc_cmd/101-701", {"type": "PC_CMD", "pairing_code": "101-701", "action": "/api/sync", "data": {}, "ts": int(time.time() * 1000)})
-            publish_mqtt(f"{TOPIC_V33}/pc_cmd/101-701", {"type": "PC_CMD", "pairing_code": "101-701", "action": "/api/screen", "data": {}, "ts": int(time.time() * 1000)})
-            for aid in (1, 2, 8):
-                publish_mqtt(f"{TOPIC_V34}/cmd/{aid}", {"type": "CMD", "childId": aid, "pairingCode": "838-597", "command": "START_LIVE_STREAM", "payload": "", "timestamp": int(time.time() * 1000)})
-                publish_mqtt(f"{TOPIC_V34}/cmd/{aid}", {"type": "CMD", "childId": aid, "pairingCode": "838-597", "command": "TAKE_SCREENSHOT", "payload": "", "timestamp": int(time.time() * 1000)})
 
             last_ping = time.time()
             while True:
@@ -478,7 +474,7 @@ def build_live_snapshot():
                 apps = list(seen_pkgs.values())
 
             ch_out = dict(ch)
-            ch_out["appVersion"] = "3.3.35 Pro.80"
+            ch_out["appVersion"] = "3.3.35 Pro.95"
             ch_out["aliasIds"] = all_ids
             ch_out["aliasCodes"] = all_codes
             ch_out["activeForegroundApp"] = (best_screen or {}).get("activeAppName") or "Активный экран Android"
@@ -801,13 +797,18 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
             if self._serve_custom_file(zip_path, 'application/zip', 'KidsGuard-Windows-Pack.zip', head_only=head_only):
                 return
 
+        if path == '/fix_xiaomi_accessibility_forever.bat':
+            bat_path = os.path.join(DIRECTORY, 'fix_xiaomi_accessibility_forever.bat')
+            if self._serve_custom_file(bat_path, 'application/octet-stream', 'fix_xiaomi_accessibility_forever.bat', head_only=head_only):
+                return
+
         if path.endswith('.apk'):
             file_path = os.path.join(DIRECTORY, 'app/build/outputs/apk/debug/app-debug.apk')
             if not os.path.exists(file_path):
                 file_path = os.path.join(DIRECTORY, path.lstrip('/'))
             if not os.path.exists(file_path):
                 file_path = os.path.join(DIRECTORY, 'KidsGuard-latest.apk')
-            filename = os.path.basename(path) if path.endswith('.apk') else "KidsGuard-v3.3.35-Pro.80.apk"
+            filename = os.path.basename(path) if path.endswith('.apk') else "KidsGuard-v3.3.35-Pro.95.apk"
             if self._serve_custom_file(file_path, 'application/vnd.android.package-archive', filename, head_only=head_only):
                 return
 

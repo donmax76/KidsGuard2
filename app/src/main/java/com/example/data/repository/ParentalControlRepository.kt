@@ -211,13 +211,13 @@ class ParentalControlRepository(private val context: Context) {
       val existingRules = dao.getAllContentRulesOnce()
       val existingCategories = existingRules.filter { it.ruleType == "CATEGORY" }.map { it.value }.toSet()
       val defaultCategories = listOf(
-        ContentRuleEntity(ruleType = "CATEGORY", value = "ADULT", displayName = "Контент 18+ и сайты для взрослых", isBlocked = true),
-        ContentRuleEntity(ruleType = "CATEGORY", value = "GAMBLING", displayName = "Азартные игры, ставки и онлайн-казино", isBlocked = true),
-        ContentRuleEntity(ruleType = "CATEGORY", value = "VIOLENCE", displayName = "Насилие, оружие и шок-контент", isBlocked = true),
-        ContentRuleEntity(ruleType = "CATEGORY", value = "MALWARE", displayName = "Фишинг, взлом и вредоносные сайты", isBlocked = true),
-        ContentRuleEntity(ruleType = "CATEGORY", value = "DRUGS", displayName = "Наркотики, алкоголь, табак и вейпы", isBlocked = true),
+        ContentRuleEntity(ruleType = "CATEGORY", value = "ADULT", displayName = "Контент 18+ и сайты для взрослых", isBlocked = false),
+        ContentRuleEntity(ruleType = "CATEGORY", value = "GAMBLING", displayName = "Азартные игры, ставки и онлайн-казино", isBlocked = false),
+        ContentRuleEntity(ruleType = "CATEGORY", value = "VIOLENCE", displayName = "Насилие, оружие и шок-контент", isBlocked = false),
+        ContentRuleEntity(ruleType = "CATEGORY", value = "MALWARE", displayName = "Фишинг, взлом и вредоносные сайты", isBlocked = false),
+        ContentRuleEntity(ruleType = "CATEGORY", value = "DRUGS", displayName = "Наркотики, алкоголь, табак и вейпы", isBlocked = false),
         ContentRuleEntity(ruleType = "CATEGORY", value = "GAMING_WEB", displayName = "Браузерные игры и игровые стримы", isBlocked = false),
-        ContentRuleEntity(ruleType = "CATEGORY", value = "SOCIAL_DATING", displayName = "Анонимные чаты и сайты знакомств", isBlocked = true),
+        ContentRuleEntity(ruleType = "CATEGORY", value = "SOCIAL_DATING", displayName = "Анонимные чаты и сайты знакомств", isBlocked = false),
         ContentRuleEntity(ruleType = "CATEGORY", value = "SHOPPING_DONATE", displayName = "Онлайн-покупки и игровые донаты", isBlocked = false)
       )
       val missingCategories = defaultCategories.filter { it.value !in existingCategories }
@@ -262,9 +262,17 @@ class ParentalControlRepository(private val context: Context) {
           child.batteryLevel in 1..100 && child.batteryLevel != 93 -> child.batteryLevel
           else -> -1
         }
-        // Never wake up locked on startup unless a fresh authoritative lock is active
+        // CRITICAL SECURITY: NEVER auto-unlock a Child device on startup!
+        // Preserve lock state across reboots/process restarts from BootPrefs + Room DB + Authoritative Relay.
         val startupLocked = if (isChildDevice) {
-          com.example.data.cloud.RealtimeCloudRelay.getAuthoritativeLock(child.id)?.first == true
+          val authLock = com.example.data.cloud.RealtimeCloudRelay.getAuthoritativeLock(child.id)
+          val persistedLock = com.example.util.BootPrefs.isDeviceLocked(context)
+          val resolved = authLock?.first ?: (child.isDeviceLocked || persistedLock)
+          if (resolved) {
+            com.example.data.cloud.RealtimeCloudRelay.setLocalAuthoritativeLock(child.id, true)
+            com.example.util.BootPrefs.saveDeviceLockState(context, true)
+          }
+          resolved
         } else {
           child.isDeviceLocked
         }
@@ -291,20 +299,33 @@ class ParentalControlRepository(private val context: Context) {
           ?: cfgNow.currentActiveChildId.takeIf { it > 0 }
           ?: 1L
         com.example.service.KidsGuardBackgroundService.start(context, boundId)
+        com.example.receiver.KidsGuardWatchdogReceiver.scheduleWatchdog(context)
+        com.example.service.KidsGuardBootJobService.schedulePeriodic(context)
         val realApps = com.example.util.DeviceAppsProvider.getInstalledLaunchableApps(context, boundId)
         if (realApps.isNotEmpty()) {
           val prevApps = dao.getAppsForChildOnce(boundId).associateBy { it.packageName.trim().lowercase() }
+          val bootBlocked = com.example.util.BootPrefs.getBlockedPackages(context)
+          val bootLimits = com.example.util.BootPrefs.getAppLimitsMap(context)
           val merged = realApps.map { app ->
-            val prev = prevApps[app.packageName.trim().lowercase()]
-            if (prev != null) {
-              app.copy(
-                isBlocked = prev.isBlocked,
-                dailyLimitMinutes = prev.dailyLimitMinutes
-              )
-            } else app
+            val cleanPkg = app.packageName.trim().lowercase()
+            val prev = prevApps[cleanPkg]
+            val mergedBlocked = (prev?.isBlocked == true) || bootBlocked.contains(cleanPkg)
+            val mergedLimit = (prev?.dailyLimitMinutes ?: 0).takeIf { it > 0 } ?: (bootLimits[cleanPkg] ?: 0)
+            app.copy(
+              isBlocked = mergedBlocked,
+              dailyLimitMinutes = mergedLimit
+            )
           }
           dao.replaceChildAppsStrictlyFromRemote(boundId, merged)
           cloudSync.uploadChildApps(boundId, merged)
+        }
+        // Re-enforce persisted total lock immediately if device was locked prior to app restart
+        if (com.example.util.BootPrefs.isDeviceLocked(context)) {
+          com.example.util.DeviceTotalLockManager.enforceTotalLock(
+            context,
+            com.example.util.BootPrefs.getDeviceLockReason(context),
+            persistToBootPrefs = false
+          )
         }
       } else {
         com.example.service.LockOverlayService.stop(context)
@@ -408,7 +429,7 @@ class ParentalControlRepository(private val context: Context) {
             }
             val resolvedGpsTrackingEnabled = when {
               authToggles?.gpsTrackingEnabled != null -> authToggles.gpsTrackingEnabled!!
-              !isThisChildDevice && localExisting != null -> localExisting.gpsTrackingEnabled
+              localExisting != null -> localExisting.gpsTrackingEnabled
               else -> cloudChild.gpsTrackingEnabled
             }
             val resolvedStudyMode = when {
@@ -558,6 +579,11 @@ class ParentalControlRepository(private val context: Context) {
         var childAppsJobs = listOf<kotlinx.coroutines.Job>()
         dao.getAllChildren().collect { children ->
           childAppsJobs.forEach { it.cancel() }
+          // Pro.92: На телефоне ребёнка НЕ запускаем родительский поллинг observeAppsForChild (экономия CPU и PackageManager IPC!)
+          if (dao.getFamilyConfigOnce()?.selectedRole == "CHILD") {
+            childAppsJobs = emptyList()
+            return@collect
+          }
           childAppsJobs = children.map { child ->
             launch {
               cloudSync.observeAppsForChild(child.id).collect { rawCloudApps ->
@@ -635,6 +661,11 @@ class ParentalControlRepository(private val context: Context) {
         var childChatJobs = listOf<kotlinx.coroutines.Job>()
         dao.getAllChildren().collect { children ->
           childChatJobs.forEach { it.cancel() }
+          // Pro.92: На телефоне ребёнка чат приходит мгновенно через incomingChatsFlow — не плодим фоновые поллеры!
+          if (dao.getFamilyConfigOnce()?.selectedRole == "CHILD") {
+            childChatJobs = emptyList()
+            return@collect
+          }
           childChatJobs = children.map { child ->
             launch {
               cloudSync.observeChatMessages(child.id).collect { cloudMsgs ->
@@ -1042,7 +1073,8 @@ class ParentalControlRepository(private val context: Context) {
     if (cleanPin.length !in 4..8) return
     dao.updateMasterPin(cleanPin)
     dao.updateChildUninstallPin(cleanPin)
-    com.example.util.BootPrefs.saveMasterPin(context, cleanPin)
+    com.example.util.BootPrefs.saveMasterPin(context, cleanPin, explicitUserChange = true)
+    com.example.util.BootPrefs.resetPinFailures(context)
     for (child in dao.getAllChildrenOnce()) {
       cloudSync.sendRemoteCommand(child.id, "SET_MASTER_PIN", cleanPin)
     }
@@ -2046,8 +2078,12 @@ class ParentalControlRepository(private val context: Context) {
     if (cleanInput.length !in 4..8) return false
     val bootPin = com.example.util.BootPrefs.getMasterPin(context)
     val config = dao.getFamilyConfigOnce() ?: return cleanInput == bootPin
-    val masterPin = config.parentMasterPin.takeIf { it.isNotBlank() } ?: bootPin
-    val uninstallPin = config.childUninstallPin.takeIf { it.isNotBlank() } ?: masterPin
+    val masterPin = com.example.util.BootPrefs.resolveAuthoritativePin(
+      roomMasterPin = config.parentMasterPin,
+      roomUninstallPin = config.childUninstallPin,
+      bootPrefsPin = bootPin
+    )
+    val uninstallPin = config.childUninstallPin.takeIf { it.isNotBlank() && it != com.example.util.BootPrefs.DEFAULT_PIN } ?: masterPin
     return cleanInput == masterPin || cleanInput == uninstallPin
   }
 
@@ -2055,7 +2091,7 @@ class ParentalControlRepository(private val context: Context) {
     val cleanPin = newPin.filter { it.isDigit() }
     if (cleanPin.length in 4..8) {
       dao.updateChildUninstallPin(cleanPin)
-      com.example.util.BootPrefs.saveMasterPin(context, cleanPin)
+      com.example.util.BootPrefs.saveMasterPin(context, cleanPin, explicitUserChange = true)
     }
   }
 

@@ -35,6 +35,194 @@ object AppEnergyMeter {
   @Volatile
   private var lastReading: Reading? = null
 
+  // Скользящее окно реального процессорного времени (Pro.92: исключает пусковой 5с всплеск старта!)
+  private val cpuSampleLock = Any()
+  private var cpuWindowStartWallMs: Long = 0L
+  private var cpuWindowStartCpuMs: Long = 0L
+  @Volatile
+  private var lastComputedCpuPercent1m: Float = -1f
+  @Volatile
+  private var isCpuSampleReady: Boolean = false
+
+  // Лёгкий профилировщик активности модулей за последнюю минуту (AtomicInteger — 0 фоновых потоков!)
+  enum class ModuleKind {
+    NETWORK,
+    ACCESSIBILITY,
+    BACKGROUND_TICK,
+    GPS,
+    SCREEN_CAPTURE
+  }
+
+  data class ModuleActivitySnapshot(
+    val networkPacketsPerMin: Int,
+    val a11yEventsPerMin: Int,
+    val bgTicksPerMin: Int,
+    val gpsFixesPerMin: Int,
+    val screenCapturesPerMin: Int,
+    val windowSeconds: Int
+  )
+
+  private val moduleWindowLock = Any()
+  @Volatile private var moduleWindowStartMs: Long = 0L
+  private val curNet = java.util.concurrent.atomic.AtomicInteger(0)
+  private val curA11y = java.util.concurrent.atomic.AtomicInteger(0)
+  private val curBg = java.util.concurrent.atomic.AtomicInteger(0)
+  private val curGps = java.util.concurrent.atomic.AtomicInteger(0)
+  private val curScreen = java.util.concurrent.atomic.AtomicInteger(0)
+  @Volatile private var prevModuleSnapshot = ModuleActivitySnapshot(0, 0, 0, 0, 0, 0)
+
+  fun recordModuleEvent(kind: ModuleKind, nowMs: Long = System.currentTimeMillis()) {
+    rotateModuleWindowIfNeeded(nowMs)
+    when (kind) {
+      ModuleKind.NETWORK -> curNet.incrementAndGet()
+      ModuleKind.ACCESSIBILITY -> curA11y.incrementAndGet()
+      ModuleKind.BACKGROUND_TICK -> curBg.incrementAndGet()
+      ModuleKind.GPS -> curGps.incrementAndGet()
+      ModuleKind.SCREEN_CAPTURE -> curScreen.incrementAndGet()
+    }
+  }
+
+  private fun rotateModuleWindowIfNeeded(nowMs: Long) {
+    val start = moduleWindowStartMs
+    if (start == 0L) {
+      synchronized(moduleWindowLock) {
+        if (moduleWindowStartMs == 0L) moduleWindowStartMs = nowMs
+      }
+      return
+    }
+    if (nowMs - start >= 60_000L) {
+      synchronized(moduleWindowLock) {
+        if (nowMs - moduleWindowStartMs >= 60_000L) {
+          prevModuleSnapshot = ModuleActivitySnapshot(
+            networkPacketsPerMin = curNet.getAndSet(0),
+            a11yEventsPerMin = curA11y.getAndSet(0),
+            bgTicksPerMin = curBg.getAndSet(0),
+            gpsFixesPerMin = curGps.getAndSet(0),
+            screenCapturesPerMin = curScreen.getAndSet(0),
+            windowSeconds = ((nowMs - moduleWindowStartMs) / 1000L).toInt().coerceAtLeast(1)
+          )
+          moduleWindowStartMs = nowMs
+        }
+      }
+    }
+  }
+
+  fun readModuleActivitySnapshot(nowMs: Long = System.currentTimeMillis()): ModuleActivitySnapshot {
+    rotateModuleWindowIfNeeded(nowMs)
+    val start = moduleWindowStartMs
+    val elapsedSec = if (start > 0L) ((nowMs - start) / 1000L).toInt().coerceAtLeast(1) else 1
+    // Если текущее окно уже накопило >= 10 с, показываем текущие живые счётчики; иначе сумму с предыдущим окном
+    return if (elapsedSec >= 10 || prevModuleSnapshot.windowSeconds == 0) {
+      ModuleActivitySnapshot(
+        networkPacketsPerMin = curNet.get(),
+        a11yEventsPerMin = curA11y.get(),
+        bgTicksPerMin = curBg.get(),
+        gpsFixesPerMin = curGps.get(),
+        screenCapturesPerMin = curScreen.get(),
+        windowSeconds = elapsedSec
+      )
+    } else {
+      prevModuleSnapshot
+    }
+  }
+
+  fun resetModuleActivityForTest() {
+    synchronized(moduleWindowLock) {
+      moduleWindowStartMs = 0L
+      curNet.set(0)
+      curA11y.set(0)
+      curBg.set(0)
+      curGps.set(0)
+      curScreen.set(0)
+      prevModuleSnapshot = ModuleActivitySnapshot(0, 0, 0, 0, 0, 0)
+    }
+  }
+
+  /**
+   * Вычисляет реальный % загрузки CPU процессом за интервал (ΔcpuMs / ΔwallMs * 100),
+   * ограниченный диапазоном 0.0..100.0%.
+   */
+  fun computeCpuPercent(deltaCpuMs: Long, deltaWallMs: Long): Float {
+    if (deltaWallMs <= 0L || deltaCpuMs < 0L) return 0f
+    val pct = (deltaCpuMs.toDouble() / deltaWallMs.toDouble()) * 100.0
+    return pct.coerceIn(0.0, 100.0).toFloat()
+  }
+
+  /**
+   * Чистая тестируемая логика расчёта устойчивой нагрузки CPU без пускового 5-секундного всплеска.
+   * Возвращает null, если процесс запущен меньше 5 с назад или ещё не набралось окно >= 4 с.
+   */
+  internal fun computeSustainedCpuSample(
+    nowWallMs: Long,
+    nowCpuMs: Long,
+    procStartWallMs: Long,
+    windowStartWallMs: Long,
+    windowStartCpuMs: Long
+  ): Pair<Float?, Boolean> {
+    val uptimeMs = nowWallMs - procStartWallMs
+    if (uptimeMs < 5_000L) {
+      return Pair(null, true) // Ещё идёт холодный старт — переносим точку отсчёта
+    }
+    if (windowStartWallMs <= 0L) {
+      return Pair(null, true) // Фиксируем базовую точку ПОСЛЕ холодного старта
+    }
+    val dWall = nowWallMs - windowStartWallMs
+    if (dWall < 4_000L) {
+      return Pair(null, false)
+    }
+    val dCpu = (nowCpuMs - windowStartCpuMs).coerceAtLeast(0L)
+    val pct = computeCpuPercent(dCpu, dWall)
+    val shouldRotate = dWall >= 60_000L
+    return Pair(pct, shouldRotate)
+  }
+
+  fun isSustainedCpuReady(): Boolean = isCpuSampleReady
+
+  fun resetSustainedCpuWindow() {
+    try {
+      val nowWall = android.os.SystemClock.elapsedRealtime()
+      val nowCpu = android.os.Process.getElapsedCpuTime().coerceAtLeast(0L)
+      synchronized(cpuSampleLock) {
+        cpuWindowStartWallMs = nowWall
+        cpuWindowStartCpuMs = nowCpu
+        lastComputedCpuPercent1m = -1f
+        isCpuSampleReady = false
+      }
+    } catch (_: Exception) {}
+  }
+
+  /**
+   * Возвращает реальный устойчивый расход CPU процесса KidsGuard в фоне (в процентах),
+   * БЕЗ пускового всплеска холодного старта (Pro.92).
+   */
+  fun measureProcessCpuPercent1m(): Float {
+    return try {
+      val nowWall = android.os.SystemClock.elapsedRealtime()
+      val nowCpu = android.os.Process.getElapsedCpuTime().coerceAtLeast(0L)
+      val procStartWall = android.os.Process.getStartElapsedRealtime()
+      synchronized(cpuSampleLock) {
+        val (samplePct, shouldResetAnchor) = computeSustainedCpuSample(
+          nowWallMs = nowWall,
+          nowCpuMs = nowCpu,
+          procStartWallMs = procStartWall,
+          windowStartWallMs = cpuWindowStartWallMs,
+          windowStartCpuMs = cpuWindowStartCpuMs
+        )
+        if (samplePct != null) {
+          lastComputedCpuPercent1m = samplePct
+          isCpuSampleReady = true
+        }
+        if (shouldResetAnchor) {
+          cpuWindowStartWallMs = nowWall
+          cpuWindowStartCpuMs = nowCpu
+        }
+        if (lastComputedCpuPercent1m >= 0f) lastComputedCpuPercent1m else 0f
+      }
+    } catch (_: Exception) {
+      lastComputedCpuPercent1m.takeIf { it >= 0f } ?: 0f
+    }
+  }
+
   data class Reading(
     val appPercent: Int,
     val mahPerHour: Float,

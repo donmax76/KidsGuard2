@@ -642,5 +642,33 @@ interface KidsGuardDao {
       AND LOWER(packageName) LIKE 'web:%'
   """)
   suspend fun deleteWebsiteHistoryForChild(childId: Long)
+
+  @Query("SELECT * FROM offline_activity_logs WHERE LOWER(packageName) LIKE 'web:%'")
+  suspend fun getAllWebsiteActivityLogsOnce(): List<OfflineActivityLogEntity>
+
+  @Query("DELETE FROM offline_activity_logs WHERE id IN (:ids)")
+  suspend fun deleteOfflineActivityLogsByIds(ids: List<Long>)
+
+  /**
+   * Pro.94: Автоматически очищает из базы фоновые служебные DNS-опросы приложений
+   * (whatsapp.net, graph.facebook.com, z-m-gateway, fastly-edge, pangle.io, aliyun, mediation.goog, resolver.arpa и др.)
+   * и устаревшие сырые DNS-строки без имени браузера, оставляя только реальные сайты из браузера.
+   */
+  @androidx.room.Transaction
+  suspend fun purgeDnsNoiseFromActivityLogs(): Int {
+    val noiseIds = getAllWebsiteActivityLogsOnce()
+      .filter { log ->
+        com.example.service.KidsGuardDnsFilterVpnService.isLegacyDnsOnlyActivityLog(
+          packageName = log.packageName,
+          windowTitle = log.windowTitle
+        )
+      }
+      .map { it.id }
+    if (noiseIds.isEmpty()) return 0
+    noiseIds.chunked(200).forEach { batch ->
+      deleteOfflineActivityLogsByIds(batch)
+    }
+    return noiseIds.size
+  }
 }
 

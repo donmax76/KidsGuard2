@@ -56,7 +56,46 @@ class KidsGuardAccessibilityService : AccessibilityService() {
     @Volatile private var lastGuardCheckMs: Long = 0L
     @Volatile private var guardBlocked: Boolean = false
 
-    fun activateLiveStreamingWindow(durationMs: Long = 90_000L) {
+    @Volatile
+    private var liveStreamWakeSignal: kotlinx.coroutines.CompletableDeferred<Unit> =
+      kotlinx.coroutines.CompletableDeferred()
+
+    internal fun signalLiveStreamWake() {
+      val current = liveStreamWakeSignal
+      if (!current.isCompleted) {
+        current.complete(Unit)
+      }
+    }
+
+    internal suspend fun awaitLiveStreamActivation() {
+      val current = liveStreamWakeSignal
+      if (current.isCompleted) {
+        liveStreamWakeSignal = kotlinx.coroutines.CompletableDeferred()
+      }
+      liveStreamWakeSignal.await()
+    }
+
+    @Volatile
+    private var lastImmediateCaptureRequestMs: Long = 0L
+
+    internal const val SINGLE_SHOT_CAPTURE_COOLDOWN_MS = 2_500L
+    internal const val LIVE_LOOP_CAPTURE_COOLDOWN_MS = 850L
+
+    internal fun shouldAllowImmediateCapture(
+      nowMs: Long,
+      lastCaptureMs: Long,
+      isLiveStreaming: Boolean
+    ): Boolean {
+      if (lastCaptureMs <= 0L) return true
+      val minGap = if (isLiveStreaming) LIVE_LOOP_CAPTURE_COOLDOWN_MS else SINGLE_SHOT_CAPTURE_COOLDOWN_MS
+      return (nowMs - lastCaptureMs) >= minGap
+    }
+
+    internal fun shouldTriggerCaptureOnCommand(command: String): Boolean {
+      return command == "TAKE_SCREENSHOT" || command == "START_LIVE_STREAM"
+    }
+
+    fun activateLiveStreamingWindow(durationMs: Long = 60_000L) {
       val now = System.currentTimeMillis()
       if (!isLiveStreamingToParent || liveSessionStartedMs == 0L || (now - liveSessionStartedMs > LIVE_SESSION_MAX_MS)) {
         liveSessionStartedMs = now
@@ -65,6 +104,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
       lastGuardCheckMs = now
       isLiveStreamingToParent = true
       liveStreamRequestedUntilMs = now + durationMs
+      signalLiveStreamWake()
       // Сразу подключаем реальную отдачу кадров MediaProjection и делаем мгновенный снимок.
       com.example.util.ScreenShotManager.setLiveCaptureActive(true)
       instance?.triggerImmediateCaptureNow()
@@ -133,20 +173,387 @@ class KidsGuardAccessibilityService : AccessibilityService() {
 
     fun isAccessibilityEnabled(): Boolean = instance != null
 
+    const val SETTINGS_GUARD_PACKAGE_TOKEN = "__settings_guard__"
+
+    @Volatile
+    private var settingsGuardPassUntilMs: Long = 0L
+
+    private val sharedTemporaryPinUnlockedPackages = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    fun grantTemporaryPinUnlock(packageName: String, durationMs: Long = 15L * 60_000L) {
+      val cleanPkg = packageName.trim().lowercase()
+      if (cleanPkg.isBlank()) return
+      if (cleanPkg == SETTINGS_GUARD_PACKAGE_TOKEN) {
+        grantSettingsGuardPass(5L * 60_000L)
+        instance?.dismissOverlayFromGatekeeperActivity()
+        return
+      }
+      sharedTemporaryPinUnlockedPackages[cleanPkg] = System.currentTimeMillis() + durationMs
+      instance?.grantTemporaryPinUnlockForPackage(cleanPkg, durationMs)
+    }
+
+    fun isPackageTemporarilyUnlocked(packageName: String?): Boolean {
+      val cleanPkg = packageName?.trim()?.lowercase().orEmpty()
+      if (cleanPkg.isBlank()) return false
+      val until = sharedTemporaryPinUnlockedPackages[cleanPkg] ?: return false
+      if (System.currentTimeMillis() <= until) return true
+      sharedTemporaryPinUnlockedPackages.remove(cleanPkg)
+      return false
+    }
+
+    fun grantSettingsGuardPass(durationMs: Long = 5L * 60_000L) {
+      val target = System.currentTimeMillis() + durationMs
+      if (target > settingsGuardPassUntilMs) {
+        settingsGuardPassUntilMs = target
+      }
+    }
+
+    fun isSettingsGuardPassActive(nowMs: Long = System.currentTimeMillis()): Boolean {
+      return nowMs <= settingsGuardPassUntilMs
+    }
+
+    fun shouldBypassSettingsGuard(
+      isSettingUpPermissions: Boolean,
+      nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+      return isSettingUpPermissions || nowMs <= settingsGuardPassUntilMs
+    }
+
+    fun resetSettingsGuardPassForTest() {
+      settingsGuardPassUntilMs = 0L
+    }
+
+    /**
+     * Защита от полного зависания UI при открытом PIN-оверлее (Pro.90):
+     * Пока поверх Настроек открыт экран ввода PIN родителя, запрещаем повторный вход
+     * обработчика Accessibility (0 вызовов rootInActiveWindow / Binder IPC на главном потоке!).
+     */
+    internal fun shouldSkipEventWhileOverlayActive(
+      hasOverlayView: Boolean,
+      isOverlayTotalLock: Boolean,
+      currentOverlayPkg: String?,
+      eventPkgLower: String,
+      selfPkgLower: String
+    ): Boolean {
+      if (!hasOverlayView) return false
+      if (!isOverlayTotalLock && currentOverlayPkg == SETTINGS_GUARD_PACKAGE_TOKEN) {
+        return true
+      }
+      if (eventPkgLower.isNotBlank() && eventPkgLower == selfPkgLower) {
+        return true
+      }
+      return false
+    }
+
+    /**
+     * Жёсткий троттлинг событий TYPE_WINDOW_CONTENT_CHANGED для ВСЕХ пакетов,
+     * включая Настройки и MIUI SecurityCenter (никогда не отключаем троттлинг для Settings!).
+     */
+    internal fun shouldThrottleContentEvent(
+      eventType: Int,
+      packageName: String,
+      prevPackageName: String?,
+      isSettingsOrSecurityPkg: Boolean,
+      isBrowserApp: Boolean,
+      nowMs: Long,
+      lastProcessedMs: Long
+    ): Boolean {
+      if (eventType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) return false
+      if (packageName != prevPackageName) return false
+      val minIntervalMs = when {
+        isSettingsOrSecurityPkg -> 450L
+        isBrowserApp -> 1_000L
+        else -> 4_000L
+      }
+      return (nowMs - lastProcessedMs) < minIntervalMs
+    }
+
+    private val blockedAppShadeAliases: Map<String, List<String>> = mapOf(
+      "com.zhiliaoapp.musically" to listOf("tiktok", "тикток", "тик ток"),
+      "com.ss.android.ugc.trill" to listOf("tiktok", "тикток", "тик ток"),
+      "com.ss.android.ugc.aweme" to listOf("tiktok", "douyin", "тикток"),
+      "org.telegram.messenger" to listOf("telegram", "телеграм"),
+      "org.telegram.messenger.web" to listOf("telegram", "телеграм"),
+      "org.thunderdog.challegram" to listOf("telegram", "телеграм"),
+      "com.whatsapp" to listOf("whatsapp", "ватсап", "вотсап"),
+      "com.whatsapp.w4b" to listOf("whatsapp", "ватсап"),
+      "com.instagram.android" to listOf("instagram", "инстаграм"),
+      "com.vkontakte.android" to listOf("вконтакте", "vk мессенджер", "vkontakte"),
+      "com.vk.im" to listOf("vk мессенджер", "вконтакте"),
+      "com.snapchat.android" to listOf("snapchat", "снапчат"),
+      "com.google.android.youtube" to listOf("youtube", "ютуб"),
+      "com.discord" to listOf("discord", "дискорд"),
+      "com.viber.voip" to listOf("viber", "вайбер"),
+      "video.like" to listOf("likee", "лайки"),
+      "com.roblox.client" to listOf("roblox", "роблокс"),
+      "com.supercell.brawlstars" to listOf("brawl stars", "бравл старс")
+    )
+
+    /**
+     * Проверяет, содержит ли открытая шторка уведомлений (или быстрый ответ в уведомлении)
+     * текст/заголовок какого-либо заблокированного приложения.
+     */
+    fun isBlockedAppMentionedInShadeSample(
+      sampleLower: String,
+      blockedLabelsToPkg: Map<String, String>,
+      blockedPackages: Set<String> = emptySet(),
+      temporarilyUnlocked: Set<String> = emptySet()
+    ): String? {
+      if (sampleLower.isBlank()) return null
+      // 1. Проверяем известные псевдонимы популярных мессенджеров и соцсетей для заблокированных пакетов
+      for (pkg in blockedPackages) {
+        val lowPkg = pkg.trim().lowercase()
+        if (lowPkg.isBlank() || lowPkg in temporarilyUnlocked) continue
+        val aliases = blockedAppShadeAliases[lowPkg] ?: continue
+        for (alias in aliases) {
+          if (alias.length >= 4 && sampleLower.contains(alias)) {
+            return lowPkg
+          }
+        }
+      }
+      // 2. Проверяем точные названия заблокированных программ из списка установленных приложений
+      for ((label, pkg) in blockedLabelsToPkg) {
+        val lowPkg = pkg.trim().lowercase()
+        if (lowPkg.isBlank() || lowPkg in temporarilyUnlocked) continue
+        val cleanLabel = label.trim().lowercase()
+        if (cleanLabel.length < 4) continue
+        if (sampleLower.contains(cleanLabel)) {
+          return lowPkg
+        }
+      }
+      return null
+    }
+
+    internal fun isHomeLauncherPackage(pkgLower: String): Boolean {
+      if (pkgLower.isBlank()) return false
+      return pkgLower == "com.miui.home" ||
+        pkgLower == "com.mi.android.globallauncher" ||
+        pkgLower == "com.poco.launcher" ||
+        pkgLower.contains("launcher") ||
+        pkgLower == "com.google.android.apps.nexuslauncher" ||
+        pkgLower == "com.sec.android.app.launcher" ||
+        pkgLower == "com.huawei.android.launcher" ||
+        pkgLower == "com.oppo.launcher" ||
+        pkgLower == "com.coloros.launcher" ||
+        pkgLower == "com.bbk.launcher2" ||
+        pkgLower == "com.transsion.hilauncher" ||
+        pkgLower == "com.transsion.xoslauncher" ||
+        pkgLower == "com.teslacoilsw.launcher" ||
+        pkgLower == "com.microsoft.launcher"
+    }
+
+    /**
+     * Предпусковой перехват нажатия на иконку рабочего стола (0 мс до старта Activity):
+     * Строгое совпадение имени иконки с заблокированной программой или её официальным псевдонимом,
+     * чтобы мгновенно показать сообщение-блокировку и НЕ дать приложению даже начать запуск.
+     */
+    internal fun matchClickedLauncherLabelToBlockedPackage(
+      clickedLabelRaw: String,
+      blockedLabelsToPkg: Map<String, String>,
+      blockedPackages: Set<String>,
+      temporarilyUnlocked: Set<String> = emptySet()
+    ): String? {
+      val clean = clickedLabelRaw
+        .trim()
+        .lowercase()
+        .replace('\u00A0', ' ')
+        .replace(Regex("\\s+"), " ")
+      if (clean.length < 2 || clean.length > 64) return null
+
+      // 1. Точное совпадение с названием заблокированной программы
+      val exactPkg = blockedLabelsToPkg[clean]?.trim()?.lowercase()
+      if (!exactPkg.isNullOrBlank() && exactPkg !in temporarilyUnlocked) {
+        return exactPkg
+      }
+
+      // 2. Совпадение с MIUI-подписью вида "YouTube, 2 уведомления" или "TikTok — открыть"
+      val firstSegment = clean.substringBefore(',').substringBefore('·').substringBefore(" —").trim()
+      if (firstSegment.length >= 2 && firstSegment != clean) {
+        val segPkg = blockedLabelsToPkg[firstSegment]?.trim()?.lowercase()
+        if (!segPkg.isNullOrBlank() && segPkg !in temporarilyUnlocked) {
+          return segPkg
+        }
+      }
+
+      // 3. Проверка известных псевдонимов популярных приложений
+      for (pkg in blockedPackages) {
+        val lowPkg = pkg.trim().lowercase()
+        if (lowPkg.isBlank() || lowPkg in temporarilyUnlocked) continue
+        val aliases = blockedAppShadeAliases[lowPkg] ?: continue
+        if (aliases.any { it == clean || it == firstSegment }) {
+          return lowPkg
+        }
+      }
+      return null
+    }
+
+    /**
+     * Вычисляет минимально необходимый набор событий Accessibility и таймаут:
+     * - На рабочем столе: TYPE_WINDOW_STATE_CHANGED | TYPE_VIEW_CLICKED с таймаутом 0 мс (мгновенный перехват иконки!)
+     * - В браузере (если есть правила сайтов) / Настройках: добавляем TYPE_WINDOW_CONTENT_CHANGED (350 мс)
+     * - В обычных программах/играх: ТОЛЬКО TYPE_WINDOW_STATE_CHANGED (0 мс, 0% фоновой нагрузки!)
+     */
+    internal fun computeDynamicAccessibilityConfig(
+      pkgLower: String,
+      isBrowserApp: Boolean,
+      hasBlockedWebRules: Boolean
+    ): Pair<Int, Long> {
+      val isSettingsLike = pkgLower == "com.android.settings" ||
+        pkgLower.contains("packageinstaller") ||
+        pkgLower.contains("securitycenter") ||
+        pkgLower.contains("apkinstaller")
+      val needsContent = isSettingsLike || (isBrowserApp && hasBlockedWebRules)
+      return when {
+        needsContent -> Pair(
+          AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
+          350L
+        )
+        isHomeLauncherPackage(pkgLower) || pkgLower == "com.android.systemui" -> Pair(
+          AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or AccessibilityEvent.TYPE_VIEW_CLICKED,
+          0L
+        )
+        else -> Pair(
+          AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
+          0L
+        )
+      }
+    }
+
+    /**
+     * Pro.95: При активной блокировке конкретного пакета НИКОГДА не пропускаем повторный выброс
+     * из-за 550-мс паузы (иначе окно, открывшееся через 100–250 мс после перехвата нажатия на иконку,
+     * успевало проскочить на 1–2 секунды со звуком!).
+     */
+    internal fun shouldBypassEjectThrottleForBlockedApp(
+      blockedPkgLower: String,
+      nowMs: Long,
+      lastEjectMs: Long,
+      needAggressiveExit: Boolean
+    ): Boolean {
+      if (blockedPkgLower.isNotBlank()) {
+        return (nowMs - lastEjectMs) >= 60L
+      }
+      val minGapMs = if (needAggressiveExit) 200L else 450L
+      return (nowMs - lastEjectMs) >= minGapMs
+    }
+
+    /**
+     * Pro.95: Проверяет, открыта ли заблокированная родителем программа прямо сейчас на телефоне ребёнка,
+     * по всем 5 источникам (чтобы клавиатура, тост или шторка SystemUI никогда не мешали мгновенно закрыть её).
+     */
+    internal fun shouldEjectCurrentlyOpenAppOnRemoteBlock(
+      blockedPkgLower: String,
+      currentForegroundPkg: String?,
+      lastRealUserPkg: String?,
+      rootWindowPkg: String?,
+      usageStatsTopPkg: String?,
+      visibleWindowPkgs: Collection<String> = emptyList()
+    ): Boolean {
+      val target = blockedPkgLower.trim().lowercase()
+      if (target.isBlank()) return false
+      if (currentForegroundPkg?.trim()?.lowercase() == target) return true
+      if (lastRealUserPkg?.trim()?.lowercase() == target) return true
+      if (rootWindowPkg?.trim()?.lowercase() == target) return true
+      if (usageStatsTopPkg?.trim()?.lowercase() == target) return true
+      return visibleWindowPkgs.any { it.trim().lowercase() == target }
+    }
+
+    /**
+     * Pro.95: Очищает и объединяет текстовые подписи нажатой иконки рабочего стола/папки
+     * (включая дочерние TextView внутри контейнера иконки MIUI/HyperOS/OneUI).
+     */
+    internal fun extractClickedLauncherLabelCandidates(
+      eventTexts: List<String>,
+      eventContentDesc: String?,
+      nodeTexts: List<String>
+    ): List<String> {
+      val out = LinkedHashSet<String>()
+      for (t in eventTexts) {
+        val c = t.trim()
+        if (c.isNotBlank()) out.add(c)
+      }
+      eventContentDesc?.trim()?.takeIf { it.isNotBlank() }?.let { out.add(it) }
+      for (t in nodeTexts) {
+        val c = t.trim()
+        if (c.isNotBlank()) out.add(c)
+      }
+      return out.toList()
+    }
+
+    fun syncSinglePackageBlockState(context: Context, packageName: String, isBlocked: Boolean) {
+      val inst = instance
+      if (inst != null) {
+        inst.setPackageBlockedImmediate(packageName, isBlocked)
+      } else {
+        com.example.util.BootPrefs.saveBlockedPackage(context.applicationContext, packageName, isBlocked)
+      }
+    }
+
+    fun isTotalLockOverlayShowing(): Boolean {
+      val inst = instance ?: return false
+      return inst.overlayView != null && inst.isOverlayForTotalDeviceLock
+    }
+
     /** Текущая открытая программа — для короткого CHILD_PONG родителю. */
     fun currentForegroundApp(): String =
       instance?.currentForegroundAppLabel?.takeIf { it.isNotBlank() } ?: "Главный экран Android"
 
+    @Volatile
+    private var activePermanentAudioFocusRequest: Any? = null
+
+    private val audioMuteLock = Any()
+    private var didTemporarilyMuteMediaStream: Boolean = false
+    private var unmuteMediaRunnable: Runnable? = null
+
     /**
-     * Полностью останавливает аудио/видеопоток запрещённой программы (0 мс)
-     * и многократно завершает её фоновые процессы, чтобы она не могла играть в фоне или в карусели Недавних.
+     * Pro.95: Мгновенно (0 мс) и навсегда останавливает аудио/видеопоток запрещённой программы:
+     * 1) Кратковременно мьютит STREAM_MUSIC на 1.4 с (с гарантированным восстановлением), чтобы не было ни 1 мс «хвоста» звука.
+     * 2) Захватывает ПОСТОЯННЫЙ AUDIOFOCUS_GAIN (а не TRANSIENT с отпусканием через 350 мс, которое раньше возобновляло звук!).
+     * 3) Отправляет системные MEDIA_PAUSE / MEDIA_STOP и многократно завершает процессы приложения.
      */
     fun killBlockedPackageCompletely(context: Context, packageName: String) {
       val cleanPkg = packageName.trim()
       if (cleanPkg.isBlank()) return
+      val appCtx = context.applicationContext
       try {
-        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager
+        val audioManager = appCtx.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager
         if (audioManager != null) {
+          // 1. Кратковременный мгновенный mute медиа-потока на время выгрузки процесса (гарантированный auto-unmute через 1.4 с)
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            try {
+              val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+              synchronized(audioMuteLock) {
+                unmuteMediaRunnable?.let { mainHandler.removeCallbacks(it) }
+                if (!didTemporarilyMuteMediaStream && !audioManager.isStreamMute(android.media.AudioManager.STREAM_MUSIC)) {
+                  audioManager.adjustStreamVolume(
+                    android.media.AudioManager.STREAM_MUSIC,
+                    android.media.AudioManager.ADJUST_MUTE,
+                    0
+                  )
+                  didTemporarilyMuteMediaStream = true
+                }
+                val restoreTask = Runnable {
+                  synchronized(audioMuteLock) {
+                    if (didTemporarilyMuteMediaStream) {
+                      try {
+                        audioManager.adjustStreamVolume(
+                          android.media.AudioManager.STREAM_MUSIC,
+                          android.media.AudioManager.ADJUST_UNMUTE,
+                          0
+                        )
+                      } catch (_: Exception) {}
+                      didTemporarilyMuteMediaStream = false
+                    }
+                    unmuteMediaRunnable = null
+                  }
+                }
+                unmuteMediaRunnable = restoreTask
+                mainHandler.postDelayed(restoreTask, 1_400L)
+              }
+            } catch (_: Exception) {}
+          }
+
+          // 2. Команды паузы и остановки активного медиаплеера
           try {
             val downPause = android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_MEDIA_PAUSE)
             val upPause = android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_MEDIA_PAUSE)
@@ -157,26 +564,39 @@ class KidsGuardAccessibilityService : AccessibilityService() {
             audioManager.dispatchMediaKeyEvent(downStop)
             audioManager.dispatchMediaKeyEvent(upStop)
           } catch (_: Exception) {}
+
+          // 3. ПОСТОЯННЫЙ AUDIOFOCUS_GAIN (БЕЗ abandon через 350 мс!), чтобы YouTube/TikTok/игры НЕ возобновляли звук!
           try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-              val req = android.media.AudioFocusRequest.Builder(android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE).build()
+              val attrs = android.media.AudioAttributes.Builder()
+                .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MUSIC)
+                .build()
+              val req = android.media.AudioFocusRequest.Builder(android.media.AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(attrs)
+                .setAcceptsDelayedFocusGain(false)
+                .setWillPauseWhenDucked(true)
+                .setOnAudioFocusChangeListener { /* удерживаем фокус, чтобы запрещённый плеер не восстановился */ }
+                .build()
+              activePermanentAudioFocusRequest = req
               audioManager.requestAudioFocus(req)
-              android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-                try { audioManager.abandonAudioFocusRequest(req) } catch (_: Exception) {}
-              }, 350L)
             } else {
               @Suppress("DEPRECATION")
-              audioManager.requestAudioFocus(null, android.media.AudioManager.STREAM_MUSIC, android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+              audioManager.requestAudioFocus(
+                null,
+                android.media.AudioManager.STREAM_MUSIC,
+                android.media.AudioManager.AUDIOFOCUS_GAIN
+              )
             }
           } catch (_: Exception) {}
         }
       } catch (_: Exception) {}
 
       try {
-        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+        val am = appCtx.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
         am?.killBackgroundProcesses(cleanPkg)
         CoroutineScope(Dispatchers.IO).launch {
-          for (waitMs in listOf(80L, 180L, 350L, 700L)) {
+          for (waitMs in listOf(60L, 140L, 280L, 550L, 1_100L)) {
             delay(waitMs)
             try { am?.killBackgroundProcesses(cleanPkg) } catch (_: Exception) {}
           }
@@ -199,6 +619,12 @@ class KidsGuardAccessibilityService : AccessibilityService() {
   private var currentBlockedOverlayPackage: String? = null
 
   @Volatile
+  private var isAutomatingSystemLocationToggle: Boolean = false
+
+  private val mainUiHandler = android.os.Handler(android.os.Looper.getMainLooper())
+  private var keepScreenOnClearRunnable: Runnable? = null
+
+  @Volatile
   private var lastContentEventProcessedMs: Long = 0L
 
   @Volatile
@@ -214,6 +640,18 @@ class KidsGuardAccessibilityService : AccessibilityService() {
   private var lastBlockedAppEjectMs: Long = 0L
 
   @Volatile
+  private var lastBlockedEjectedAtMs: Long = 0L
+
+  @Volatile
+  private var lastShadeCollapseMs: Long = 0L
+
+  @Volatile
+  private var lastMultiWindowScanMs: Long = 0L
+
+  @Volatile
+  private var lastGuardedSettingsPkg: String? = null
+
+  @Volatile
   private var isContentEventsEnabledInServiceInfo: Boolean = true
 
   @Volatile
@@ -225,10 +663,20 @@ class KidsGuardAccessibilityService : AccessibilityService() {
   @Volatile
   private var lastLoggedBrowserDomainMs: Long = 0L
 
+  @Volatile
+  private var lastWebRedirectAtMs: Long = 0L
+
+  private var webFilterBannerView: View? = null
+  private var webFilterBannerHideJob: Job? = null
+
   private var otaAutoClickWatcherJob: kotlinx.coroutines.Job? = null
 
   @Volatile
   private var isChildDeviceRole = false
+
+  // Последняя реальная пользовательская программа (не сбивается клавиатурой/шторкой SystemUI) — для 0-мс закрытия при удалённой блокировке
+  @Volatile
+  private var lastRealUserForegroundPackage: String? = null
 
   @Volatile
   private var blockedPackageNames = setOf<String>()
@@ -277,15 +725,25 @@ class KidsGuardAccessibilityService : AccessibilityService() {
       when (intent?.action) {
         Intent.ACTION_SCREEN_OFF -> {
           stopLiveStreamingWindow()
+          // Pro.94: При выключении экрана мгновенно останавливаем DNS VPN (0% фоновой нагрузки!)
+          KidsGuardDnsFilterVpnService.onBrowserForegroundStateChanged(
+            context = applicationContext,
+            isBrowserActive = false,
+            immediateStop = true
+          )
           acquireShortWakeLockAndPulse(reason = "SCREEN_OFF", captureScreenAfter = false)
         }
         Intent.ACTION_SCREEN_ON,
         Intent.ACTION_USER_PRESENT -> {
-          acquireShortWakeLockAndPulse(reason = "SCREEN_ON", captureScreenAfter = true)
+          // Pro.94: 0 фоновых снимков при пробуждении экрана
+          acquireShortWakeLockAndPulse(reason = "SCREEN_ON", captureScreenAfter = false)
+          if (intent.action == Intent.ACTION_USER_PRESENT) {
+            com.example.util.ChildUpdatePromptOverlay.showIfPendingOnUnlock(applicationContext)
+          }
         }
         Intent.ACTION_POWER_CONNECTED,
         Intent.ACTION_POWER_DISCONNECTED -> {
-          acquireShortWakeLockAndPulse(reason = "POWER_CHANGED", captureScreenAfter = DeviceUsageTracker.isInteractive(applicationContext))
+          acquireShortWakeLockAndPulse(reason = "POWER_CHANGED", captureScreenAfter = false)
         }
       }
     }
@@ -312,13 +770,8 @@ class KidsGuardAccessibilityService : AccessibilityService() {
   }
 
   private fun acquireShortWakeLockAndPulse(reason: String, captureScreenAfter: Boolean) {
-    try {
-      val pm = getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
-      val wl = pm?.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "KidsGuard:A11yPulseWake")
-      wl?.setReferenceCounted(false)
-      wl?.acquire(4_500L)
-    } catch (_: Exception) {}
-
+    // Pro.91: НЕ берём лишний PARTIAL_WAKE_LOCK в AccessibilityService (раньше он удерживался 4.5 с
+    // без release() при каждом включении/выключении экрана, раздувая процент питания на Xiaomi!).
     serviceScope.launch(Dispatchers.IO) {
       try {
         val dao = KidsGuardDatabase.getDatabase(applicationContext).kidsGuardDao()
@@ -374,6 +827,8 @@ class KidsGuardAccessibilityService : AccessibilityService() {
   override fun onCreate() {
     super.onCreate()
     instance = this
+    com.example.util.DeviceSecurityPermissionHelper.recordAccessibilityStateBeforeOta(applicationContext, forceEnabled = true)
+    LockOverlayService.hideA11yTamperShield(applicationContext)
     com.example.data.cloud.DirectP2pSocketEngine.appContext = applicationContext
     windowManager = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
     // Мгновенно (0 мс) загружаем список заблокированных программ и лимитов из защищённого хранилища ещё до старта Room
@@ -397,9 +852,18 @@ class KidsGuardAccessibilityService : AccessibilityService() {
         (bootCfg.permanentHardwareRole != "PARENT" && (bootBlocked.isNotEmpty() || bootCfg.pairingCode.length >= 6))) {
       isChildDeviceRole = true
       activeChildId = bootCfg.childId.takeIf { it > 0L } ?: 1L
-      if (!com.example.location.LiveLocationTracker.isEmulator()) {
+      // Мгновенно (0 мс) восстанавливаем сохранённую блокировку экрана после перезагрузки/рестарта!
+      if (com.example.util.BootPrefs.isDeviceLocked(applicationContext)) {
+        isDeviceLocked = true
+        com.example.data.cloud.RealtimeCloudRelay.setLocalAuthoritativeLock(activeChildId, true)
+        serviceScope.launch(Dispatchers.Main) {
+          enforceTotalLockFromService(com.example.util.BootPrefs.getDeviceLockReason(applicationContext))
+        }
+      }
+      if (!com.example.location.LiveLocationTracker.isEmulator() && isDeviceStorageUnlocked()) {
         try {
           com.example.data.cloud.DirectP2pSocketEngine.startEngine("CHILD", activeChildId)
+          KidsGuardDnsFilterVpnService.startOrSyncIfPrepared(applicationContext)
         } catch (_: Exception) {}
       }
     }
@@ -410,6 +874,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
 
   private fun rebuildBlockedLabelsIndex() {
     val map = mutableMapOf<String, String>()
+    val pm = applicationContext.packageManager
     for (pkg in blockedPackageNames) {
       val cleanPkg = pkg.trim()
       if (cleanPkg.isBlank()) continue
@@ -417,6 +882,21 @@ class KidsGuardAccessibilityService : AccessibilityService() {
       if (label.length >= 2) {
         map[label] = cleanPkg
       }
+      // Pro.95: Индексируем реальные подписи всех ярлыков рабочего стола (Launcher Activity),
+      // чтобы предпусковой перехват 0 мс распознавал любые локализованные/короткие подписи иконок!
+      try {
+        val launcherIntent = Intent(Intent.ACTION_MAIN).apply {
+          addCategory(Intent.CATEGORY_LAUNCHER)
+          setPackage(cleanPkg)
+        }
+        val activities = pm.queryIntentActivities(launcherIntent, 0)
+        for (ri in activities) {
+          val riLabel = ri.loadLabel(pm)?.toString()?.trim()?.lowercase().orEmpty()
+          if (riLabel.length >= 2) map[riLabel] = cleanPkg
+          val actLabel = ri.activityInfo?.loadLabel(pm)?.toString()?.trim()?.lowercase().orEmpty()
+          if (actLabel.length >= 2) map[actLabel] = cleanPkg
+        }
+      } catch (_: Exception) {}
       val lowPkg = cleanPkg.lowercase()
       when {
         lowPkg == "com.android.vending" || lowPkg.contains("vending") -> {
@@ -461,28 +941,48 @@ class KidsGuardAccessibilityService : AccessibilityService() {
     } else {
       blockedDomainsList.filter { it != cleanDomain }
     }
+    // Синхронизируем локальный DNS-фильтр (Слой 1), если выдано разрешение VPN
+    if (isChildDeviceRole) {
+      KidsGuardDnsFilterVpnService.updateBlockedRules(blockedDomainsList, blockedCategoriesSet)
+      KidsGuardDnsFilterVpnService.startOrSyncIfPrepared(applicationContext)
+    }
+    // Слой 2: НЕ блокируем сам браузер! Только уводим активную вкладку с запрещённого сайта на безопасную страницу.
     if (isBlocked && isChildDeviceRole) {
       val activePkg = currentForegroundPackage.orEmpty()
       if (isUniversalBrowserPackage(activePkg) &&
           (lastLoggedBrowserDomain == cleanDomain || lastLoggedBrowserDomain.endsWith(".$cleanDomain"))) {
         serviceScope.launch(Dispatchers.Main) {
-          showLockOverlay(
-            reasonText = "🌐 Сайт заблокирован родителем:\n$cleanDomain\n\nДоступ к этому сайту запрещён во всех браузерах.",
-            isDeviceTotalLock = false,
-            blockedPackageName = activePkg
+          redirectBlockedBrowserTab(
+            browserPackage = activePkg,
+            reasonText = "Сайт $cleanDomain заблокирован родителем",
+            blockedDomain = cleanDomain
           )
-          ejectBlockedAppToHome(activePkg)
         }
       }
     }
   }
 
-  fun grantTemporaryPinUnlockForPackage(packageName: String, durationMs: Long = 30 * 60_000L) {
-    val cleanPkg = packageName.trim()
+  fun grantTemporaryPinUnlockForPackage(packageName: String, durationMs: Long = 15L * 60_000L) {
+    val cleanPkg = packageName.trim().lowercase()
     if (cleanPkg.isBlank()) return
-    temporaryPinUnlockedPackages[cleanPkg] = System.currentTimeMillis() + durationMs
+    if (cleanPkg == SETTINGS_GUARD_PACKAGE_TOKEN) {
+      grantSettingsGuardPass(5L * 60_000L)
+      if (currentBlockedOverlayPackage?.lowercase() == SETTINGS_GUARD_PACKAGE_TOKEN) {
+        currentBlockedOverlayPackage = null
+      }
+      serviceScope.launch(Dispatchers.Main) {
+        if (!isDeviceLocked && !isOverlayForTotalDeviceLock) {
+          hideLockOverlay()
+          DeviceTotalLockManager.activeLockActivityCloser?.invoke()
+        }
+      }
+      return
+    }
+    val until = System.currentTimeMillis() + durationMs
+    temporaryPinUnlockedPackages[cleanPkg] = until
+    sharedTemporaryPinUnlockedPackages[cleanPkg] = until
     dirtyRecentsBlockedPackages.remove(cleanPkg)
-    if (currentBlockedOverlayPackage == cleanPkg) {
+    if (currentBlockedOverlayPackage?.lowercase() == cleanPkg) {
       currentBlockedOverlayPackage = null
     }
     serviceScope.launch(Dispatchers.Main) {
@@ -493,9 +993,11 @@ class KidsGuardAccessibilityService : AccessibilityService() {
   }
 
   fun isPackageTemporarilyUnlockedByPin(packageName: String): Boolean {
-    val until = temporaryPinUnlockedPackages[packageName.trim()] ?: return false
+    val cleanPkg = packageName.trim().lowercase()
+    if (isPackageTemporarilyUnlocked(cleanPkg)) return true
+    val until = temporaryPinUnlockedPackages[cleanPkg] ?: return false
     if (System.currentTimeMillis() <= until) return true
-    temporaryPinUnlockedPackages.remove(packageName.trim())
+    temporaryPinUnlockedPackages.remove(cleanPkg)
     return false
   }
 
@@ -510,24 +1012,57 @@ class KidsGuardAccessibilityService : AccessibilityService() {
   fun getCurrentBlockedOverlayPackage(): String? = currentBlockedOverlayPackage
 
   fun setPackageBlockedImmediate(packageName: String, isBlocked: Boolean) {
-    val cleanPkg = packageName.trim()
+    val cleanPkg = packageName.trim().lowercase()
     if (cleanPkg.isBlank() || DeviceUsageTracker.isWhitelistedCoreMdmPackage(applicationContext, cleanPkg)) return
     com.example.util.BootPrefs.saveBlockedPackage(applicationContext, cleanPkg, isBlocked)
+    // Уровень 1 (как на ПК): если KidsGuard является Device Owner — мгновенно замораживаем/размораживаем пакет на уровне ОС!
+    com.example.util.PrivilegedRightsController.applyOsPackageSuspension(
+      context = applicationContext,
+      packageName = packageName.trim(),
+      suspend = isBlocked
+    )
     if (isBlocked) {
       temporaryPinUnlockedPackages.remove(cleanPkg)
+      sharedTemporaryPinUnlockedPackages.remove(cleanPkg)
       blockedPackageNames = blockedPackageNames + cleanPkg
       rebuildBlockedLabelsIndex()
       dirtyRecentsBlockedPackages[cleanPkg] = System.currentTimeMillis()
-      killBlockedPackageCompletely(applicationContext, cleanPkg)
-      val activePkg = currentForegroundPackage
-      val rootPkg = try { rootInActiveWindow?.packageName?.toString() } catch (_: Exception) { null }
-      if (isChildDeviceRole && (activePkg == cleanPkg || rootPkg == cleanPkg)) {
-        val friendly = DeviceUsageTracker.getFriendlyAppLabel(applicationContext, cleanPkg)
+      killBlockedPackageCompletely(applicationContext, packageName.trim())
+      val bootCfgNow = com.example.util.BootPrefs.load(applicationContext)
+      val effectiveChildRole = isChildDeviceRole ||
+        bootCfgNow.permanentHardwareRole == "CHILD" ||
+        bootCfgNow.role == "CHILD"
+      if (effectiveChildRole) {
         serviceScope.launch(Dispatchers.Main) {
-          interceptAndGateBlockedApp(
-            packageName = cleanPkg,
-            reasonText = "Программа «$friendly» заблокирована родителем.\nВведите PIN-код родителя, чтобы открыть программу."
-          )
+          val rootPkg = try { rootInActiveWindow?.packageName?.toString()?.trim()?.lowercase() } catch (_: Exception) { null }
+          val visiblePkgs = try {
+            windows?.mapNotNull { w ->
+              try { w.root?.packageName?.toString()?.trim()?.lowercase() } catch (_: Exception) { null }
+            }.orEmpty()
+          } catch (_: Exception) { emptyList() }
+          val usageTop = kotlinx.coroutines.withContext(Dispatchers.IO) {
+            try { DeviceUsageTracker.resolveCurrentForegroundPackage(applicationContext) } catch (_: Exception) { null }
+          }
+          if (shouldEjectCurrentlyOpenAppOnRemoteBlock(
+              blockedPkgLower = cleanPkg,
+              currentForegroundPkg = currentForegroundPackage,
+              lastRealUserPkg = lastRealUserForegroundPackage,
+              rootWindowPkg = rootPkg,
+              usageStatsTopPkg = usageTop,
+              visibleWindowPkgs = visiblePkgs
+            )) {
+            val friendly = DeviceUsageTracker.getFriendlyAppLabel(applicationContext, packageName.trim())
+            DeviceControlDebugger.logEvent(
+              "ЗАКРЫТИЕ_В_РЕАЛЬНОМ_ВРЕМЕНИ",
+              "Родитель заблокировал открытую программу «$friendly» — немедленное закрытие и окно блокировки",
+              "BLOCKED"
+            )
+            interceptAndGateBlockedApp(
+              packageName = cleanPkg,
+              reasonText = "Программа «$friendly» заблокирована родителем.\nВведите PIN-код родителя, чтобы открыть программу.",
+              forceMultiWindowExit = true
+            )
+          }
         }
       }
     } else {
@@ -535,7 +1070,8 @@ class KidsGuardAccessibilityService : AccessibilityService() {
       rebuildBlockedLabelsIndex()
       dirtyRecentsBlockedPackages.remove(cleanPkg)
       temporaryPinUnlockedPackages.remove(cleanPkg)
-      if (currentBlockedOverlayPackage == cleanPkg) {
+      sharedTemporaryPinUnlockedPackages.remove(cleanPkg)
+      if (currentBlockedOverlayPackage?.lowercase() == cleanPkg) {
         currentBlockedOverlayPackage = null
       }
       serviceScope.launch(Dispatchers.Main) {
@@ -548,11 +1084,11 @@ class KidsGuardAccessibilityService : AccessibilityService() {
   }
 
   fun unblockPackageLocallyByPin(packageName: String) {
-    val cleanPkg = packageName.trim()
+    val cleanPkg = packageName.trim().lowercase()
     if (cleanPkg.isNotBlank()) {
-      grantTemporaryPinUnlockForPackage(cleanPkg)
+      grantTemporaryPinUnlockForPackage(cleanPkg, 15L * 60_000L)
     }
-    if (currentBlockedOverlayPackage == cleanPkg) {
+    if (currentBlockedOverlayPackage?.lowercase() == cleanPkg) {
       currentBlockedOverlayPackage = null
     }
     serviceScope.launch(Dispatchers.Main) {
@@ -617,19 +1153,92 @@ class KidsGuardAccessibilityService : AccessibilityService() {
     }
   }
 
-  private fun ejectBlockedAppToHome(blockedPackage: String? = null) {
-    val nowMs = System.currentTimeMillis()
-    if (!blockedPackage.isNullOrBlank()) {
-      killBlockedPackageCompletely(applicationContext, blockedPackage)
+  private fun collapseNotificationShadeAction() {
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        performGlobalAction(GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE)
+      } else {
+        performGlobalAction(GLOBAL_ACTION_BACK)
+      }
+    } catch (_: Exception) {}
+  }
+
+  /**
+   * Пытается программно закрыть плавающее окно (MIUI Freeform / HyperOS / Split-Screen)
+   * с заблокированным приложением, чтобы оно не оставалось висеть поверх рабочего стола.
+   */
+  private fun tryCloseFloatingWindowControls(blockedPackage: String?) {
+    val cleanLow = blockedPackage?.trim()?.lowercase().orEmpty()
+    if (cleanLow.isBlank()) return
+    try {
+      val closeMarkers = listOf(
+        "freeform_close", "close_freeform", "btn_close", "close_btn", "close_window",
+        "exit_freeform", "miui_freeform_close", "закрыть окно", "закрыть плавающее", "close window"
+      )
+      for (win in windows) {
+        val root = try { win.root } catch (_: Exception) { null } ?: continue
+        val wPkg = root.packageName?.toString()?.trim()?.lowercase().orEmpty()
+        if (wPkg != cleanLow && !wPkg.startsWith("com.android.systemui") && !wPkg.contains("miui.freeform")) continue
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < 60) {
+          val node = queue.removeFirst()
+          visited++
+          val vid = node.viewIdResourceName?.lowercase().orEmpty()
+          val desc = node.contentDescription?.toString()?.lowercase().orEmpty()
+          if (closeMarkers.any { vid.contains(it) || desc.contains(it) }) {
+            if (node.isClickable && node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+              Log.d(TAG, "Clicked floating window close control for $cleanLow ($vid)")
+              return
+            }
+          }
+          val cnt = node.childCount.coerceAtMost(12)
+          for (i in 0 until cnt) {
+            node.getChild(i)?.let { queue.add(it) }
+          }
+        }
+      }
+    } catch (_: Exception) {}
+  }
+
+  private fun isPackageVisibleInAnyWindow(pkgLower: String): Boolean {
+    if (pkgLower.isBlank()) return false
+    return try {
+      windows.any { win ->
+        val wPkg = try { win.root?.packageName?.toString()?.trim()?.lowercase().orEmpty() } catch (_: Exception) { "" }
+        wPkg == pkgLower
+      }
+    } catch (_: Exception) {
+      false
     }
-    // Защита от мигания и цикла переходов окон после рестарта (особенно для Google Play com.android.vending):
-    // отправляем одиночное действие GLOBAL_ACTION_HOME с дебаунсом 550 мс, без одновременного спама
-    // BACK + HOME + startActivity(CATEGORY_HOME) + RECENTS, который вызывал мерцание экрана!
-    if ((nowMs - lastBlockedAppEjectMs) < 550L) return
+  }
+
+  private fun ejectBlockedAppToHome(blockedPackage: String? = null, forceMultiWindowExit: Boolean = false) {
+    val nowMs = System.currentTimeMillis()
+    val cleanPkg = blockedPackage?.trim().orEmpty()
+    val cleanLow = cleanPkg.lowercase()
+    if (cleanPkg.isNotBlank()) {
+      killBlockedPackageCompletely(applicationContext, cleanPkg)
+    }
+    // Сразу сворачиваем верхнюю шторку уведомлений, чтобы ребёнок не мог читать/отвечать через неё
+    collapseNotificationShadeAction()
+
+    val hasMultipleWindows = try { windows.size > 1 } catch (_: Exception) { false }
+    val needAggressiveExit = forceMultiWindowExit || (cleanLow.isNotBlank() && hasMultipleWindows && isPackageVisibleInAnyWindow(cleanLow))
+
+    if (needAggressiveExit && cleanLow.isNotBlank()) {
+      tryCloseFloatingWindowControls(cleanLow)
+    }
+
+    if (!shouldBypassEjectThrottleForBlockedApp(cleanLow, nowMs, lastBlockedAppEjectMs, needAggressiveExit)) {
+      return
+    }
     lastBlockedAppEjectMs = nowMs
+
     try {
       val movedHome = performGlobalAction(GLOBAL_ACTION_HOME)
-      if (!movedHome) {
+      if (!movedHome || needAggressiveExit || cleanLow.isNotBlank()) {
         val homeIntent = Intent(Intent.ACTION_MAIN).apply {
           addCategory(Intent.CATEGORY_HOME)
           flags = Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -640,6 +1249,27 @@ class KidsGuardAccessibilityService : AccessibilityService() {
         startActivity(homeIntent)
       }
     } catch (_: Exception) {}
+
+    // Повторная зачистка через 140 мс и 380 мс: если запуск Activity от нажатия на иконку
+    // или плавающее окно MIUI попытались пробиться сразу после предпускового перехвата — немедленно добиваем!
+    if (cleanLow.isNotBlank()) {
+      serviceScope.launch(Dispatchers.Main) {
+        for (waitMs in listOf(140L, 240L)) {
+          delay(waitMs)
+          try {
+            if (isPackageTemporarilyUnlockedByPin(cleanLow)) break
+            val rootNow = try { rootInActiveWindow?.packageName?.toString()?.trim()?.lowercase() } catch (_: Exception) { "" }
+            val stillVisible = rootNow == cleanLow || isPackageVisibleInAnyWindow(cleanLow)
+            if (stillVisible) {
+              tryCloseFloatingWindowControls(cleanLow)
+              collapseNotificationShadeAction()
+              performGlobalAction(GLOBAL_ACTION_HOME)
+              killBlockedPackageCompletely(applicationContext, cleanPkg)
+            }
+          } catch (_: Exception) {}
+        }
+      }
+    }
   }
 
   /**
@@ -663,19 +1293,29 @@ class KidsGuardAccessibilityService : AccessibilityService() {
   /**
    * Мгновенно (0 мс) перекрывает экран непрозрачным PIN-шлюзом ПЕРЕД сворачиванием,
    * чтобы запрещённая программа не показывала даже свой логотип на 1 секунду,
-   * и без единого мигания переводит телефон на главный экран под оверлеем.
+   * и полностью уводит её с экрана (включая плавающие окна, разделение экрана и шторки).
    */
-  private fun interceptAndGateBlockedApp(packageName: String, reasonText: String) {
+  private fun interceptAndGateBlockedApp(
+    packageName: String,
+    reasonText: String,
+    forceMultiWindowExit: Boolean = false
+  ) {
     val cleanPkg = packageName.trim()
-    // 1. ПЕРВЫМ ДЕЛОМ (0 мс) синхронно накрываем экран непрозрачным системным оверлеем блокировки!
+    val cleanLow = cleanPkg.lowercase()
+    if (cleanLow.isNotBlank()) {
+      val now = System.currentTimeMillis()
+      lastBlockedEjectedAtMs = now
+      dirtyRecentsBlockedPackages[cleanLow] = now
+    }
+    // 1. ПЕРВЫМ ДЕЛОМ (0 мс) синхронно накрываем экран непрозрачным системным оверлеем высшего слоя доступности!
     showLockOverlay(
       reasonText = reasonText,
       isDeviceTotalLock = false,
       blockedPackageName = cleanPkg.ifBlank { null }
     )
-    // 2. Останавливаем процесс и мягко сворачиваем программу на рабочий стол под непрозрачным оверлеем (без вызова карусели!)
-    ejectBlockedAppToHome(cleanPkg.ifBlank { null })
-    if (cleanPkg.isNotBlank() && !Settings.canDrawOverlays(applicationContext)) {
+    // 2. Останавливаем процесс, закрываем плавающее/разделённое окно, сворачиваем шторку и уводим на чистый рабочий стол
+    ejectBlockedAppToHome(cleanPkg.ifBlank { null }, forceMultiWindowExit = forceMultiWindowExit)
+    if (cleanPkg.isNotBlank() && overlayView == null && !Settings.canDrawOverlays(applicationContext)) {
       com.example.ui.screens.ChildLockScreenActivity.launch(
         context = this,
         reason = reasonText,
@@ -720,18 +1360,21 @@ class KidsGuardAccessibilityService : AccessibilityService() {
     try {
       val info = serviceInfo
       if (info != null) {
+        // Pro.91: Лёгкий 0-мс предпусковой перехват (TYPE_WINDOW_STATE_CHANGED | TYPE_VIEW_CLICKED),
+        // БЕЗ тяжёлого FLAG_RETRIEVE_INTERACTIVE_WINDOWS и БЕЗ спама TYPE_WINDOW_CONTENT_CHANGED!
         info.eventTypes = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
-          AccessibilityEvent.TYPE_WINDOWS_CHANGED or
-          AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+          AccessibilityEvent.TYPE_VIEW_CLICKED
         info.flags = (info.flags or
-          android.accessibilityservice.AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
           android.accessibilityservice.AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS) and
-          android.accessibilityservice.AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS.inv()
-        info.notificationTimeout = 90L
+          android.accessibilityservice.AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS.inv() and
+          android.accessibilityservice.AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS.inv()
+        info.notificationTimeout = 0L
         serviceInfo = info
+        isContentEventsEnabledInServiceInfo = false
       }
     } catch (_: Exception) {}
 
+    com.example.util.BootPrefs.clearStalePro95PinLockoutOnce(applicationContext)
     if (!com.example.location.LiveLocationTracker.isEmulator()) {
       val bootBlocked = com.example.util.BootPrefs.getBlockedPackages(applicationContext)
       if (bootBlocked.isNotEmpty()) {
@@ -796,7 +1439,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
               context = applicationContext,
               role = "CHILD",
               childId = cid,
-              allowMobileData = childProfile?.allowMobileData ?: true,
+              allowMobileData = childProfile?.allowMobileData ?: false,
               familyId = cfg?.familyId ?: "family_default",
               permanentHardwareRole = "CHILD",
               masterPin = cfg?.parentMasterPin,
@@ -835,6 +1478,10 @@ class KidsGuardAccessibilityService : AccessibilityService() {
           Log.e(TAG, "onServiceConnected DB init error: ${e.message}")
         }
       }
+
+      // Проверка мультиокон / плавающих окон выполняется строго по системным событиям
+      // TYPE_WINDOW_STATE_CHANGED и TYPE_WINDOWS_CHANGED без периодического опроса Main-потока
+      // (0% нагрузки на CPU/GPU и SurfaceFlinger в простое и при прокрутке).
     }
     Log.d(TAG, "KidsGuardAccessibilityService connected in transparent MDM mode")
   }
@@ -892,6 +1539,13 @@ class KidsGuardAccessibilityService : AccessibilityService() {
     // ЗАЩИТА NFC / GOOGLE PAY (PCI-DSS):
     // Никогда не вызываем takeScreenshot / MediaProjection и не читаем узлы окна, когда открыт Google Кошелёк или окно NFC-оплаты!
     if (DeviceUsageTracker.isNfcOrPaymentPackage(currentForegroundPackage)) return
+    // Pro.93: Анти-дубль (защита от повторного вызова из нескольких слушателей на одну команду TAKE_SCREENSHOT)
+    val nowCapMs = System.currentTimeMillis()
+    if (!shouldAllowImmediateCapture(nowCapMs, lastImmediateCaptureRequestMs, isLiveStreamingActiveNow())) {
+      return
+    }
+    lastImmediateCaptureRequestMs = nowCapMs
+    com.example.util.AppEnergyMeter.recordModuleEvent(com.example.util.AppEnergyMeter.ModuleKind.SCREEN_CAPTURE)
     serviceScope.launch(Dispatchers.IO) {
       try {
         val bootCfg = com.example.util.BootPrefs.load(applicationContext)
@@ -950,7 +1604,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
   }
 
   private fun startMinuteUsageTicking() {
-    // 1. Live Video Frame Streaming Loop (ONLY streams frames when Parent has requested Live Stream!)
+    // 1. Live Video Frame Streaming Loop — 100% СОБЫТИЙНЫЙ (0 пробуждений/час, пока Live-эфир выключен!)
     serviceScope.launch(Dispatchers.IO) {
       while (isActive) {
         val shouldStream = isChildDeviceRole &&
@@ -961,17 +1615,11 @@ class KidsGuardAccessibilityService : AccessibilityService() {
           val frameDelay = if (ScreenShotManager.isMediaProjectionDeliveringFreshFrames()) 900L else 1_550L
           delay(frameDelay)
         } else {
-          // Экономия батареи: когда прямой эфир выключен, спим 4.5 секунды без нагрузки на процессор
-          delay(4_500L)
+          // Полный сон на сигнале до реальной команды START_LIVE_STREAM (0% CPU в фоне!)
+          awaitLiveStreamActivation()
         }
       }
     }
-
-    // ПРИМЕЧАНИЕ ПО ЭНЕРГОСБЕРЕЖЕНИЮ:
-    // Опросные циклы (180 мс / 350 мс) на Dispatchers.Main с вызовом rootInActiveWindow и windows
-    // полностью удалены! Перехват всех запрещённых программ и карусели Недавних приложений работает
-    // строго событийно (0 мс) в onAccessibilityEvent из оперативной памяти (BootPrefs.cachedBlockedSet),
-    // благодаря чему телефон не греется и не расходует заряд батареи в фоне.
 
     // 2. Minute Usage Ticking + Offline Store-and-Forward Recording & Flushing
     serviceScope.launch(Dispatchers.IO) {
@@ -984,14 +1632,14 @@ class KidsGuardAccessibilityService : AccessibilityService() {
 
       while (isActive) {
         if (!isChildDeviceRole) {
-          delay(30_000L)
+          delay(60_000L)
           val bootCfg = com.example.util.BootPrefs.load(applicationContext)
           val cfgCheck = try { dao.getFamilyConfigOnce() } catch (_: Exception) { null }
           isChildDeviceRole = cfgCheck?.selectedRole == "CHILD" || bootCfg.permanentHardwareRole == "CHILD" || bootCfg.role == "CHILD"
           continue
         }
         val isScreenOn = DeviceUsageTracker.isInteractive(applicationContext)
-        delay(if (isScreenOn) 30_000L else 60_000L)
+        delay(if (isScreenOn) 30_000L else 180_000L)
         if (!isScreenOn || com.example.location.LiveLocationTracker.isEmulator()) continue
         val bootCfg = com.example.util.BootPrefs.load(applicationContext)
         val cfg = try { dao.getFamilyConfigOnce() } catch (_: Exception) { null }
@@ -1064,49 +1712,21 @@ class KidsGuardAccessibilityService : AccessibilityService() {
   private fun observeSecurityAndCloud() {
     val cloudSync = CloudSyncManager(applicationContext)
 
-    // 0. Энергосберегающий Watchdog выживания + фоновый пульс онлайна БЕЗ захвата PARTIAL_WAKE_LOCK (32 с / 55 с):
-    // Работает даже сразу после перезагрузки телефона (из BootPrefs), без открытия MainActivity!
+    // 0. Ультра-экономный сторож живучести фоновой службы (5 мин / 10 мин):
+    // НЕ дублирует publishChildPong и ensureConnectedAndWake (ими централизованно управляет KidsGuardBackgroundService),
+    // просыпается только чтобы перезапустить KidsGuardBackgroundService, если его убил OEM!
     serviceScope.launch(Dispatchers.IO) {
-      var lastWatchdogCheckMs = 0L
-      var lastScreenOffStatusPushMs = 0L
       while (isActive) {
         val isScreenOn = DeviceUsageTracker.isInteractive(applicationContext)
-        delay(if (isScreenOn) 32_000L else 55_000L)
+        delay(if (isScreenOn) 300_000L else 600_000L)
         if (!isChildDeviceRole || com.example.location.LiveLocationTracker.isEmulator()) continue
-        val nowMs = System.currentTimeMillis()
         try {
-          val bootCfg = com.example.util.BootPrefs.load(applicationContext)
-          val cid = activeChildId.takeIf { it > 0 }
-            ?: bootCfg.childId.takeIf { it > 0 }
-            ?: (if (isDeviceStorageUnlocked()) {
-              try {
-                KidsGuardDatabase.getDatabase(applicationContext).kidsGuardDao().getFamilyConfigOnce()?.thisDeviceChildId?.takeIf { it > 0 }
-              } catch (_: Exception) { null }
-            } else null)
-            ?: 1L
-          activeChildId = cid
-          // Гарантируем, что движок связи запущен даже без открытия окна приложения KidsGuard
-          com.example.data.cloud.DirectP2pSocketEngine.appContext = applicationContext
-          com.example.data.cloud.DirectP2pSocketEngine.startEngine("CHILD", cid)
-          // Поддерживаем P2P/MQTT сокеты и шлём лёгкий пульс онлайна + батарею + статус 8 разрешений родителю
-          com.example.data.cloud.DirectP2pSocketEngine.ensureConnectedAndWake()
-          com.example.data.cloud.RealtimeCloudRelay.publishChildPong(cid)
-
-          // При выключенном экране обновляем заряд батареи не чаще раза в 3 минуты без лишней записи в SQLite
-          if (!isScreenOn && (nowMs - lastScreenOffStatusPushMs) >= 180_000L) {
-            lastScreenOffStatusPushMs = nowMs
-            val batt = com.example.util.DeviceBatteryUtil.getAccurateBatteryPercentage(applicationContext)
-            if (batt in 1..100) {
-              cloudSync.upsertBatteryLevel(cid, batt)
-            }
-          }
-
-          if ((nowMs - lastWatchdogCheckMs) >= 45_000L) {
-            lastWatchdogCheckMs = nowMs
-            if (!com.example.service.KidsGuardBackgroundService.isRunning) {
-              com.example.service.KidsGuardBackgroundService.start(applicationContext, cid)
-              Log.w(TAG, "Watchdog: KidsGuardBackgroundService был убит — перезапущен")
-            }
+          if (!com.example.service.KidsGuardBackgroundService.isRunning) {
+            val bootCfg = com.example.util.BootPrefs.load(applicationContext)
+            val cid = activeChildId.takeIf { it > 0 } ?: bootCfg.childId.takeIf { it > 0 } ?: 1L
+            activeChildId = cid
+            com.example.service.KidsGuardBackgroundService.start(applicationContext, cid)
+            Log.w(TAG, "Watchdog: KidsGuardBackgroundService был остановлен OEM — перезапущен")
           }
         } catch (_: Exception) {}
       }
@@ -1146,11 +1766,15 @@ class KidsGuardAccessibilityService : AccessibilityService() {
                     com.example.data.cloud.RealtimeCloudRelay.replaceCachedChildProfile(it)
                   }
                   val authLock = com.example.data.cloud.RealtimeCloudRelay.getAuthoritativeLock(activeChildId)
-                  isDeviceLocked = authLock?.first == true
+                  val persistedLock = com.example.util.BootPrefs.isDeviceLocked(applicationContext)
+                  isDeviceLocked = authLock?.first ?: (it.isDeviceLocked || persistedLock)
+                  if (isDeviceLocked) {
+                    com.example.util.BootPrefs.saveDeviceLockState(applicationContext, true)
+                  }
                   com.example.location.LiveLocationTracker.setGpsTrackingAllowed(it.gpsTrackingEnabled)
                   launch(Dispatchers.Main) {
                     if (isDeviceLocked && isChildDeviceRole) {
-                      enforceTotalLockFromService("Экран заблокирован родителем.\nРазблокируйте через телефон родителя или введите PIN-код ниже.")
+                      enforceTotalLockFromService(com.example.util.BootPrefs.getDeviceLockReason(applicationContext))
                     } else if (isOverlayForTotalDeviceLock) {
                       hideLockOverlay()
                     }
@@ -1166,7 +1790,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
       }
     }
 
-    // 2. Observe Blocked Apps AND Daily Time Limits across ALL local rows + BootPrefs (Direct-Boot-safe!)
+    // 2. Observe Blocked Apps AND Daily Time Limits across ALL local rows + BootPrefs (Direct-Boot-safe, case-insensitive!)
     serviceScope.launch(Dispatchers.IO) {
       while (isActive && !isDeviceStorageUnlocked()) {
         delay(1_500L)
@@ -1176,18 +1800,17 @@ class KidsGuardAccessibilityService : AccessibilityService() {
           val dao = KidsGuardDatabase.getDatabase(applicationContext).kidsGuardDao()
           dao.getAllApps().collectLatest { allApps ->
             val bootBlocked = com.example.util.BootPrefs.getBlockedPackages(applicationContext)
-              .map { it.trim() }
+              .map { it.trim().lowercase() }
               .filter { it.isNotBlank() && !DeviceUsageTracker.isWhitelistedCoreMdmPackage(applicationContext, it) }
               .toSet()
             val dbBlocked = allApps
               .filter { it.isBlocked && !DeviceUsageTracker.isWhitelistedCoreMdmPackage(applicationContext, it.packageName) }
-              .map { it.packageName.trim() }
+              .map { it.packageName.trim().lowercase() }
               .filter { it.isNotBlank() }
               .toSet()
             for (pkg in dbBlocked) {
               com.example.util.BootPrefs.saveBlockedPackage(applicationContext, pkg, true)
             }
-            // Если в BootPrefs программа заблокирована, а после рестарта/обновления в Room она сбросилась в false — восстанавливаем в Room!
             for (pkg in bootBlocked) {
               if (pkg !in dbBlocked) {
                 dao.setAppBlockedByPackageGlobal(pkg, true)
@@ -1201,19 +1824,26 @@ class KidsGuardAccessibilityService : AccessibilityService() {
             val childApps = if (activeChildId > 0) allApps.filter { it.childId == activeChildId }.ifEmpty { allApps } else allApps
             val limits = mutableMapOf<String, Pair<Int, Int>>()
             for (a in childApps) {
-              val effectiveLimit = if (a.dailyLimitMinutes > 0) a.dailyLimitMinutes else (bootLimits[a.packageName] ?: 0)
-              if (effectiveLimit > 0 && !DeviceUsageTracker.isWhitelistedCoreMdmPackage(applicationContext, a.packageName)) {
-                limits[a.packageName] = Pair(effectiveLimit, a.usedMinutesToday)
+              val pkgLow = a.packageName.trim().lowercase()
+              val effectiveLimit = if (a.dailyLimitMinutes > 0) a.dailyLimitMinutes else (bootLimits[pkgLow] ?: 0)
+              if (effectiveLimit > 0 && !DeviceUsageTracker.isWhitelistedCoreMdmPackage(applicationContext, pkgLow)) {
+                limits[pkgLow] = Pair(effectiveLimit, a.usedMinutesToday)
                 if (a.dailyLimitMinutes != effectiveLimit) {
                   dao.setAppLimitByPackageGlobal(a.packageName, effectiveLimit)
                 }
               }
             }
+            // Also enforce any bootLimits that aren't in Room rows yet
+            for ((pkgLow, lim) in bootLimits) {
+              if (lim > 0 && !limits.containsKey(pkgLow) && !DeviceUsageTracker.isWhitelistedCoreMdmPackage(applicationContext, pkgLow)) {
+                limits[pkgLow] = Pair(lim, 0)
+              }
+            }
             appLimitsMap = limits
             Log.d(TAG, "Loaded rules for child $activeChildId: blocked=${blocked.size}, withLimits=${limits.size}")
 
-            val activePkg = currentForegroundPackage
-            val rootPkg = try { rootInActiveWindow?.packageName?.toString()?.trim() } catch (_: Exception) { null }
+            val activePkg = currentForegroundPackage?.trim()?.lowercase()
+            val rootPkg = try { rootInActiveWindow?.packageName?.toString()?.trim()?.lowercase() } catch (_: Exception) { null }
             val targetBlockedNow = listOfNotNull(activePkg, rootPkg).firstOrNull {
               (blocked.contains(it) || com.example.util.BootPrefs.isPackageBlocked(applicationContext, it)) &&
                 !isPackageTemporarilyUnlockedByPin(it)
@@ -1226,8 +1856,8 @@ class KidsGuardAccessibilityService : AccessibilityService() {
                   reasonText = "Программа «$friendly» заблокирована родителем.\nВведите PIN-код родителя, чтобы открыть программу."
                 )
               }
-            } else if (!isDeviceLocked && !isOverlayForTotalDeviceLock && currentBlockedOverlayPackage != null) {
-              val overlayPkg = currentBlockedOverlayPackage
+            } else if (!isDeviceLocked && !isOverlayForTotalDeviceLock && currentBlockedOverlayPackage != null && currentBlockedOverlayPackage != "__settings_guard__") {
+              val overlayPkg = currentBlockedOverlayPackage?.trim()?.lowercase()
               if (overlayPkg != null && !blocked.contains(overlayPkg) && !com.example.util.BootPrefs.isPackageBlocked(applicationContext, overlayPkg)) {
                 launch(Dispatchers.Main) {
                   hideLockOverlay()
@@ -1267,6 +1897,10 @@ class KidsGuardAccessibilityService : AccessibilityService() {
             blockedCategoriesSet = rules.filter { it.ruleType == "CATEGORY" && it.isBlocked }
               .map { it.value.uppercase() }
               .toSet()
+            if (isChildDeviceRole) {
+              KidsGuardDnsFilterVpnService.updateBlockedRules(blockedDomainsList, blockedCategoriesSet)
+              KidsGuardDnsFilterVpnService.startOrSyncIfPrepared(applicationContext)
+            }
           }
         } catch (_: Exception) {
           delay(5_000L)
@@ -1297,7 +1931,8 @@ class KidsGuardAccessibilityService : AccessibilityService() {
                   "SET_MASTER_PIN" -> {
                     val cleanPin = payload.filter { it.isDigit() }
                     if (cleanPin.length in 4..8) {
-                      com.example.util.BootPrefs.saveMasterPin(applicationContext, cleanPin)
+                      com.example.util.BootPrefs.saveMasterPin(applicationContext, cleanPin, explicitUserChange = true)
+                      com.example.util.BootPrefs.resetPinFailures(applicationContext)
                       dao?.updateMasterPin(cleanPin)
                       dao?.updateChildUninstallPin(cleanPin)
                     }
@@ -1374,8 +2009,20 @@ class KidsGuardAccessibilityService : AccessibilityService() {
                       gpsTrackingEnabled = true
                     )
                     com.example.location.LiveLocationTracker.setGpsTrackingAllowed(true)
-                    serviceScope.launch(Dispatchers.IO) {
-                      dao?.setChildGpsTrackingEnabled(activeChildId, true)
+                    com.example.location.SystemLocationController.requestSystemLocationState(
+                      context = applicationContext,
+                      desiredEnabled = true
+                    ) { _, _ ->
+                      serviceScope.launch(Dispatchers.IO) {
+                        dao?.setChildGpsTrackingEnabled(activeChildId, true)
+                        val loc = com.example.location.LiveLocationTracker.awaitHighAccuracyLocation(applicationContext, 6_000L)
+                          ?: com.example.location.LiveLocationTracker.getBestImmediateLocation(applicationContext)
+                        loc?.let {
+                          val addr = com.example.location.LiveLocationTracker.reverseGeocodeExact(applicationContext, it.latitude, it.longitude)
+                          dao?.updateChildLocation(activeChildId, it.latitude, it.longitude, addr, System.currentTimeMillis())
+                          cloudSync.updateLocation(activeChildId, it.latitude, it.longitude, addr)
+                        }
+                      }
                     }
                   }
                   "GPS_TRACKING_OFF" -> {
@@ -1384,9 +2031,17 @@ class KidsGuardAccessibilityService : AccessibilityService() {
                       gpsTrackingEnabled = false
                     )
                     com.example.location.LiveLocationTracker.setGpsTrackingAllowed(false)
+                    com.example.location.SystemLocationController.requestSystemLocationState(
+                      context = applicationContext,
+                      desiredEnabled = false
+                    )
                     serviceScope.launch(Dispatchers.IO) {
                       dao?.setChildGpsTrackingEnabled(activeChildId, false)
                     }
+                  }
+                  "SET_DNS_FILTER" -> {
+                    val enabled = payload.trim() != "0" && !payload.trim().equals("false", ignoreCase = true)
+                    KidsGuardDnsFilterVpnService.applyEnabledState(applicationContext, enabled)
                   }
                   "BLOCK_APP" -> {
                     val pkg = payload.trim()
@@ -1541,14 +2196,10 @@ class KidsGuardAccessibilityService : AccessibilityService() {
                         cloudSync.upsertBatteryLevel(activeChildId, batt)
                       }
                       com.example.data.cloud.RealtimeCloudRelay.publishChildPong(activeChildId)
+                      // Pro.93: 0 фоновых снимков экрана при PING/PARENT_SESSION_START!
+                      // Передаём только лёгкое текстовое состояние экрана (снимки — строго по кнопке родителя).
                       val isScreenInteractive = DeviceUsageTracker.isInteractive(applicationContext)
-                      val nowPingMs = System.currentTimeMillis()
-                      if (isScreenInteractive) {
-                        if (cmd == "PARENT_SESSION_START" || (nowPingMs - lastPingCaptureA11yMs >= 8_000L)) {
-                          lastPingCaptureA11yMs = nowPingMs
-                          triggerImmediateCaptureNow()
-                        }
-                      } else {
+                      if (!isScreenInteractive) {
                         val isCharging = com.example.util.AppEnergyMeter.isCharging(applicationContext)
                         val offLabel = if (isCharging) {
                           "Экран выключен (на зарядке • ${if (batt in 1..100) "$batt%" else "зарядка"})"
@@ -1572,21 +2223,20 @@ class KidsGuardAccessibilityService : AccessibilityService() {
                     } catch (_: Exception) {}
                   }
                   "START_LIVE_STREAM" -> {
-                    activateLiveStreamingWindow(90_000L)
-                    triggerImmediateCaptureNow()
+                    activateLiveStreamingWindow(60_000L)
                   }
                   "TAKE_SCREENSHOT" -> {
-                    // Одиночный снимок экрана НЕ включает 90-секундный цикл видеопотока (экономия батареи!)
+                    // Одиночный снимок экрана строго по кнопке родителя — НЕ включает цикл видеопотока!
                     triggerImmediateCaptureNow()
                   }
                   "QUERY_ACTIVE_APP" -> {
+                    // Pro.93: Только текстовое имя активного приложения — 0 снимков экрана!
                     serviceScope.launch(Dispatchers.IO) {
                       val baseApp = currentForegroundAppLabel.ifBlank {
                         DeviceUsageTracker.resolveCurrentForegroundApp(applicationContext)
                       }
                       CloudSyncManager(applicationContext).updateActiveAppOnly(activeChildId, baseApp)
                     }
-                    triggerImmediateCaptureNow()
                   }
                   "STOP_LIVE_STREAM" -> {
                     stopLiveStreamingWindow()
@@ -1751,37 +2401,142 @@ class KidsGuardAccessibilityService : AccessibilityService() {
    * Когда ребёнок открывает браузер, системные настройки или карусель Недавних — автоматически включает
    * TYPE_WINDOW_CONTENT_CHANGED для чтения URL сайтов и защиты настроек.
    */
+  private var lastAppliedEventTypesMask: Int = 0
+
   private fun updateDynamicEventFilterForPackage(pkg: String) {
     val low = pkg.lowercase()
-    val needsContentEvents = isUniversalBrowserPackage(low) ||
-      isRecentsHostPackage(low) ||
-      low == "com.android.settings" ||
-      low.contains("packageinstaller") ||
-      low.contains("securitycenter") ||
-      low.contains("apkinstaller")
-
-    if (needsContentEvents == isContentEventsEnabledInServiceInfo) return
-    isContentEventsEnabledInServiceInfo = needsContentEvents
+    val hasWebRules = blockedDomainsList.isNotEmpty() || blockedKeywordsList.isNotEmpty() || blockedCategoriesSet.isNotEmpty()
+    val (targetEvents, targetTimeout) = computeDynamicAccessibilityConfig(
+      pkgLower = low,
+      isBrowserApp = isUniversalBrowserPackage(low),
+      hasBlockedWebRules = hasWebRules
+    )
+    if (targetEvents == lastAppliedEventTypesMask) return
+    lastAppliedEventTypesMask = targetEvents
+    isContentEventsEnabledInServiceInfo = (targetEvents and AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) != 0
     try {
       val info = serviceInfo ?: return
-      info.eventTypes = if (needsContentEvents) {
-        AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
-          AccessibilityEvent.TYPE_WINDOWS_CHANGED or
-          AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
-      } else {
-        AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
-          AccessibilityEvent.TYPE_WINDOWS_CHANGED
-      }
-      info.notificationTimeout = if (needsContentEvents) 120L else 180L
+      info.eventTypes = targetEvents
+      info.notificationTimeout = targetTimeout
       serviceInfo = info
     } catch (_: Exception) {}
   }
 
   /**
+   * Сканирует ВСЕ видимые окна дисплея (включая плавающие окна MIUI, разделение экрана и PIP).
+   * Если в любом окне обнаружена заблокированная программа — мгновенно перекрывает дисплей и закрывает окно.
+   */
+  private fun scanVisibleWindowsForBlockedMultiWindow(nowMs: Long): Boolean {
+    if (blockedPackageNames.isEmpty() && appLimitsMap.isEmpty()) return false
+    if (ApkUpdateInstaller.isInstallingUpdate) return false
+    if ((nowMs - lastMultiWindowScanMs) < 320L) return false
+    lastMultiWindowScanMs = nowMs
+
+    try {
+      val visibleWindows = windows ?: return false
+      val isMultiWindowMode = visibleWindows.size > 1
+      for (win in visibleWindows) {
+        val wPkg = try { win.root?.packageName?.toString()?.trim().orEmpty() } catch (_: Exception) { "" }
+        val wPkgLow = wPkg.lowercase()
+        if (wPkgLow.isBlank() ||
+            wPkgLow == applicationContext.packageName.lowercase() ||
+            wPkgLow.startsWith("com.android.systemui") ||
+            wPkgLow.contains("inputmethod", ignoreCase = true) ||
+            DeviceUsageTracker.isWhitelistedCoreMdmPackage(applicationContext, wPkgLow) ||
+            isPackageTemporarilyUnlockedByPin(wPkgLow)) {
+          continue
+        }
+        val limitPair = appLimitsMap[wPkgLow]
+        val isLimitExhausted = limitPair != null && limitPair.first in 1..limitPair.second
+        val isWinBlocked = blockedPackageNames.contains(wPkgLow) ||
+          com.example.util.BootPrefs.isPackageBlocked(applicationContext, wPkgLow)
+        if (isWinBlocked || isLimitExhausted) {
+          // Если оверлей для этой программы уже показан, всё равно добиваем плавающее окно в фоне, если оно ещё висит на экране!
+          if (overlayView != null && currentBlockedOverlayPackage?.lowercase() == wPkgLow) {
+            if (isMultiWindowMode && (nowMs - lastBlockedAppEjectMs) >= 650L) {
+              ejectBlockedAppToHome(wPkgLow, forceMultiWindowExit = true)
+            }
+            return true
+          }
+          val friendly = DeviceUsageTracker.getFriendlyAppLabel(applicationContext, wPkg)
+          val reason = if (isLimitExhausted && limitPair != null) {
+            "Дневной лимит времени для «$friendly» исчерпан (${limitPair.first} мин).\nВведите PIN-код родителя, чтобы открыть программу."
+          } else {
+            "Программа «$friendly» заблокирована родителем.\nВведите PIN-код родителя, чтобы открыть программу."
+          }
+          interceptAndGateBlockedApp(wPkgLow, reason, forceMultiWindowExit = true)
+          return true
+        }
+      }
+    } catch (_: Exception) {}
+    return false
+  }
+
+  /**
+   * Защита верхней шторки уведомлений от чтения переписки и отправки быстрых ответов из запрещённых программ
+   * (TikTok, Telegram, WhatsApp, Instagram и др.). Управляется тумблером родителя (по умолчанию ВКЛ).
+   */
+  private fun inspectAndBlockNotificationShade(event: AccessibilityEvent, eventClassName: String, nowMs: Long): Boolean {
+    if (blockedPackageNames.isEmpty()) return false
+    if (!com.example.util.BootPrefs.isShadeGuardEnabled(applicationContext)) return false
+    if ((nowMs - lastShadeCollapseMs) < 350L) return false
+
+    val clsLow = eventClassName.lowercase()
+    val looksLikeRecents = clsLow.contains("recent") || clsLow.contains("overview") || clsLow.contains("taskview")
+    if (looksLikeRecents) return false
+
+    val sb = StringBuilder(512)
+    sb.append(collectCompactWindowTextSample(event, eventClassName, maxNodes = 70))
+    try {
+      for (win in windows) {
+        val wRoot = try { win.root } catch (_: Exception) { null } ?: continue
+        val wPkg = wRoot.packageName?.toString()?.lowercase().orEmpty()
+        if (!wPkg.startsWith("com.android.systemui")) continue
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(wRoot)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < 75) {
+          val n = queue.removeFirst()
+          visited++
+          n.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { sb.append(' ').append(it.lowercase()) }
+          n.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { sb.append(' ').append(it.lowercase()) }
+          val cnt = n.childCount.coerceAtMost(12)
+          for (i in 0 until cnt) {
+            n.getChild(i)?.let { queue.add(it) }
+          }
+        }
+      }
+    } catch (_: Exception) {}
+
+    val tempUnlocked = temporaryPinUnlockedPackages.entries
+      .filter { it.value >= nowMs }
+      .map { it.key }
+      .toSet()
+
+    val matchedPkg = isBlockedAppMentionedInShadeSample(
+      sampleLower = sb.toString(),
+      blockedLabelsToPkg = blockedAppLabelsToPkg,
+      blockedPackages = blockedPackageNames,
+      temporarilyUnlocked = tempUnlocked
+    ) ?: return false
+
+    lastShadeCollapseMs = nowMs
+    collapseNotificationShadeAction()
+    killBlockedPackageCompletely(applicationContext, matchedPkg)
+    val friendly = DeviceUsageTracker.getFriendlyAppLabel(applicationContext, matchedPkg)
+    DeviceControlDebugger.logEvent(
+      "ШТОРКА_УВЕДОМЛЕНИЙ",
+      "Свёрнута шторка уведомлений: перехвачены сообщения/ответы из запрещённой программы «$friendly»",
+      "INTERCEPTED"
+    )
+    return true
+  }
+
+  /**
    * Событийный перехватчик режима разделения экрана / плавающих окон и карусели «Список открытых программ» (Recents / Overview).
    * - В режиме разделения экрана / плавающего окна: мгновенно закрывает запрещённую программу и выводит PIN-шлюз.
-   * - В карусели Недавних окон (Recents): НЕ блокирует карусель пин-кодом и НЕ закрывает разрешённые программы,
-   *   а точечно смахивает только карточку с точным заголовком запрещённой программы!
+   * - В карусели Недавних окон (Recents): убирает карточку запрещённой программы, а если оболочка Xiaomi/MIUI
+   *   удерживает карточку на экране — немедленно закрывает карусель на рабочий стол, чтобы контент не был виден.
    */
   private fun inspectAndBlockRecentsOrMultiWindow(
     event: AccessibilityEvent,
@@ -1792,50 +2547,20 @@ class KidsGuardAccessibilityService : AccessibilityService() {
     if (ApkUpdateInstaller.isInstallingUpdate) return false
 
     val eventType = event.eventType
-    // 1. Проверка Multi-Window / Split-Screen / Плавающих окон (только при смене окон!)
+    // 1. Проверка Multi-Window / Split-Screen / Плавающих окон строго по смене окон (без опроса на скролле!)
     if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
         eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
-      // Если оверлей блокировки уже открыт или только что (менее 850 мс назад) свернули запрещённое окно,
-      // не перезапускаем цикл перехвата по остаточным окнам анимации закрытия (защита от мигания Google Play после рестарта!)
-      if (overlayView != null || (nowMs - lastBlockedAppEjectMs) < 850L) {
-        return overlayView != null && !isOverlayForTotalDeviceLock
+      if (scanVisibleWindowsForBlockedMultiWindow(nowMs)) {
+        return true
       }
-      try {
-        for (win in windows) {
-          val wPkg = win.root?.packageName?.toString()?.trim().orEmpty()
-          if (wPkg.isBlank() ||
-              wPkg == applicationContext.packageName ||
-              wPkg.startsWith("com.android.systemui") ||
-              wPkg.contains("inputmethod", ignoreCase = true) ||
-              DeviceUsageTracker.isWhitelistedCoreMdmPackage(applicationContext, wPkg) ||
-              isPackageTemporarilyUnlockedByPin(wPkg)) {
-            continue
-          }
-          val limitPair = appLimitsMap[wPkg]
-          val isLimitExhausted = limitPair != null && limitPair.first in 1..limitPair.second
-          val isWinBlocked = blockedPackageNames.contains(wPkg) ||
-            com.example.util.BootPrefs.isPackageBlocked(applicationContext, wPkg)
-          if (isWinBlocked || isLimitExhausted) {
-            val friendly = DeviceUsageTracker.getFriendlyAppLabel(applicationContext, wPkg)
-            val reason = if (isLimitExhausted && limitPair != null) {
-              "Дневной лимит времени для «$friendly» исчерпан (${limitPair.first} мин).\nВведите PIN-код родителя, чтобы открыть программу."
-            } else {
-              "Программа «$friendly» заблокирована родителем.\nВведите PIN-код родителя, чтобы открыть программу."
-            }
-            interceptAndGateBlockedApp(wPkg, reason)
-            return true
-          }
-        }
-      } catch (_: Exception) {}
     }
 
-    // 2. Точечная очистка карточки запрещённой программы в карусели Недавних приложений (Recents / Overview)
-    // БЕЗ закрытия разрешённых программ и без зависания карусели!
+    // 2. Очистка и блокировка карточек запрещённых программ в карусели Недавних приложений (Recents / Overview)
     if (!isRecentsHostPackage(activePkg)) return false
 
     if (eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
         eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
-      if (nowMs - lastRecentsCheckMs < 380L) return false
+      if (nowMs - lastRecentsCheckMs < 320L) return false
     }
     lastRecentsCheckMs = nowMs
 
@@ -1859,12 +2584,20 @@ class KidsGuardAccessibilityService : AccessibilityService() {
     var matchedBlockedNode: AccessibilityNodeInfo? = null
 
     try {
-      val root = rootInActiveWindow
-      if (root != null) {
+      val rootsToScan = mutableListOf<AccessibilityNodeInfo>()
+      rootInActiveWindow?.let { rootsToScan.add(it) }
+      try {
+        for (win in windows) {
+          val wr = win.root ?: continue
+          if (rootsToScan.none { it == wr }) rootsToScan.add(wr)
+        }
+      } catch (_: Exception) {}
+
+      for (root in rootsToScan) {
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.add(root)
         var visited = 0
-        while (queue.isNotEmpty() && visited < 160) {
+        while (queue.isNotEmpty() && visited < 240) {
           val node = queue.removeFirst()
           visited++
           val viewId = node.viewIdResourceName?.lowercase().orEmpty()
@@ -1888,7 +2621,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
             }
           }
 
-          // Строгое сопоставление ТОЛЬКО точного заголовка карточки заблокированной программы!
+          // Строгое сопоставление заголовка карточки заблокированной программы
           if (matchedBlockedPkg == null && labelsMap.isNotEmpty() && (txt.isNotBlank() || desc.isNotBlank())) {
             for ((blockedLabel, bPkg) in labelsMap) {
               if (isPackageTemporarilyUnlockedByPin(bPkg)) continue
@@ -1906,13 +2639,12 @@ class KidsGuardAccessibilityService : AccessibilityService() {
             node.getChild(i)?.let { queue.add(it) }
           }
         }
+        if (matchedBlockedPkg != null) break
       }
     } catch (_: Exception) {}
 
     if (!hasRecentsMarker) return false
 
-    // Смахиваем ТОЛЬКО найденную карточку с точным заголовком заблокированной программы!
-    // Никаких слепых свайпов по центру экрана — разрешённые программы в карусели остаются нетронутыми.
     val targetBlockedPkg = matchedBlockedPkg
     val targetNode = matchedBlockedNode
     if (targetBlockedPkg != null && targetNode != null) {
@@ -1922,9 +2654,34 @@ class KidsGuardAccessibilityService : AccessibilityService() {
       val friendlyName = DeviceUsageTracker.getFriendlyAppLabel(applicationContext, targetBlockedPkg)
       DeviceControlDebugger.logEvent(
         "ОЧИСТКА_КАРТОЧКИ_В_КАРУСЕЛИ",
-        "Карточка запрещённой программы «$friendlyName» точечно убрана из карусели (другие программы не затронуты)",
+        "Запрещённая программа «$friendlyName» убрана из карусели (с контролем закрытия MIUI)",
         "INTERCEPTED"
       )
+      // Если оболочка Xiaomi/MIUI не позволила смахнуть карточку в сетке Недавних —
+      // через 260 мс принудительно сворачиваем саму карусель на рабочий стол, чтобы экран TikTok/мессенджера не был виден!
+      serviceScope.launch(Dispatchers.Main) {
+        delay(260L)
+        try {
+          val curPkg = rootInActiveWindow?.packageName?.toString()?.trim().orEmpty()
+          if (isRecentsHostPackage(curPkg)) {
+            performGlobalAction(GLOBAL_ACTION_HOME)
+            killBlockedPackageCompletely(applicationContext, targetBlockedPkg)
+          }
+        } catch (_: Exception) {}
+      }
+      return true
+    }
+
+    // Если ребёнок открыл карусель в первые 3.5 секунды сразу после блокировки программы
+    // (MIUI иногда прячет заголовок карточки под анонимным превью) — сразу закрываем карусель на рабочий стол!
+    if (dirtyRecentsBlockedPackages.isNotEmpty() && (nowMs - lastBlockedEjectedAtMs) < 3_500L) {
+      val dirtyPkgs = dirtyRecentsBlockedPackages.keys.toList()
+      dirtyRecentsBlockedPackages.clear()
+      for (dp in dirtyPkgs) {
+        killBlockedPackageCompletely(applicationContext, dp)
+      }
+      try { performGlobalAction(GLOBAL_ACTION_HOME) } catch (_: Exception) {}
+      return true
     }
 
     return false
@@ -1934,9 +2691,98 @@ class KidsGuardAccessibilityService : AccessibilityService() {
     if (event == null) return
     // CRITICAL BATTERY & CPU GUARD: Never run Accessibility inspection on a Parent device or Emulator!
     if (!isChildDeviceRole || com.example.location.LiveLocationTracker.isEmulator()) return
+    // Во время автоматического переключения системной геолокации не мешаем своему же действию!
+    if (isAutomatingSystemLocationToggle) return
 
     val eventPkg = event.packageName?.toString()?.trim().orEmpty()
     val eventClassName = event.className?.toString()?.trim().orEmpty()
+    val eventPkgLower = eventPkg.lowercase()
+    val selfPkgLower = applicationContext.packageName.lowercase()
+    com.example.util.AppEnergyMeter.recordModuleEvent(com.example.util.AppEnergyMeter.ModuleKind.ACCESSIBILITY)
+
+    // АНТИ-ФРИЗ PIN-ОВЕРЛЕЯ (Pro.90):
+    // Если экран ввода PIN поверх Настроек уже показан, немедленно выходим (0 IPC, 0 сканов узлов),
+    // чтобы клавиши PIN реагировали мгновенно (<16 мс) без зацикливания главного потока!
+    if (shouldSkipEventWhileOverlayActive(
+        hasOverlayView = overlayView != null,
+        isOverlayTotalLock = isOverlayForTotalDeviceLock,
+        currentOverlayPkg = currentBlockedOverlayPackage,
+        eventPkgLower = eventPkgLower,
+        selfPkgLower = selfPkgLower
+      )) {
+      return
+    }
+
+    // ПРЕДПУСКОВОЙ ПЕРЕХВАТ НАЖАТИЯ НА ИКОНКУ (0 мс ДО СТАРТА ACTIVITY — Pro.95):
+    // Когда ребёнок нажимает на иконку заблокированной программы на рабочем столе, в папке или в Недавних,
+    // сканируем нажатый узел + дочерние TextView (глубина 0..2) + контейнер-родитель и мгновенно накрываем экран!
+    if (event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) {
+      val isLauncherOrSystemHost = isHomeLauncherPackage(eventPkgLower) || eventPkgLower == "com.android.systemui"
+      if (isLauncherOrSystemHost && blockedPackageNames.isNotEmpty() && !isDeviceLocked) {
+        val nodeTexts = mutableListOf<String>()
+        try {
+          val src = event.source
+          if (src != null) {
+            fun collectNodeLabels(node: AccessibilityNodeInfo?, depth: Int) {
+              if (node == null || depth > 2 || nodeTexts.size >= 16) return
+              node.text?.toString()?.trim()?.takeIf { it.isNotBlank() }?.let { nodeTexts.add(it) }
+              node.contentDescription?.toString()?.trim()?.takeIf { it.isNotBlank() }?.let { nodeTexts.add(it) }
+              if (depth < 2) {
+                val count = node.childCount.coerceAtMost(8)
+                for (i in 0 until count) {
+                  collectNodeLabels(node.getChild(i), depth + 1)
+                }
+              }
+            }
+            collectNodeLabels(src, 0)
+            // В MIUI/OneUI клик иногда приходит на ImageView иконки, а подпись — соседний TextView внутри общего parent
+            if (nodeTexts.isEmpty()) {
+              val parent = src.parent
+              if (parent != null) {
+                parent.contentDescription?.toString()?.trim()?.takeIf { it.isNotBlank() }?.let { nodeTexts.add(it) }
+                val siblingCount = parent.childCount.coerceAtMost(4)
+                for (i in 0 until siblingCount) {
+                  val sibling = parent.getChild(i)
+                  sibling?.text?.toString()?.trim()?.takeIf { it.isNotBlank() }?.let { nodeTexts.add(it) }
+                  sibling?.contentDescription?.toString()?.trim()?.takeIf { it.isNotBlank() }?.let { nodeTexts.add(it) }
+                }
+              }
+            }
+            try { src.recycle() } catch (_: Exception) {}
+          }
+        } catch (_: Exception) {}
+        val candidates = extractClickedLauncherLabelCandidates(
+          eventTexts = event.text?.mapNotNull { it?.toString() }.orEmpty(),
+          eventContentDesc = event.contentDescription?.toString(),
+          nodeTexts = nodeTexts
+        )
+        val tempUnlocked = (temporaryPinUnlockedPackages.keys + sharedTemporaryPinUnlockedPackages.keys)
+          .filter { isPackageTemporarilyUnlockedByPin(it) }
+          .toSet()
+        for (labelCandidate in candidates) {
+          val matchedPkg = matchClickedLauncherLabelToBlockedPackage(
+            clickedLabelRaw = labelCandidate,
+            blockedLabelsToPkg = blockedAppLabelsToPkg,
+            blockedPackages = blockedPackageNames,
+            temporarilyUnlocked = tempUnlocked
+          )
+          if (!matchedPkg.isNullOrBlank()) {
+            val friendlyName = DeviceUsageTracker.getFriendlyAppLabel(applicationContext, matchedPkg)
+            DeviceControlDebugger.logEvent(
+              "ПРЕДПУСК_БЛОК_0МС",
+              "Перехвачено нажатие на иконку «$friendlyName» ДО запуска программы!",
+              "INTERCEPTED"
+            )
+            interceptAndGateBlockedApp(
+              packageName = matchedPkg,
+              reasonText = "Программа «$friendlyName» заблокирована родителем.\nВведите PIN-код родителя, чтобы открыть программу на 15 мин."
+            )
+            return
+          }
+        }
+      }
+      return
+    }
 
     // =========================================================================
     // ЗАЩИТА БЕСКОНТАКТНОЙ ОПЛАТЫ NFC / GOOGLE PAY / GOOGLE КОШЕЛЁК / MIR PAY:
@@ -1946,17 +2792,16 @@ class KidsGuardAccessibilityService : AccessibilityService() {
     // 2) Автоматически убираем плавающий кружок чата (FloatingChatOverlayService) и любые незаблокированные оверлеи,
     //    так как по стандарту PCI-DSS Google Pay блокирует NFC-оплату при любом активном SYSTEM_ALERT_WINDOW.
     // =========================================================================
+    // ЗАЩИТА БЕСКОНТАКТНОЙ ОПЛАТЫ NFC / GOOGLE PAY / MIR PAY (НИКОГДА не скрываем экран блокировки телефона или запрещённого приложения!)
     if (DeviceUsageTracker.isNfcOrPaymentPackage(eventPkg, eventClassName)) {
-      currentForegroundPackage = eventPkg
-      currentForegroundAppLabel = "Google Кошелёк (NFC-оплата)"
       FloatingChatOverlayService.dismissOverlay(applicationContext)
-      if (!isDeviceLocked && overlayView != null) {
-        hideLockOverlay()
+      if (!isDeviceLocked && !com.example.util.BootPrefs.isDeviceLocked(applicationContext) && currentBlockedOverlayPackage == null) {
+        currentForegroundPackage = eventPkg
+        currentForegroundAppLabel = "Google Кошелёк (NFC-оплата)"
+        return
       }
-      return
     }
 
-    // Экономия батареи: запрашиваем rootInActiveWindow по IPC ТОЛЬКО при смене окна или если eventPkg пуст!
     val needRootCheck = eventPkg.isBlank() ||
       event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
       event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED
@@ -1964,79 +2809,111 @@ class KidsGuardAccessibilityService : AccessibilityService() {
       try { rootInActiveWindow?.packageName?.toString()?.trim().orEmpty() } catch (_: Exception) { "" }
     } else ""
     if (DeviceUsageTracker.isNfcOrPaymentPackage(rootPkg, eventClassName)) {
-      currentForegroundPackage = rootPkg
-      currentForegroundAppLabel = "Google Кошелёк (NFC-оплата)"
       FloatingChatOverlayService.dismissOverlay(applicationContext)
-      if (!isDeviceLocked && overlayView != null) {
-        hideLockOverlay()
+      if (!isDeviceLocked && !com.example.util.BootPrefs.isDeviceLocked(applicationContext) && currentBlockedOverlayPackage == null) {
+        currentForegroundPackage = rootPkg
+        currentForegroundAppLabel = "Google Кошелёк (NFC-оплата)"
+        return
       }
-      return
     }
+    val rootPkgLow = rootPkg.lowercase()
     val packageName = when {
-      rootPkg.isNotBlank() && (blockedPackageNames.contains(rootPkg) || com.example.util.BootPrefs.isPackageBlocked(applicationContext, rootPkg)) -> rootPkg
+      rootPkgLow.isNotBlank() && (blockedPackageNames.contains(rootPkgLow) || com.example.util.BootPrefs.isPackageBlocked(applicationContext, rootPkgLow)) -> rootPkg
       eventPkg.isNotBlank() -> eventPkg
       rootPkg.isNotBlank() -> rootPkg
       else -> return
     }
+    val pkgLower = packageName.trim().lowercase()
     val nowMs = System.currentTimeMillis()
 
     // 0. Auto-click "Обновить"/"Установить" when OTA update is running inside PackageInstaller
-    val isInstallerPkg = packageName.contains("packageinstaller", ignoreCase = true) ||
-      packageName.contains("miui.securitycenter", ignoreCase = true) ||
-      packageName.contains("apkinstaller", ignoreCase = true)
+    val isInstallerPkg = pkgLower.contains("packageinstaller") ||
+      pkgLower.contains("miui.securitycenter") ||
+      pkgLower.contains("apkinstaller")
     if (ApkUpdateInstaller.isInstallingUpdate && isInstallerPkg) {
       hideLockOverlay()
       autoConfirmPackageInstallerUpdate(rootInActiveWindow)
       return
     }
 
-    val isSystemOrSelf = packageName == applicationContext.packageName ||
-      DeviceUsageTracker.isSystemShellOrNoiseEntry(packageName)
-
-    // КРИТИЧНО: isSettingUpPermissions НИКОГДА не добавляется в isCoreWhitelisted,
-    // иначе при фоновом вызове настройки разрешений блокировка TikTok/Instagram/YouTube отключалась!
-    val isCoreWhitelisted = DeviceUsageTracker.isWhitelistedCoreMdmPackage(applicationContext, packageName) ||
-      (ApkUpdateInstaller.isInstallingUpdate && isInstallerPkg)
-
-    // Динамически включаем/выключаем TYPE_WINDOW_CONTENT_CHANGED для максимальной экономии батареи
-    updateDynamicEventFilterForPackage(packageName)
-
-    // =========================================================================
-    // ПЕРЕХВАТ СПИСКА ОТКРЫТЫХ ОКОН (RECENTS / OVERVIEW) И РАЗДЕЛЕНИЯ ЭКРАНА:
-    // В карусели Недавних смахивает только карточку с точным заголовком заблокированной программы!
-    // =========================================================================
-    if (!isCoreWhitelisted && inspectAndBlockRecentsOrMultiWindow(event, packageName, nowMs)) {
-      return
-    }
-
-    // =========================================================================
-    // МГНОВЕННЫЙ ПРЕДПУСКОВОЙ PIN-ШЛЮЗ (0 мс):
-    // 1) СНАЧАЛА (0 мс) синхронно накрываем экран непрозрачным системным оверлеем блокировки,
-    //    чтобы запрещённая программа не успела показать даже свой логотип на 1 секунду!
-    // 2) Останавливаем аудио/видео и мягко сворачиваем программу на главный экран под оверлеем.
-    // =========================================================================
-    if (!isSystemOrSelf && !isCoreWhitelisted) {
-      // 1. Полная блокировка телефона (2 кнопки: PIN и Экстренный вызов SOS)
-      if (isDeviceLocked) {
-        ejectBlockedAppToHome(packageName)
+    // 0.5. ПОЛНАЯ БЛОКИРОВКА ТЕЛЕФОНА ПРОВЕРЯЕТСЯ ДО ВСЕХ ИСКЛЮЧЕНИЙ (включая Настройки, MIUI SecurityCenter, Samsung Device Care и шторку SystemUI!)
+    val effectiveTotalLock = isDeviceLocked || com.example.util.BootPrefs.isDeviceLocked(applicationContext)
+    if (effectiveTotalLock) {
+      isDeviceLocked = true
+      val isEmergencyOrDialer = pkgLower == applicationContext.packageName.lowercase() ||
+        pkgLower == "com.android.phone" ||
+        pkgLower == "com.android.server.telecom" ||
+        pkgLower == "com.android.emergency" ||
+        pkgLower == "com.android.incallui" ||
+        pkgLower == "com.samsung.android.incallui" ||
+        pkgLower == "com.google.android.dialer" ||
+        pkgLower == "com.android.dialer" ||
+        pkgLower.contains("inputmethod") ||
+        pkgLower.contains("gboard")
+      if (pkgLower == "com.android.systemui") {
+        val clsLow = eventClassName.lowercase()
+        val isShadeOrPanel = clsLow.contains("shade") || clsLow.contains("panel") ||
+          clsLow.contains("status") || clsLow.contains("quick") || clsLow.contains("qs") ||
+          clsLow.contains("notification") || clsLow.contains("recents") || clsLow.contains("dialog") ||
+          event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+        if (isShadeOrPanel) {
+          try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+              performGlobalAction(GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE)
+            } else {
+              performGlobalAction(GLOBAL_ACTION_BACK)
+            }
+          } catch (_: Exception) {}
+        }
         if (overlayView == null || !isOverlayForTotalDeviceLock) {
-          val friendlyName = DeviceUsageTracker.getFriendlyAppLabel(applicationContext, packageName)
-          DeviceControlDebugger.logEvent("БЛОКИРОВКА_ТЕЛЕФОНА", "Перехвачена попытка открыть $friendlyName при заблокированном телефоне", "BLOCKED")
           showLockOverlay(
-            reasonText = "Экран заблокирован родителем.\nРазблокируйте через телефон родителя или введите PIN-код ниже.",
+            reasonText = com.example.util.BootPrefs.getDeviceLockReason(applicationContext),
             isDeviceTotalLock = true,
             blockedPackageName = null
           )
         }
         return
       }
+      if (!isEmergencyOrDialer) {
+        ejectBlockedAppToHome(packageName)
+        if (overlayView == null || !isOverlayForTotalDeviceLock) {
+          val friendlyName = DeviceUsageTracker.getFriendlyAppLabel(applicationContext, packageName)
+          DeviceControlDebugger.logEvent("БЛОКИРОВКА_ТЕЛЕФОНА", "Перехвачена попытка открыть $friendlyName при заблокированном телефоне", "BLOCKED")
+          showLockOverlay(
+            reasonText = com.example.util.BootPrefs.getDeviceLockReason(applicationContext),
+            isDeviceTotalLock = true,
+            blockedPackageName = null
+          )
+        }
+        return
+      }
+    }
 
+    val isSystemOrSelf = pkgLower == applicationContext.packageName.lowercase() ||
+      DeviceUsageTracker.isSystemShellOrNoiseEntry(packageName)
+
+    val isCoreWhitelisted = DeviceUsageTracker.isWhitelistedCoreMdmPackage(applicationContext, packageName) ||
+      (ApkUpdateInstaller.isInstallingUpdate && isInstallerPkg)
+
+    // Динамически включаем/выключаем TYPE_WINDOW_CONTENT_CHANGED для максимальной экономии батареи
+    updateDynamicEventFilterForPackage(packageName)
+
+    // ПЕРЕХВАТ ШТОРКИ УВЕДОМЛЕНИЙ (чтение/ответы на сообщения запрещённых программ) И ПЛАВАЮЩИХ ОКОН / КАРУСЕЛИ
+    if (pkgLower == "com.android.systemui" && inspectAndBlockNotificationShade(event, eventClassName, nowMs)) {
+      return
+    }
+    if (!isCoreWhitelisted && inspectAndBlockRecentsOrMultiWindow(event, packageName, nowMs)) {
+      return
+    }
+
+    // МГНОВЕННЫЙ ПРЕДПУСКОВОЙ PIN-ШЛЮЗ (0 мс) — регистронезависимая проверка!
+    if (!isSystemOrSelf && !isCoreWhitelisted) {
       // 2. Мгновенное закрытие запрещенного приложения (0 мс) + PIN-шлюз
-      val isBlockedByParent = blockedPackageNames.contains(packageName) ||
-        com.example.util.BootPrefs.isPackageBlocked(applicationContext, packageName)
-      if (isBlockedByParent && !isPackageTemporarilyUnlockedByPin(packageName)) {
-        if (!blockedPackageNames.contains(packageName)) {
-          blockedPackageNames = blockedPackageNames + packageName
+      val isBlockedByParent = blockedPackageNames.contains(pkgLower) ||
+        com.example.util.BootPrefs.isPackageBlocked(applicationContext, pkgLower)
+      if (isBlockedByParent && !isPackageTemporarilyUnlockedByPin(pkgLower)) {
+        if (!blockedPackageNames.contains(pkgLower)) {
+          blockedPackageNames = blockedPackageNames + pkgLower
           rebuildBlockedLabelsIndex()
         }
         val friendlyName = DeviceUsageTracker.getFriendlyAppLabel(applicationContext, packageName)
@@ -2044,15 +2921,15 @@ class KidsGuardAccessibilityService : AccessibilityService() {
         currentForegroundAppLabel = friendlyName
         DeviceControlDebugger.logEvent("ЗАПРЕТ_ПРИЛОЖЕНИЯ", "Перехвачен запуск заблокированной программы: $friendlyName", "INTERCEPTED")
         interceptAndGateBlockedApp(
-          packageName = packageName,
-          reasonText = "Программа «$friendlyName» заблокирована родителем.\nВведите PIN-код родителя, чтобы открыть программу."
+          packageName = pkgLower,
+          reasonText = "Программа «$friendlyName» заблокирована родителем.\nВведите PIN-код родителя, чтобы открыть программу на 15 мин."
         )
         return
       }
 
-      // 3. Проверка дневного лимита времени для приложения
-      val limitInfo = appLimitsMap[packageName]
-      if (limitInfo != null && !isPackageTemporarilyUnlockedByPin(packageName)) {
+      // 3. Проверка дневного лимита времени для приложения (регистронезависимо!)
+      val limitInfo = appLimitsMap[pkgLower]
+      if (limitInfo != null && !isPackageTemporarilyUnlockedByPin(pkgLower)) {
         val (limit, used) = limitInfo
         if (limit in 1..used) {
           val friendlyName = DeviceUsageTracker.getFriendlyAppLabel(applicationContext, packageName)
@@ -2060,33 +2937,49 @@ class KidsGuardAccessibilityService : AccessibilityService() {
           currentForegroundAppLabel = friendlyName
           DeviceControlDebugger.logEvent("ЛИМИТ_ВРЕМЕНИ", "Исчерпан лимит для $friendlyName ($used/$limit мин)", "INTERCEPTED")
           interceptAndGateBlockedApp(
-            packageName = packageName,
-            reasonText = "Дневной лимит времени для «$friendlyName» исчерпан ($limit мин).\nВведите PIN-код родителя, чтобы открыть программу."
+            packageName = pkgLower,
+            reasonText = "Дневной лимит времени для «$friendlyName» исчерпан ($limit мин).\nВведите PIN-код родителя, чтобы открыть программу на 15 мин."
           )
           return
         }
       }
     }
 
-    // =========================================================================
-    // ЗАЩИТА ОТ ЛАГОВ И НАГРУЗКИ НА ПРОЦЕССОР / ПАМЯТЬ:
-    // События TYPE_WINDOW_CONTENT_CHANGED приходят только в браузерах/настройках/карусели.
-    // В браузерах проверяем адресную строку не чаще 1 раза в 950 мс.
-    // =========================================================================
     val prevPkg = currentForegroundPackage
     val isBrowserApp = isUniversalBrowserPackage(packageName)
-    val contentThrottleMs = if (isBrowserApp) 950L else 3_500L
-    if (event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
-        packageName == prevPkg &&
-        packageName != "com.android.settings" &&
-        !packageName.contains("packageinstaller", ignoreCase = true) &&
-        (nowMs - lastContentEventProcessedMs) < contentThrottleMs) {
+    val isSettingsOrSecurityPkg = pkgLower == "com.android.settings" ||
+      pkgLower.contains("packageinstaller") ||
+      pkgLower.contains("permissioncontroller") ||
+      pkgLower.contains("miui.securitycenter") ||
+      pkgLower.contains("miui.powerkeeper") ||
+      pkgLower.contains("samsung.android.lool") ||
+      pkgLower.contains("huawei.systemmanager") ||
+      pkgLower.contains("oplus.safecenter") ||
+      pkgLower.contains("coloros.safecenter") ||
+      pkgLower.contains("vivo.permissionmanager")
+    if (shouldThrottleContentEvent(
+        eventType = event.eventType,
+        packageName = packageName,
+        prevPackageName = prevPkg,
+        isSettingsOrSecurityPkg = isSettingsOrSecurityPkg,
+        isBrowserApp = isBrowserApp,
+        nowMs = nowMs,
+        lastProcessedMs = lastContentEventProcessedMs
+      )) {
       return
     }
     lastContentEventProcessedMs = nowMs
 
     // Лёгкое отслеживание активного приложения БЕЗ обхода дерева AccessibilityNodeInfo на UI-потоке
     if (!isSystemOrSelf) {
+      // Pro.94: Включаем локальный DNS VPN ТОЛЬКО когда ребёнок в браузере; при выходе — гасим через 20 с (0% VPN в фоне)
+      if (isChildDeviceRole && prevPkg != packageName && !pkgLower.contains("inputmethod") && !pkgLower.contains("keyboard")) {
+        KidsGuardDnsFilterVpnService.onBrowserForegroundStateChanged(
+          context = applicationContext,
+          isBrowserActive = isBrowserApp,
+          immediateStop = false
+        )
+      }
       val friendlyName = if (prevPkg == packageName && currentForegroundAppLabel.isNotBlank()) {
         currentForegroundAppLabel
       } else {
@@ -2095,6 +2988,11 @@ class KidsGuardAccessibilityService : AccessibilityService() {
       if (!DeviceUsageTracker.isSystemShellOrNoiseEntry(packageName, friendlyName)) {
         currentForegroundPackage = packageName
         currentForegroundAppLabel = friendlyName
+        if (!pkgLower.contains("inputmethod") && !pkgLower.contains("keyboard") && !isHomeLauncherPackage(pkgLower)) {
+          lastRealUserForegroundPackage = packageName
+        } else if (isHomeLauncherPackage(pkgLower)) {
+          lastRealUserForegroundPackage = null
+        }
 
         if (prevPkg != packageName || (nowMs - lastContentPushTimeMs > 20_000L)) {
           val eventTitle = DeviceUsageTracker.sanitizeWindowEventTitle(
@@ -2109,15 +3007,10 @@ class KidsGuardAccessibilityService : AccessibilityService() {
             val switchedPackage = prevPkg != packageName
             serviceScope.launch(Dispatchers.IO) {
               CloudSyncManager(applicationContext).updateActiveAppOnly(activeChildId, lightweightSummary)
-              if (switchedPackage && (nowMs - lastPingCaptureA11yMs >= 5_000L)) {
-                val parentWatching = com.example.data.cloud.DirectP2pSocketEngine.isParentActivelyConnected() ||
-                  isLiveStreamingActiveNow() ||
-                  ScreenShotManager.capturedScreens.value.firstOrNull()?.base64Bitmap.isNullOrBlank()
-                if (parentWatching) {
-                  lastPingCaptureA11yMs = nowMs
-                  delay(350L)
-                  triggerImmediateCaptureNow()
-                }
+              if (switchedPackage && isLiveStreamingActiveNow() && (nowMs - lastPingCaptureA11yMs >= 5_000L)) {
+                lastPingCaptureA11yMs = nowMs
+                delay(350L)
+                triggerImmediateCaptureNow()
               }
             }
           }
@@ -2129,40 +3022,44 @@ class KidsGuardAccessibilityService : AccessibilityService() {
       return
     }
 
-    // 4. Anti-Uninstall / Anti-Disable Protection in System Settings (lightweight check without heavy tree walk)
-    if (packageName == "com.android.settings" || packageName.contains("packageinstaller", ignoreCase = true)) {
-      val eventText = (event.text.joinToString(" ") + " " + (event.contentDescription?.toString() ?: "")).lowercase()
-      val isApkUpdateScreen = eventText.contains("обновить") ||
-        eventText.contains("установить") ||
-        eventText.contains("установка") ||
-        eventText.contains("update") ||
-        eventText.contains("install") ||
-        eventText.contains("пакет")
+    // 4. Усиленная универсальная защита Настроек и OEM-центров безопасности (Xiaomi/Samsung/Huawei/Realme/Oppo/Vivo/Android)
+    // Уважаем мастер настройки прав (isSettingUpPermissions) и активный временный пропуск (settingsGuardPass),
+    // чтобы у родителя никогда не возникало бесконечного цикла «кнопка батареи -> PIN -> главный экран»!
+    if (isSettingsOrSecurityPkg &&
+        com.example.util.BootPrefs.isProtectSettingsEnabled(applicationContext) &&
+        !shouldBypassSettingsGuard(com.example.util.DeviceSecurityPermissionHelper.isSettingUpPermissions, nowMs)) {
+      val windowSample = collectCompactWindowTextSample(event, eventClassName, maxNodes = 65)
+      val isApkUpdateScreen = pkgLower.contains("packageinstaller") &&
+        (windowSample.contains("обновить") || windowSample.contains("установить") ||
+          windowSample.contains("update") || windowSample.contains("install")) &&
+        !windowSample.contains("удалить") && !windowSample.contains("uninstall")
 
-      if (isApkUpdateScreen && packageName.contains("packageinstaller", ignoreCase = true)) {
+      if (isApkUpdateScreen && ApkUpdateInstaller.isInstallingUpdate) {
         hideLockOverlay()
         return
       }
 
-      if (eventText.contains("kidsguard")) {
-        val isUninstallAttempt = (eventText.contains("удалить") ||
-            eventText.contains("стереть") ||
-            eventText.contains("остановить") ||
-            eventText.contains("uninstall") ||
-            eventText.contains("force stop")) &&
-            !isApkUpdateScreen
-
-        if (isUninstallAttempt) {
-          DeviceControlDebugger.logEvent("ЗАЩИТА_ОТ_УДАЛЕНИЯ", "Попытка сброса в настройках: $eventText", "BLOCKED")
-          Log.w(TAG, "Anti-uninstall triggered! Returning home.")
-          showLockOverlay(
-            reasonText = "Попытка удаления или отключения KidsGuard заблокирована!\nЗащита активна.",
-            isDeviceTotalLock = false,
-            blockedPackageName = null
-          )
-          ejectBlockedAppToHome(packageName)
-          return
-        }
+      val tamperReason = detectSensitiveSettingsTamper(windowSample, pkgLower)
+      if (tamperReason != null) {
+        DeviceControlDebugger.logEvent("ЗАЩИТА_НАСТРОЕК", "Заблокирован обход в Настройках: $tamperReason", "BLOCKED")
+        Log.w(TAG, "Anti-tamper settings guard triggered: $tamperReason (pkg=$pkgLower)")
+        com.example.util.SosEmergencySender.sendTamperAlert(
+          context = applicationContext,
+          alertType = "TAMPER_SETTINGS",
+          title = "🚨 Попытка изменить защищённые Настройки!",
+          message = "На телефоне ребёнка заблокирован вход в раздел: $tamperReason",
+          minIntervalMs = 12_000L
+        )
+        lastGuardedSettingsPkg = packageName
+        // Накрываем экран непрозрачным системным слоем доступности БЕЗ преждевременного выброса на рабочий стол:
+        // - если ребёнок нажмёт «Закрыть», Настройки сразу свернутся на рабочий стол;
+        // - если родитель введёт PIN, пропуск выдастся на 5 мин и нужный раздел Настроек останется открытым!
+        showLockOverlay(
+          reasonText = "🛡️ Раздел Настроек защищён KidsGuard!\n($tamperReason)\n\nУведомление отправлено родителю. Для входа нужен PIN родителя.",
+          isDeviceTotalLock = false,
+          blockedPackageName = SETTINGS_GUARD_PACKAGE_TOKEN
+        )
+        return
       }
     }
 
@@ -2182,11 +3079,13 @@ class KidsGuardAccessibilityService : AccessibilityService() {
 
       if (eventText.isNotBlank()) {
         val allBlockedDomains = (blockedDomainsList + com.example.util.BootPrefs.getBlockedDomains(applicationContext)).distinct()
+        val lowFullUrl = detectedFullUrl.lowercase()
         val matchedDomain = allBlockedDomains.firstOrNull { dom ->
           dom.isNotBlank() && (
             detectedDomain == dom ||
             detectedDomain.endsWith(".$dom") ||
-            eventText.contains(dom)
+            (lowFullUrl.isNotBlank() && (lowFullUrl.contains("://$dom") || lowFullUrl.contains(".$dom/") || lowFullUrl.startsWith(dom))) ||
+            (detectedDomain.isBlank() && eventText.contains(dom))
           )
         }
         val matchedKeyword = blockedKeywordsList.firstOrNull { it.isNotBlank() && eventText.contains(it) }
@@ -2204,18 +3103,19 @@ class KidsGuardAccessibilityService : AccessibilityService() {
           else -> null
         }
         if (blockReason != null) {
-          DeviceControlDebugger.logEvent("ВЕБ_ФИЛЬТР", blockReason, "BLOCKED")
-          showLockOverlay(
-            reasonText = "🌐 Веб-фильтр KidsGuard:\n$blockReason",
-            isDeviceTotalLock = false,
-            blockedPackageName = packageName
+          DeviceControlDebugger.logEvent("ВЕБ_ФИЛЬТР", "$blockReason (вкладка перенаправлена, браузер открыт)", "BLOCKED")
+          redirectBlockedBrowserTab(
+            browserPackage = packageName,
+            reasonText = blockReason,
+            blockedDomain = matchedDomain
           )
-          ejectBlockedAppToHome(packageName)
           return
         }
 
-        // Логируем посещённый ребёнком сайт (независимо от браузера) с точной датой и временем и отправляем родителю!
-        if (detectedDomain.length >= 4 && detectedDomain.contains(".")) {
+        // Логируем только реальный посещённый ребёнком сайт из браузера (отсекая служебные SDK/CDN домены!)
+        if (detectedDomain.length >= 4 &&
+            detectedDomain.contains(".") &&
+            !KidsGuardDnsFilterVpnService.isServiceOrSdkNoiseDomain(detectedDomain)) {
           val isNewDomainOrExpired = detectedDomain != lastLoggedBrowserDomain ||
             (nowMs - lastLoggedBrowserDomainMs) >= 25_000L
           if (isNewDomainOrExpired && activeChildId > 0) {
@@ -2368,16 +3268,6 @@ class KidsGuardAccessibilityService : AccessibilityService() {
     isDeviceTotalLock: Boolean,
     blockedPackageName: String? = null
   ) {
-    if (!Settings.canDrawOverlays(applicationContext)) {
-      com.example.ui.screens.ChildLockScreenActivity.launch(
-        context = applicationContext,
-        reason = reasonText,
-        isDeviceTotalLock = isDeviceTotalLock,
-        blockedPackageName = blockedPackageName
-      )
-      return
-    }
-
     // ИСПРАВЛЕНИЕ МЕРЦАНИЯ ЭКРАНА БЛОКИРОВКИ ПОСЛЕ РЕСТАРТА:
     // Если оверлей уже висит на экране в том же режиме (блокировка программы или полная блокировка телефона),
     // НИКОГДА не вызываем removeViewImmediate + addView и не пересоздаём окно —
@@ -2385,7 +3275,10 @@ class KidsGuardAccessibilityService : AccessibilityService() {
     if (overlayView != null) {
       if (isOverlayForTotalDeviceLock == isDeviceTotalLock) {
         currentBlockedOverlayPackage = if (isDeviceTotalLock) null else blockedPackageName
-        overlayView?.findViewById<TextView>(android.R.id.text1)?.text = reasonText
+        val tv = overlayView?.findViewById<TextView>(android.R.id.text1)
+        if (tv != null && tv.text?.toString() != reasonText) {
+          tv.text = reasonText
+        }
         return
       } else {
         hideLockOverlay()
@@ -2396,27 +3289,28 @@ class KidsGuardAccessibilityService : AccessibilityService() {
     currentBlockedOverlayPackage = if (isDeviceTotalLock) null else blockedPackageName
 
     try {
-      val layoutType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-        WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-      } else {
-        @Suppress("DEPRECATION")
-        WindowManager.LayoutParams.TYPE_SYSTEM_ALERT
-      }
-
+      // Используем TYPE_ACCESSIBILITY_OVERLAY (API 22+): он рисуется ВЫШЕ плавающих окон MIUI,
+      // разделителя разделённого экрана, PIP и боковых шторок! При отказе ROM делаем fallback на TYPE_APPLICATION_OVERLAY.
       val flags = WindowManager.LayoutParams.FLAG_FULLSCREEN or
           WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+          WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
           WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
           WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD or
           WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
 
-      val params = WindowManager.LayoutParams(
-        WindowManager.LayoutParams.MATCH_PARENT,
-        WindowManager.LayoutParams.MATCH_PARENT,
-        layoutType,
-        flags,
-        PixelFormat.OPAQUE
-      ).apply {
-        gravity = Gravity.CENTER
+      fun buildParams(windowType: Int): WindowManager.LayoutParams {
+        return WindowManager.LayoutParams(
+          WindowManager.LayoutParams.MATCH_PARENT,
+          WindowManager.LayoutParams.MATCH_PARENT,
+          windowType,
+          flags,
+          PixelFormat.OPAQUE
+        ).apply {
+          gravity = Gravity.CENTER
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+          }
+        }
       }
 
       val layout = com.example.util.UnifiedLockScreenViewBuilder.buildLockView(
@@ -2426,7 +3320,12 @@ class KidsGuardAccessibilityService : AccessibilityService() {
         blockedPackageName = blockedPackageName,
         onCloseToHome = if (!isDeviceTotalLock) {
           {
-            ejectBlockedAppToHome(blockedPackageName)
+            val pkgToEject = if (blockedPackageName == SETTINGS_GUARD_PACKAGE_TOKEN) {
+              lastGuardedSettingsPkg
+            } else {
+              blockedPackageName
+            }
+            ejectBlockedAppToHome(pkgToEject, forceMultiWindowExit = true)
             hideLockOverlay()
             DeviceTotalLockManager.activeLockActivityCloser?.invoke()
           }
@@ -2438,37 +3337,81 @@ class KidsGuardAccessibilityService : AccessibilityService() {
             hideLockOverlay()
           } else {
             val targetPkg = blockedPackageName?.trim().orEmpty()
-            hideLockOverlay()
-            DeviceTotalLockManager.activeLockActivityCloser?.invoke()
-            if (targetPkg.isNotBlank()) {
-              grantTemporaryPinUnlockForPackage(targetPkg)
-              try {
-                val launchIntent = packageManager.getLaunchIntentForPackage(targetPkg)?.apply {
-                  addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                }
-                if (launchIntent != null) {
-                  startActivity(launchIntent)
-                }
-              } catch (_: Exception) {}
+            if (targetPkg == SETTINGS_GUARD_PACKAGE_TOKEN) {
+              // Родитель подтвердил PIN для защищённого раздела Настроек:
+              // даём 5-минутный пропуск и убираем оверлей — нужный экран Настроек остаётся открытым прямо под ним!
+              grantSettingsGuardPass(5L * 60_000L)
+              hideLockOverlay()
+              DeviceTotalLockManager.activeLockActivityCloser?.invoke()
+            } else {
+              hideLockOverlay()
+              DeviceTotalLockManager.activeLockActivityCloser?.invoke()
+              if (targetPkg.isNotBlank()) {
+                grantTemporaryPinUnlockForPackage(targetPkg)
+                com.example.util.PrivilegedRightsController.applyOsPackageSuspension(
+                  context = applicationContext,
+                  packageName = targetPkg,
+                  suspend = false
+                )
+                try {
+                  val launchIntent = packageManager.getLaunchIntentForPackage(targetPkg)?.apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                  }
+                  if (launchIntent != null) {
+                    startActivity(launchIntent)
+                  }
+                } catch (_: Exception) {}
+              }
             }
           }
         }
       )
 
+      var attached = false
+      try {
+        val a11yParams = buildParams(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY)
+        windowManager?.addView(layout, a11yParams)
+        attached = true
+      } catch (a11yErr: Exception) {
+        Log.w(TAG, "TYPE_ACCESSIBILITY_OVERLAY fallback to APPLICATION_OVERLAY: ${a11yErr.message}")
+      }
+
+      if (!attached) {
+        if (!Settings.canDrawOverlays(applicationContext)) {
+          com.example.ui.screens.ChildLockScreenActivity.launch(
+            context = applicationContext,
+            reason = reasonText,
+            isDeviceTotalLock = isDeviceTotalLock,
+            blockedPackageName = blockedPackageName
+          )
+          return
+        }
+        val fallbackType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+          @Suppress("DEPRECATION")
+          WindowManager.LayoutParams.TYPE_SYSTEM_ALERT
+        }
+        windowManager?.addView(layout, buildParams(fallbackType))
+      }
+
       overlayView = layout
-      windowManager?.addView(overlayView, params)
       // Не держим экран включённым бесконечно (это сильно сажает батарею, пока телефон
       // лежит заблокированным). Через 45 секунд разрешаем экрану погаснуть — сам оверлей
       // остаётся и снова покажется при включении экрана.
-      android.os.Handler(mainLooper).postDelayed({
+      keepScreenOnClearRunnable?.let { mainUiHandler.removeCallbacks(it) }
+      val clearRunnable = Runnable {
         try {
-          val p = overlayView?.layoutParams as? WindowManager.LayoutParams
+          val v = overlayView ?: return@Runnable
+          val p = v.layoutParams as? WindowManager.LayoutParams
           if (p != null) {
             p.flags = p.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON.inv()
-            windowManager?.updateViewLayout(overlayView, p)
+            windowManager?.updateViewLayout(v, p)
           }
         } catch (_: Exception) {}
-      }, 45_000L)
+      }
+      keepScreenOnClearRunnable = clearRunnable
+      mainUiHandler.postDelayed(clearRunnable, 45_000L)
     } catch (e: Exception) {
       Log.e(TAG, "Error displaying overlay: ${e.message}")
       com.example.ui.screens.ChildLockScreenActivity.launch(
@@ -2480,7 +3423,469 @@ class KidsGuardAccessibilityService : AccessibilityService() {
     }
   }
 
-  private fun hideLockOverlay() {
+  private fun collectCompactWindowTextSample(
+    event: AccessibilityEvent,
+    eventClassName: String,
+    maxNodes: Int = 65
+  ): String {
+    val sb = StringBuilder(512)
+    sb.append(eventClassName.lowercase()).append(' ')
+    for (t in event.text) {
+      sb.append(t?.toString()?.lowercase().orEmpty()).append(' ')
+    }
+    event.contentDescription?.toString()?.lowercase()?.let { sb.append(it).append(' ') }
+    val root = try { rootInActiveWindow } catch (_: Exception) { null } ?: return sb.toString()
+    val queue = ArrayDeque<AccessibilityNodeInfo>()
+    queue.add(root)
+    var visited = 0
+    while (queue.isNotEmpty() && visited < maxNodes) {
+      val node = queue.removeFirst()
+      visited++
+      try {
+        node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let {
+          sb.append(it.lowercase()).append(' ')
+        }
+        node.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let {
+          sb.append(it.lowercase()).append(' ')
+        }
+        val childCount = node.childCount.coerceAtMost(14)
+        for (i in 0 until childCount) {
+          val ch = node.getChild(i)
+          if (ch != null) queue.add(ch)
+        }
+      } catch (_: Exception) {}
+    }
+    return sb.toString()
+  }
+
+  private fun detectSensitiveSettingsTamper(sample: String, pkgLower: String): String? {
+    if (sample.isBlank()) return null
+
+    // 1. Прямая манипуляция с KidsGuard (удаление, остановка, очистка данных, отзыв прав, батарея)
+    if (sample.contains("kidsguard") || sample.contains("кидсгард")) {
+      val dangerActions = listOf(
+        "удалить", "остановить", "принудительно", "стереть", "очистить данные", "очистить хранилище",
+        "хранилище", "деактивировать", "отключить", "выкл", "запретить", "поверх других",
+        "использовать kidsguard", "специальные возможности", "администратор", "экономия заряда",
+        "ограничить работу", "uninstall", "force stop", "clear data", "clear storage",
+        "deactivate", "disable", "turn off", "use kidsguard", "display over", "appear on top",
+        "restrict", "battery"
+      )
+      if (dangerActions.any { sample.contains(it) }) {
+        return "Защита KidsGuard от отключения/удаления"
+      }
+    }
+
+    // 2. Раздел «Специальные возможности / Accessibility»
+    if (sample.contains("специальные возможности") || sample.contains("спец. возможности") ||
+        sample.contains("установленные сервисы") || sample.contains("скачанные приложения") ||
+        sample.contains("downloaded apps") || sample.contains("installed services") ||
+        sample.contains("accessibilitysettings") ||
+        (sample.contains("accessibility") && (sample.contains("kidsguard") || sample.contains("service") || sample.contains("shortcut")))) {
+      return "Специальные возможности (Accessibility)"
+    }
+
+    // 3. Администраторы устройства
+    if (sample.contains("администраторы устройства") || sample.contains("приложения-администраторы") ||
+        sample.contains("device admin") || sample.contains("deviceadminadd")) {
+      return "Администраторы устройства"
+    }
+
+    // 4. Поверх других окон и Доступ к данным об использовании
+    if (sample.contains("поверх других окон") || sample.contains("поверх других приложений") ||
+        sample.contains("display over other apps") || sample.contains("appear on top") ||
+        sample.contains("доступ к данным об использовании") || sample.contains("доступ к истории использования") ||
+        sample.contains("usage access")) {
+      return "Критические разрешения (Overlay / Usage Access)"
+    }
+
+    // 5. Изменение даты и времени (обход дневных лимитов)
+    if (sample.contains("дата и время") || sample.contains("установить дату") ||
+        sample.contains("установить время") || sample.contains("date & time") ||
+        sample.contains("date and time") || sample.contains("set date") ||
+        sample.contains("set time") || sample.contains("datetime")) {
+      return "Изменение даты и времени"
+    }
+
+    // 6. Второе пространство / Клоны / Защищённая папка / Гость / Сброс до заводских
+    if (sample.contains("второе пространство") || sample.contains("second space") ||
+        sample.contains("клонирование приложений") || sample.contains("двойные приложения") ||
+        sample.contains("dual apps") || sample.contains("app cloner") ||
+        sample.contains("защищённая папка") || sample.contains("защищенная папка") ||
+        sample.contains("secure folder") || sample.contains("несколько пользователей") ||
+        sample.contains("добавить пользователя") || sample.contains("гостевой режим") ||
+        sample.contains("сброс настроек") || sample.contains("сбросить все настройки") ||
+        sample.contains("factory reset") || sample.contains("erase all data")) {
+      return "Клоны / Второе пространство / Пользователи / Сброс"
+    }
+
+    // 7. Частный DNS / Private DNS (обход сетевого веб-фильтра сайтов)
+    if (sample.contains("частный dns") || sample.contains("частный днс") ||
+        sample.contains("персональный dns") || sample.contains("private dns") ||
+        sample.contains("private_dns") || sample.contains("имя хоста поставщика") ||
+        sample.contains("dns-сервер") || sample.contains("dns сервер")) {
+      return "Частный DNS (защита от обхода веб-фильтра)"
+    }
+
+    // 8. Настройки VPN (попытка отключить KidsGuard Веб-фильтр или включить сторонний VPN)
+    if (pkgLower.contains("vpndialogs") ||
+        sample.contains("отключить vpn") || sample.contains("disconnect vpn") ||
+        sample.contains("постоянная vpn") || sample.contains("always-on vpn") ||
+        sample.contains("kidsguard веб-фильтр") ||
+        (sample.contains("vpn") && (sample.contains("отключ") || sample.contains("удалить профиль") ||
+            sample.contains("забыть") || sample.contains("добавить vpn") ||
+            sample.contains("disconnect") || sample.contains("forget vpn") || sample.contains("add vpn")))) {
+      return "Настройки VPN (защита веб-фильтра)"
+    }
+
+    // 9. Параметры разработчика и Отладка по USB (обход защиты через ADB/остановку служб)
+    if (sample.contains("для разработчиков") || sample.contains("параметры разработчика") ||
+        sample.contains("developer options") || sample.contains("отладка по usb") ||
+        sample.contains("usb debugging") || sample.contains("беспроводная отладка") ||
+        sample.contains("wireless debugging") || sample.contains("разблокировка oem") ||
+        sample.contains("oem unlocking")) {
+      return "Параметры разработчика / Отладка USB"
+    }
+
+    // 10. Автозапуск и Контроль активности (убийца фоновых служб Xiaomi / MIUI / OEM)
+    if (sample.contains("контроль активности") || sample.contains("автозапуск в фоне") ||
+        sample.contains("фоновый автозапуск") || sample.contains("background autostart") ||
+        sample.contains("жёсткое ограничение") || sample.contains("жесткое ограничение") ||
+        sample.contains("мягкое ограничение") || sample.contains("ограничение фоновой работы")) {
+      return "Автозапуск / Контроль активности (защита фона)"
+    }
+
+    return null
+  }
+
+  /**
+   * Слой 2 веб-фильтра: уводит ТОЛЬКО запрещённую вкладку браузера на безопасную страницу,
+   * НЕ закрывая сам браузер и НЕ ставя полноэкранную блокировку программы!
+   * Ребёнок сразу может открывать любые разрешённые сайты в Chrome / другом браузере.
+   */
+  private fun redirectBlockedBrowserTab(
+    browserPackage: String,
+    reasonText: String,
+    blockedDomain: String?
+  ) {
+    val nowMs = System.currentTimeMillis()
+    if (nowMs - lastWebRedirectAtMs < 1400L) return
+    lastWebRedirectAtMs = nowMs
+    lastLoggedBrowserDomain = "google.com"
+
+    serviceScope.launch(Dispatchers.Main) {
+      // 1. Заменяем текущую вкладку браузера на безопасную страницу (https://www.google.com/),
+      // используя EXTRA_APPLICATION_ID — Chrome/Yandex/Samsung/Edge переиспользуют активную вкладку
+      // и стирают заблокированный сайт из «последней открытой страницы»!
+      var redirected = false
+      try {
+        val safeIntent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://www.google.com/")).apply {
+          setPackage(browserPackage)
+          putExtra(android.provider.Browser.EXTRA_APPLICATION_ID, browserPackage)
+          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        }
+        startActivity(safeIntent)
+        redirected = true
+      } catch (e: Exception) {
+        Log.w(TAG, "Safe tab redirect fallback for $browserPackage: ${e.message}")
+      }
+
+      // 2. Показываем лёгкий неблокирующий верхний баннер на 4 сек (касания проходят сквозь него в браузер)
+      showNonBlockingWebFilterBanner(reasonText)
+
+      // 3. Мягкий фолбэк: если через 650 мс браузер всё ещё держит заблокированный URL (нестандартный движок),
+      // нажимаем один раз «Назад», но НЕ сворачиваем браузер на рабочий стол.
+      delay(650L)
+      try {
+        val activePkg = rootInActiveWindow?.packageName?.toString().orEmpty()
+        if (activePkg == browserPackage) {
+          val stillBlocked = !redirected || (blockedDomain != null && isCurrentBrowserAddressMatching(blockedDomain))
+          if (stillBlocked) {
+            performGlobalAction(GLOBAL_ACTION_BACK)
+          }
+        }
+      } catch (_: Exception) {}
+    }
+  }
+
+  private fun isCurrentBrowserAddressMatching(blockedDomain: String): Boolean {
+    return try {
+      val root = rootInActiveWindow ?: return false
+      val queue = ArrayDeque<AccessibilityNodeInfo>()
+      queue.add(root)
+      var visited = 0
+      val addressHints = listOf("url_bar", "url_field", "omnibox", "location_bar", "address_bar", "toolbar_url")
+      while (queue.isNotEmpty() && visited < 40) {
+        val node = queue.removeFirst()
+        visited++
+        val vid = node.viewIdResourceName?.lowercase().orEmpty()
+        val txt = node.text?.toString()?.trim()?.lowercase().orEmpty()
+        if (txt.isNotBlank() && (addressHints.any { vid.contains(it) } || !txt.contains(" "))) {
+          if (txt.contains(blockedDomain)) return true
+        }
+        for (i in 0 until node.childCount) {
+          node.getChild(i)?.let { queue.add(it) }
+        }
+      }
+      false
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  private fun showNonBlockingWebFilterBanner(reasonText: String) {
+    hideWebFilterBanner()
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(applicationContext)) {
+      try {
+        android.widget.Toast.makeText(applicationContext, "🌐 $reasonText", android.widget.Toast.LENGTH_SHORT).show()
+      } catch (_: Exception) {}
+      return
+    }
+    try {
+      val wm = windowManager ?: (getSystemService(Context.WINDOW_SERVICE) as? WindowManager) ?: return
+      windowManager = wm
+      val density = resources.displayMetrics.density
+      val dp = { v: Int -> (v * density).toInt() }
+
+      val container = LinearLayout(applicationContext).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(16), dp(12), dp(16), dp(12))
+        background = android.graphics.drawable.GradientDrawable().apply {
+          setColor(Color.parseColor("#E67F1D1D"))
+          cornerRadius = dp(14).toFloat()
+          setStroke(dp(1), Color.parseColor("#FCA5A5"))
+        }
+        elevation = dp(10).toFloat()
+      }
+      val titleTv = TextView(applicationContext).apply {
+        text = "🛡️ Веб-фильтр KidsGuard"
+        setTextColor(Color.WHITE)
+        textSize = 14f
+        setTypeface(null, android.graphics.Typeface.BOLD)
+      }
+      val bodyTv = TextView(applicationContext).apply {
+        text = "$reasonText. Другие сайты в браузере открываются свободно."
+        setTextColor(Color.parseColor("#FEE2E2"))
+        textSize = 12.5f
+        setPadding(0, dp(3), 0, 0)
+      }
+      container.addView(titleTv)
+      container.addView(bodyTv)
+
+      val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+      } else {
+        @Suppress("DEPRECATION")
+        WindowManager.LayoutParams.TYPE_PHONE
+      }
+      val params = WindowManager.LayoutParams(
+        WindowManager.LayoutParams.MATCH_PARENT,
+        WindowManager.LayoutParams.WRAP_CONTENT,
+        overlayType,
+        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+          WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+          WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+        PixelFormat.TRANSLUCENT
+      ).apply {
+        gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+        y = dp(44)
+        width = (resources.displayMetrics.widthPixels * 0.92f).toInt()
+      }
+
+      wm.addView(container, params)
+      webFilterBannerView = container
+      webFilterBannerHideJob?.cancel()
+      webFilterBannerHideJob = serviceScope.launch(Dispatchers.Main) {
+        delay(4_000L)
+        hideWebFilterBanner()
+      }
+    } catch (e: Exception) {
+      Log.w(TAG, "showNonBlockingWebFilterBanner notice: ${e.message}")
+    }
+  }
+
+  private fun hideWebFilterBanner() {
+    webFilterBannerHideJob?.cancel()
+    webFilterBannerHideJob = null
+    webFilterBannerView?.let {
+      try {
+        windowManager?.removeView(it)
+      } catch (_: Exception) {}
+      webFilterBannerView = null
+    }
+  }
+
+  /**
+   * Автоматическое переключение системного тумблера Location (Геолокация) через «Спец. возможности»
+   * (для телефонов без ПК/ADB). Безопасно ставит защиту Настроек на короткую паузу, открывает
+   * настройки геолокации, нажимает главный тумблер при несовпадении состояния и сразу возвращается назад.
+   */
+  fun performAutomatedSystemLocationToggle(
+    desiredEnabled: Boolean,
+    onCompleted: (Boolean, String) -> Unit
+  ) {
+    if (isAutomatingSystemLocationToggle) {
+      onCompleted(false, "Переключение Location уже выполняется")
+      return
+    }
+    serviceScope.launch(Dispatchers.Main) {
+      isAutomatingSystemLocationToggle = true
+      grantSettingsGuardPass(12_000L)
+      var success = false
+      var clickedOnce = false
+      try {
+        if (com.example.location.SystemLocationController.isSystemLocationEnabled(applicationContext) == desiredEnabled) {
+          success = true
+        } else {
+          val locIntent = Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+          }
+          startActivity(locIntent)
+          val deadlineMs = System.currentTimeMillis() + 4_500L
+          while (System.currentTimeMillis() < deadlineMs) {
+            delay(380L)
+            if (com.example.location.SystemLocationController.isSystemLocationEnabled(applicationContext) == desiredEnabled) {
+              success = true
+              break
+            }
+            if (!clickedOnce) {
+              val root = try { rootInActiveWindow } catch (_: Exception) { null }
+              if (root != null && tryClickSystemLocationSwitch(root, desiredEnabled)) {
+                clickedOnce = true
+                delay(550L)
+                if (com.example.location.SystemLocationController.isSystemLocationEnabled(applicationContext) == desiredEnabled) {
+                  success = true
+                  break
+                }
+              }
+            }
+          }
+          // Сразу возвращаем экран ребёнка назад, чтобы не оставлять Настройки открытыми
+          try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) {}
+        }
+      } catch (e: Exception) {
+        Log.w(TAG, "performAutomatedSystemLocationToggle error: ${e.message}")
+      } finally {
+        isAutomatingSystemLocationToggle = false
+      }
+      val msg = if (success) {
+        if (desiredEnabled) "Системная геолокация включена удалённо" else "Системная геолокация выключена удалённо"
+      } else {
+        "Не удалось автоматически переключить Location (нужна разблокировка или ADB)"
+      }
+      DeviceControlDebugger.logEvent(
+        "СИСТЕМНЫЙ_GPS_АВТО",
+        "$msg (target=$desiredEnabled, clicked=$clickedOnce)",
+        if (success) "SUCCESS" else "WARNING",
+        "CHILD"
+      )
+      onCompleted(success, msg)
+    }
+  }
+
+  private fun tryClickSystemLocationSwitch(root: AccessibilityNodeInfo, desiredEnabled: Boolean): Boolean {
+    val queue = ArrayDeque<AccessibilityNodeInfo>()
+    queue.add(root)
+    var visited = 0
+    val switchCandidates = mutableListOf<AccessibilityNodeInfo>()
+    val rowCandidates = mutableListOf<AccessibilityNodeInfo>()
+
+    while (queue.isNotEmpty() && visited < 110) {
+      val node = queue.removeFirst()
+      visited++
+      val cls = node.className?.toString()?.lowercase().orEmpty()
+      val txt = node.text?.toString()?.trim()?.lowercase().orEmpty()
+      val desc = node.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
+
+      val isSwitchWidget = node.isCheckable ||
+        cls.contains("switch") ||
+        cls.contains("checkbox") ||
+        cls.contains("toggle") ||
+        cls.contains("slidingbutton")
+
+      if (isSwitchWidget && node.isEnabled) {
+        switchCandidates.add(node)
+      }
+      if (com.example.location.SystemLocationController.matchesMasterLocationRow(txt, desc)) {
+        rowCandidates.add(node)
+      }
+      val cnt = node.childCount.coerceAtMost(16)
+      for (i in 0 until cnt) {
+        node.getChild(i)?.let { queue.add(it) }
+      }
+    }
+
+    // 1. Сначала ищем тумблер в том же контейнере, где есть текст «Геолокация / Местоположение / Location»
+    for (rowNode in rowCandidates) {
+      var container: AccessibilityNodeInfo? = rowNode
+      var up = 0
+      while (container != null && up < 3) {
+        val foundSwitch = findFirstCheckableInSubtree(container)
+        if (foundSwitch != null) {
+          if (com.example.location.SystemLocationController.shouldClickSwitchForTarget(foundSwitch.isChecked, desiredEnabled)) {
+            if (clickNodeOrParent(foundSwitch)) return true
+            if (clickNodeOrParent(container)) return true
+          } else {
+            return true
+          }
+        }
+        container = container.parent
+        up++
+      }
+    }
+
+    // 2. Фолбэк для стандартного Android / HyperOS экрана Location, где главный переключатель — первый Switch вверху экрана
+    val firstSwitch = switchCandidates.firstOrNull()
+    if (firstSwitch != null) {
+      if (com.example.location.SystemLocationController.shouldClickSwitchForTarget(firstSwitch.isChecked, desiredEnabled)) {
+        return clickNodeOrParent(firstSwitch)
+      }
+      return true
+    }
+
+    // 3. Последний фолбэк — клик по самой строке главного переключателя
+    val firstRow = rowCandidates.firstOrNull()
+    if (firstRow != null) {
+      return clickNodeOrParent(firstRow)
+    }
+    return false
+  }
+
+  private fun findFirstCheckableInSubtree(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+    val q = ArrayDeque<AccessibilityNodeInfo>()
+    q.add(root)
+    var visited = 0
+    while (q.isNotEmpty() && visited < 24) {
+      val n = q.removeFirst()
+      visited++
+      val cls = n.className?.toString()?.lowercase().orEmpty()
+      if ((n.isCheckable || cls.contains("switch") || cls.contains("slidingbutton")) && n.isEnabled) {
+        return n
+      }
+      val cnt = n.childCount.coerceAtMost(10)
+      for (i in 0 until cnt) {
+        n.getChild(i)?.let { q.add(it) }
+      }
+    }
+    return null
+  }
+
+  private fun clickNodeOrParent(node: AccessibilityNodeInfo): Boolean {
+    var cur: AccessibilityNodeInfo? = node
+    var depth = 0
+    while (cur != null && depth < 4) {
+      if (cur.isClickable && cur.isEnabled) {
+        if (cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+      }
+      cur = cur.parent
+      depth++
+    }
+    return false
+  }
+
+  fun hideLockOverlay() {
+    keepScreenOnClearRunnable?.let { mainUiHandler.removeCallbacks(it) }
+    keepScreenOnClearRunnable = null
     isOverlayForTotalDeviceLock = false
     currentBlockedOverlayPackage = null
     overlayView?.let {
@@ -2498,7 +3903,28 @@ class KidsGuardAccessibilityService : AccessibilityService() {
     startActivity(intent)
   }
 
+  override fun onUnbind(intent: Intent?): Boolean {
+    if (isChildDeviceRole && !ApkUpdateInstaller.isInstallingUpdate) {
+      Log.e(TAG, "CRITICAL TAMPER: AccessibilityService unbound on CHILD device!")
+      com.example.util.SosEmergencySender.sendTamperAlert(
+        context = applicationContext,
+        alertType = "TAMPER_A11Y_DISABLED",
+        title = "🚨 Спец. возможности KidsGuard ОТКЛЮЧЕНЫ!",
+        message = "Служба Accessibility на телефоне ребёнка была выключена! Включён резервный защитный контур.",
+        minIntervalMs = 5_000L
+      )
+      if (isDeviceLocked || com.example.util.BootPrefs.isDeviceLocked(applicationContext)) {
+        LockOverlayService.start(applicationContext)
+      }
+    }
+    return super.onUnbind(intent)
+  }
+
   override fun onDestroy() {
+    if (isChildDeviceRole && !ApkUpdateInstaller.isInstallingUpdate &&
+        (isDeviceLocked || com.example.util.BootPrefs.isDeviceLocked(applicationContext))) {
+      LockOverlayService.start(applicationContext)
+    }
     if (isScreenPowerReceiverRegistered) {
       try {
         applicationContext.unregisterReceiver(screenAndPowerWakeReceiver)
@@ -2508,6 +3934,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
     if (instance === this) {
       instance = null
     }
+    hideWebFilterBanner()
     hideLockOverlay()
     super.onDestroy()
   }

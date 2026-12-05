@@ -100,6 +100,11 @@ class FirebaseSyncService(context: Context) {
 
     val pollerJob = launch(Dispatchers.IO) {
       while (isActive) {
+        // Pro.92: На телефоне ребёнка НЕ делаем лишний 25с поллинг (достаточно реактивного liveChildrenFlow!)
+        if (DirectP2pSocketEngine.currentRole == "CHILD") {
+          delay(120_000L)
+          continue
+        }
         val relayList = RealtimeCloudRelay.pollChildrenFromRelay()
         val sig = relayList.hashCode()
         if (relayList.isNotEmpty() && sig != lastEmittedSig) {
@@ -143,6 +148,11 @@ class FirebaseSyncService(context: Context) {
     var lastEmittedSig = 0
     val pollerJob = launch(Dispatchers.IO) {
       while (isActive) {
+        // Pro.92: На телефоне ребёнка НЕ опрашиваем кэш приложений каждые 8с (источник истины — локальный PackageManager + CMD!)
+        if (DirectP2pSocketEngine.currentRole == "CHILD") {
+          delay(180_000L)
+          continue
+        }
         val apps = RealtimeCloudRelay.getCachedApps(childId)
         val sig = apps.hashCode()
         if (apps.isNotEmpty() && sig != lastEmittedSig) {
@@ -251,9 +261,14 @@ class FirebaseSyncService(context: Context) {
   suspend fun updateChildBattery(childId: Long, level: Int) {
     if (com.example.location.LiveLocationTracker.isEmulator()) return
     val isChildDevice = try {
-      com.example.data.local.KidsGuardDatabase.getDatabase(appContext)
-        .kidsGuardDao().getFamilyConfigOnce()?.selectedRole == "CHILD"
-    } catch (_: Exception) { false }
+      val role = com.example.data.local.KidsGuardDatabase.getDatabase(appContext)
+        .kidsGuardDao().getFamilyConfigOnce()?.selectedRole
+      val boot = com.example.util.BootPrefs.load(appContext)
+      role == "CHILD" || boot.permanentHardwareRole == "CHILD" || boot.role == "CHILD"
+    } catch (_: Exception) {
+      val boot = com.example.util.BootPrefs.load(appContext)
+      boot.permanentHardwareRole == "CHILD" || boot.role == "CHILD"
+    }
     if (!isChildDevice) return
 
     val clamped = level.coerceIn(1, 100)
@@ -311,9 +326,14 @@ class FirebaseSyncService(context: Context) {
       return
     }
     val isChildDevice = try {
-      com.example.data.local.KidsGuardDatabase.getDatabase(appContext)
-        .kidsGuardDao().getFamilyConfigOnce()?.selectedRole == "CHILD"
-    } catch (_: Exception) { false }
+      val role = com.example.data.local.KidsGuardDatabase.getDatabase(appContext)
+        .kidsGuardDao().getFamilyConfigOnce()?.selectedRole
+      val boot = com.example.util.BootPrefs.load(appContext)
+      role == "CHILD" || boot.permanentHardwareRole == "CHILD" || boot.role == "CHILD"
+    } catch (_: Exception) {
+      val boot = com.example.util.BootPrefs.load(appContext)
+      boot.permanentHardwareRole == "CHILD" || boot.role == "CHILD"
+    }
     if (!isChildDevice) return
 
     val cleanAddr = if (com.example.location.LiveLocationTracker.isStaleOrDemoAddress(address)) {
@@ -367,13 +387,17 @@ class FirebaseSyncService(context: Context) {
     var lastEmittedSig = 0
     val pollerJob = launch(Dispatchers.IO) {
       while (isActive) {
+        if (DirectP2pSocketEngine.currentRole == "CHILD") {
+          delay(180_000L)
+          continue
+        }
         val list = RealtimeCloudRelay.getCachedHistory24h(childId)
         val sig = list.hashCode()
         if (sig != lastEmittedSig) {
           lastEmittedSig = sig
           trySend(list)
         }
-        delay(15_000L)
+        delay(30_000L)
       }
     }
     awaitClose { pollerJob.cancel() }
@@ -389,13 +413,18 @@ class FirebaseSyncService(context: Context) {
     var lastEmittedSig = 0
     val pollerJob = launch(Dispatchers.IO) {
       while (isActive) {
+        // На ребёнке входящий чат идёт мгновенно через RealtimeCloudRelay.incomingChatsFlow (без 30с поллинга!)
+        if (DirectP2pSocketEngine.currentRole == "CHILD") {
+          delay(180_000L)
+          continue
+        }
         val list = RealtimeCloudRelay.getCachedChats(childId)
         val sig = list.hashCode()
         if (list.isNotEmpty() && sig != lastEmittedSig) {
           lastEmittedSig = sig
           trySend(list)
         }
-        delay(15_000L)
+        delay(30_000L)
       }
     }
     awaitClose { pollerJob.cancel() }
@@ -409,13 +438,17 @@ class FirebaseSyncService(context: Context) {
     var lastEmittedSig = 0
     val pollerJob = launch(Dispatchers.IO) {
       while (isActive) {
+        if (DirectP2pSocketEngine.currentRole == "CHILD") {
+          delay(180_000L)
+          continue
+        }
         val list = RealtimeCloudRelay.getCachedAlerts()
         val sig = list.hashCode()
         if (list.isNotEmpty() && sig != lastEmittedSig) {
           lastEmittedSig = sig
           trySend(list)
         }
-        delay(20_000L)
+        delay(45_000L)
       }
     }
     awaitClose { pollerJob.cancel() }

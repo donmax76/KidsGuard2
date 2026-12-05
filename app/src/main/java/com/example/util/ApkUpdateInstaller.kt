@@ -37,6 +37,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.asRequestBody
 import org.json.JSONObject
 
 private const val TAG = "ApkUpdateInstaller"
@@ -56,7 +58,7 @@ object ApkUpdateInstaller {
   const val FILEBIN_FOLDER_URL: String = "https://kappa.lol/bULaO8.apk"
 
   val PUBLIC_DIRECT_APK_URL: String = BuildConfig.LIVE_APK_URL
-  const val BACKUP_DIRECT_APK_URL: String = "https://tmpfiles.org/dl/1795609521.a46ca3ab3441fd8a/wEApa7aft5os/kidsguard-v3.3.35-pro.78.apk"
+  const val BACKUP_DIRECT_APK_URL: String = ""
   const val AISTUDIO_SHARED_APK_URL: String = "https://ais-pre-ztt4dep7rn6touykp67du6-524198014443.europe-west2.run.app/KidsGuard-latest.apk"
 
   val SHARED_APK_URL: String = PUBLIC_DIRECT_APK_URL
@@ -240,176 +242,113 @@ object ApkUpdateInstaller {
     val sourceApk = File(context.applicationInfo.sourceDir)
     if (!sourceApk.exists() || sourceApk.length() < 100_000L) return null
     val cleanVer = BuildConfig.VERSION_NAME.replace(" ", "-")
+    val fileName = "KidsGuard-v$cleanVer.apk"
 
     DeviceControlDebugger.logEvent(
       "OTA_ВЫГРУЗКА_APK",
-      "Выгрузка установленного APK родителя (v${BuildConfig.VERSION_NAME}, ${sourceApk.length() / 1024} КБ) во внешний облачный канал для передачи ребёнку в другой сети...",
+      "Выгрузка установленного APK родителя (v${BuildConfig.VERSION_NAME}, ${sourceApk.length() / 1024} КБ) во внешний облачный канал через OkHttp Multipart...",
       "INFO",
       "P2P"
     )
 
-    // 1. Основной внешний облачный релей: tmpfiles.org -> прямая ссылка /dl/
-    try {
-      val boundary = "----KidsGuardBoundary" + System.currentTimeMillis()
-      val conn = (URL("https://tmpfiles.org/api/v1/upload").openConnection() as HttpURLConnection).apply {
-        connectTimeout = 15000
-        readTimeout = 90000
-        doOutput = true
-        setChunkedStreamingMode(64 * 1024)
-        requestMethod = "POST"
-        setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
-        setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0.0.0 Mobile Safari/537.36")
-      }
-      BufferedOutputStream(conn.outputStream).use { out ->
-        val header = buildString {
-          append("--$boundary\r\n")
-          append("Content-Disposition: form-data; name=\"file\"; filename=\"KidsGuard-v$cleanVer.apk\"\r\n")
-          append("Content-Type: application/vnd.android.package-archive\r\n\r\n")
-        }
-        out.write(header.toByteArray(Charsets.UTF_8))
-        sourceApk.inputStream().use { inp ->
-          val buf = ByteArray(32 * 1024)
-          var n: Int
-          while (inp.read(buf).also { n = it } != -1) {
-            out.write(buf, 0, n)
-          }
-        }
-        out.write("\r\n--$boundary--\r\n".toByteArray(Charsets.UTF_8))
-        out.flush()
-      }
-      if (conn.responseCode in 200..299) {
-        val resp = conn.inputStream.bufferedReader().use { it.readText() }
-        val json = JSONObject(resp)
-        val rawUrl = json.optJSONObject("data")?.optString("url", "").orEmpty()
-        if (rawUrl.isNotBlank()) {
-          val directDlUrl = rawUrl
-            .replace("http://tmpfiles.org/", "https://tmpfiles.org/dl/")
-            .replace("https://tmpfiles.org/", "https://tmpfiles.org/dl/")
-            .replace("/dl/dl/", "/dl/")
-          _latestCloudUrl.value = directDlUrl
-          context.getSharedPreferences(OTA_PREFS_NAME, Context.MODE_PRIVATE).edit()
-            .putString("cached_parent_cloud_apk_url", directDlUrl)
-            .putInt("cached_parent_cloud_apk_ver", BuildConfig.VERSION_CODE)
-            .apply()
-          DeviceControlDebugger.logEvent(
-            "OTA_ВЫГРУЗКА_УСПЕХ",
-            "APK v${BuildConfig.VERSION_NAME} успешно выгружен во внешний канал: $directDlUrl",
-            "SUCCESS",
-            "P2P"
-          )
-          return directDlUrl
-        }
-      }
-    } catch (e: Exception) {
-      Log.w(TAG, "tmpfiles mirror upload notice: ${e.message}")
+    val uploadClient = okhttp3.OkHttpClient.Builder()
+      .connectTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
+      .writeTimeout(120, java.util.concurrent.TimeUnit.SECONDS)
+      .readTimeout(90, java.util.concurrent.TimeUnit.SECONDS)
+      .build()
+    val apkMediaType = "application/vnd.android.package-archive".toMediaType()
+
+    fun cacheAndReturn(url: String, mirrorName: String): String {
+      _latestCloudUrl.value = url
+      context.getSharedPreferences(OTA_PREFS_NAME, Context.MODE_PRIVATE).edit()
+        .putString("cached_parent_cloud_apk_url", url)
+        .putInt("cached_parent_cloud_apk_ver", BuildConfig.VERSION_CODE)
+        .apply()
+      DeviceControlDebugger.logEvent(
+        "OTA_ВЫГРУЗКА_УСПЕХ",
+        "APK v${BuildConfig.VERSION_NAME} успешно выгружен ($mirrorName): $url",
+        "SUCCESS",
+        "P2P"
+      )
+      return url
     }
 
-    // 2. Резервный внешний релей: kappa.lol
+    // 1. Основное зеркало: tmpfiles.org (точный Content-Length, без chunked HTTP 411!)
     try {
-      val boundary = "----KidsGuardBoundary" + System.currentTimeMillis()
-      val conn = (URL("https://kappa.lol/api/upload").openConnection() as HttpURLConnection).apply {
-        connectTimeout = 15000
-        readTimeout = 60000
-        doOutput = true
-        setChunkedStreamingMode(64 * 1024)
-        requestMethod = "POST"
-        setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
-        setRequestProperty("User-Agent", "KidsGuard-OTA/3.3.35")
-      }
-      BufferedOutputStream(conn.outputStream).use { out ->
-        val header = buildString {
-          append("--$boundary\r\n")
-          append("Content-Disposition: form-data; name=\"file\"; filename=\"KidsGuard-v$cleanVer.apk\"\r\n")
-          append("Content-Type: application/vnd.android.package-archive\r\n\r\n")
-        }
-        out.write(header.toByteArray(Charsets.UTF_8))
-        sourceApk.inputStream().use { inp ->
-          val buf = ByteArray(32 * 1024)
-          var n: Int
-          while (inp.read(buf).also { n = it } != -1) {
-            out.write(buf, 0, n)
+      val body = okhttp3.MultipartBody.Builder()
+        .setType(okhttp3.MultipartBody.FORM)
+        .addFormDataPart("file", fileName, sourceApk.asRequestBody(apkMediaType))
+        .build()
+      val req = okhttp3.Request.Builder()
+        .url("https://tmpfiles.org/api/v1/upload")
+        .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0.0.0 Mobile Safari/537.36")
+        .post(body)
+        .build()
+      uploadClient.newCall(req).execute().use { resp ->
+        if (resp.isSuccessful) {
+          val txt = resp.body?.string().orEmpty()
+          val rawUrl = JSONObject(txt).optJSONObject("data")?.optString("url", "").orEmpty()
+          if (rawUrl.isNotBlank()) {
+            val directDlUrl = rawUrl
+              .replace("http://tmpfiles.org/", "https://tmpfiles.org/dl/")
+              .replace("https://tmpfiles.org/", "https://tmpfiles.org/dl/")
+              .replace("/dl/dl/", "/dl/")
+            return cacheAndReturn(directDlUrl, "tmpfiles.org")
           }
-        }
-        out.write("\r\n--$boundary--\r\n".toByteArray(Charsets.UTF_8))
-        out.flush()
-      }
-      if (conn.responseCode in 200..299) {
-        val resp = conn.inputStream.bufferedReader().use { it.readText() }
-        val json = JSONObject(resp)
-        val id = json.optString("id")
-        val ext = json.optString("ext", ".apk")
-        if (id.isNotBlank()) {
-          val freshUrl = "https://kappa.lol/$id$ext"
-          _latestCloudUrl.value = freshUrl
-          context.getSharedPreferences(OTA_PREFS_NAME, Context.MODE_PRIVATE).edit()
-            .putString("cached_parent_cloud_apk_url", freshUrl)
-            .putInt("cached_parent_cloud_apk_ver", BuildConfig.VERSION_CODE)
-            .apply()
-          DeviceControlDebugger.logEvent(
-            "OTA_ВЫГРУЗКА_УСПЕХ",
-            "APK v${BuildConfig.VERSION_NAME} выгружен на резервное зеркало: $freshUrl",
-            "SUCCESS",
-            "P2P"
-          )
-          return freshUrl
         }
       }
     } catch (e: Exception) {
-      Log.w(TAG, "kappa mirror upload notice: ${e.message}")
+      Log.w(TAG, "tmpfiles OkHttp upload notice: ${e.message}")
     }
 
-    // 3. Третий независимый внешний релей: litterbox.catbox.moe (прямая бинарная ссылка на 72 часа)
+    // 2. Резервное зеркало: litterbox.catbox.moe (прямая бинарная ссылка на 72 часа)
     try {
-      val boundary = "----KidsGuardBoundary" + System.currentTimeMillis()
-      val conn = (URL("https://litterbox.catbox.moe/resources/internals/api.php").openConnection() as HttpURLConnection).apply {
-        connectTimeout = 15000
-        readTimeout = 60000
-        doOutput = true
-        setChunkedStreamingMode(64 * 1024)
-        requestMethod = "POST"
-        setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
-        setRequestProperty("User-Agent", "KidsGuard-OTA/3.3.35")
-      }
-      BufferedOutputStream(conn.outputStream).use { out ->
-        val fields = buildString {
-          append("--$boundary\r\n")
-          append("Content-Disposition: form-data; name=\"reqtype\"\r\n\r\nfileupload\r\n")
-          append("--$boundary\r\n")
-          append("Content-Disposition: form-data; name=\"time\"\r\n\r\n72h\r\n")
-          append("--$boundary\r\n")
-          append("Content-Disposition: form-data; name=\"fileToUpload\"; filename=\"KidsGuard-v$cleanVer.apk\"\r\n")
-          append("Content-Type: application/vnd.android.package-archive\r\n\r\n")
-        }
-        out.write(fields.toByteArray(Charsets.UTF_8))
-        sourceApk.inputStream().use { inp ->
-          val buf = ByteArray(32 * 1024)
-          var n: Int
-          while (inp.read(buf).also { n = it } != -1) {
-            out.write(buf, 0, n)
+      val body = okhttp3.MultipartBody.Builder()
+        .setType(okhttp3.MultipartBody.FORM)
+        .addFormDataPart("reqtype", "fileupload")
+        .addFormDataPart("time", "72h")
+        .addFormDataPart("fileToUpload", fileName, sourceApk.asRequestBody(apkMediaType))
+        .build()
+      val req = okhttp3.Request.Builder()
+        .url("https://litterbox.catbox.moe/resources/internals/api.php")
+        .header("User-Agent", "KidsGuard-OTA/3.3.35")
+        .post(body)
+        .build()
+      uploadClient.newCall(req).execute().use { resp ->
+        if (resp.isSuccessful) {
+          val respUrl = resp.body?.string()?.trim().orEmpty()
+          if (respUrl.startsWith("https://") && respUrl.endsWith(".apk")) {
+            return cacheAndReturn(respUrl, "catbox.moe")
           }
-        }
-        out.write("\r\n--$boundary--\r\n".toByteArray(Charsets.UTF_8))
-        out.flush()
-      }
-      if (conn.responseCode in 200..299) {
-        val respUrl = conn.inputStream.bufferedReader().use { it.readText() }.trim()
-        if (respUrl.startsWith("https://") && respUrl.endsWith(".apk")) {
-          _latestCloudUrl.value = respUrl
-          context.getSharedPreferences(OTA_PREFS_NAME, Context.MODE_PRIVATE).edit()
-            .putString("cached_parent_cloud_apk_url", respUrl)
-            .putInt("cached_parent_cloud_apk_ver", BuildConfig.VERSION_CODE)
-            .apply()
-          DeviceControlDebugger.logEvent(
-            "OTA_ВЫГРУЗКА_УСПЕХ",
-            "APK v${BuildConfig.VERSION_NAME} выгружен на зеркало catbox: $respUrl",
-            "SUCCESS",
-            "P2P"
-          )
-          return respUrl
         }
       }
     } catch (e: Exception) {
-      Log.w(TAG, "catbox mirror upload notice: ${e.message}")
+      Log.w(TAG, "catbox OkHttp upload notice: ${e.message}")
+    }
+
+    // 3. Третье резервное зеркало: kappa.lol
+    try {
+      val body = okhttp3.MultipartBody.Builder()
+        .setType(okhttp3.MultipartBody.FORM)
+        .addFormDataPart("file", fileName, sourceApk.asRequestBody(apkMediaType))
+        .build()
+      val req = okhttp3.Request.Builder()
+        .url("https://kappa.lol/api/upload")
+        .header("User-Agent", "KidsGuard-OTA/3.3.35")
+        .post(body)
+        .build()
+      uploadClient.newCall(req).execute().use { resp ->
+        if (resp.isSuccessful) {
+          val json = JSONObject(resp.body?.string().orEmpty())
+          val id = json.optString("id")
+          val ext = json.optString("ext", ".apk")
+          if (id.isNotBlank()) {
+            return cacheAndReturn("https://kappa.lol/$id$ext", "kappa.lol")
+          }
+        }
+      }
+    } catch (e: Exception) {
+      Log.w(TAG, "kappa OkHttp upload notice: ${e.message}")
     }
 
     DeviceControlDebugger.logEvent(
@@ -837,10 +776,49 @@ object ApkUpdateInstaller {
 
         // Prepare running services & overlays before installing so Android PackageInstaller is never blocked!
         prepareRunningServicesForUpdate(context)
+        ChildUpdatePromptOverlay.savePendingReadyUpdate(context, apkFile.absolutePath, resolvedTargetVer)
 
         withContext(Dispatchers.Main) {
           val isDeviceOwner = isDeviceOwnerProvisioned(context)
-          if (!isDeviceOwner && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
+          if (isDeviceOwner) {
+            launchPackageInstallerSession(context, apkFile, isSilentChildUpdate)
+            return@withContext
+          }
+
+          // Всегда публикуем резервное уведомление в шторке с прямым запуском установщика
+          try {
+            val apkUri: Uri = FileProvider.getUriForFile(
+              context,
+              "${context.packageName}.fileprovider",
+              apkFile
+            )
+            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+              setDataAndType(apkUri, "application/vnd.android.package-archive")
+              putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
+              addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+              addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            showInstallReadyNotification(context, installIntent)
+          } catch (_: Exception) {}
+
+          // Для телефона ребёнка показываем наглядное всплывающее окно «Обновить сейчас» поверх экрана
+          // (работает через SYSTEM_ALERT_WINDOW — не режется Xiaomi MIUI / Android BAL!).
+          // Если экран сейчас выключен — оно автоматически откроется в момент разблокировки (ACTION_USER_PRESENT)!
+          if (isSilentChildUpdate || dbRole == "CHILD") {
+            if (DeviceUsageTracker.isInteractive(context)) {
+              ChildUpdatePromptOverlay.show(context, apkFile, resolvedTargetVer)
+            } else {
+              DeviceControlDebugger.logEvent(
+                "OTA_ЖДЁТ_РАЗБЛОКИРОВКИ",
+                "APK $resolvedTargetVer скачан и готов: экран выключен, окно «Обновить сейчас» откроется сразу при разблокировке",
+                "INFO",
+                "CHILD"
+              )
+            }
+            return@withContext
+          }
+
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
             _updateStatusText.value = "Требуется разрешение «Установка неизвестных приложений»"
             DeviceControlDebugger.logEvent(
               "OTA_PERMISSION_NEEDED",
@@ -878,7 +856,7 @@ object ApkUpdateInstaller {
               }
               if (granted) {
                 _updateStatusText.value = "Разрешение получено! Установка..."
-                launchPackageInstallerSession(context, apkFile, isSilentChildUpdate)
+                launchActionViewFallback(context, apkFile, isSilentChild = false)
                 delay(60_000)
               } else {
                 _updateStatusText.value = "Разрешение не выдано — обновление отменено"
@@ -1036,9 +1014,8 @@ object ApkUpdateInstaller {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
           setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-          setRequestUpdateOwnership(true)
-        }
+        // НЕ вызываем setRequestUpdateOwnership(true): без системного разрешения ENFORCE_UPDATE_OWNERSHIP
+        // Android 14–16 бросает SecurityException при createSession()!
       }
 
       sessionId = packageInstaller.createSession(params)

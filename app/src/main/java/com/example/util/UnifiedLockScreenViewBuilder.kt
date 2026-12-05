@@ -11,6 +11,7 @@ import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
+import kotlinx.coroutines.launch
 
 /**
  * Создаёт единую статическую форму блокировки экрана (без отдельных фоновых окон и без дёргания).
@@ -45,9 +46,11 @@ object UnifiedLockScreenViewBuilder {
     isDeviceTotalLock: Boolean,
     blockedPackageName: String? = null,
     onCloseToHome: (() -> Unit)? = null,
+    onOpenAccessibilitySettings: (() -> Unit)? = null,
     onUnlocked: () -> Unit
   ): View {
     var currentPin = ""
+    val isA11yTamperShield = blockedPackageName == "__a11y_tamper_shield__"
 
     val rootLayout = object : LinearLayout(context) {
       override fun dispatchKeyEvent(event: KeyEvent?): Boolean {
@@ -80,15 +83,31 @@ object UnifiedLockScreenViewBuilder {
     }
 
     val iconText = TextView(context).apply {
-      text = if (isDeviceTotalLock) "🔒" else "🛡️"
+      text = when {
+        isA11yTamperShield -> "⚠️"
+        isDeviceTotalLock -> "🔒"
+        else -> "🛡️"
+      }
       setTextSize(TypedValue.COMPLEX_UNIT_SP, 42f)
       gravity = Gravity.CENTER
     }
 
     val titleView = TextView(context).apply {
-      text = if (isDeviceTotalLock) "ЭКРАН ЗАБЛОКИРОВАН" else "ПРОГРАММА ЗАБЛОКИРОВАНА"
-      setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
-      setTextColor(Color.parseColor(if (isDeviceTotalLock) "#FFF43F5E" else "#FF38BDF8"))
+      text = when {
+        isA11yTamperShield -> "ЗАЩИТА СБРОШЕНА ПОСЛЕ ПЕРЕЗАГРУЗКИ"
+        isDeviceTotalLock -> "ЭКРАН ЗАБЛОКИРОВАН"
+        else -> "ПРОГРАММА ЗАБЛОКИРОВАНА"
+      }
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isA11yTamperShield) 17.5f else 19f)
+      setTextColor(
+        Color.parseColor(
+          when {
+            isA11yTamperShield -> "#FFFBBF24"
+            isDeviceTotalLock -> "#FFF43F5E"
+            else -> "#FF38BDF8"
+          }
+        )
+      )
       gravity = Gravity.CENTER
       typeface = Typeface.DEFAULT_BOLD
       setPadding(0, dp(context, 8), 0, dp(context, 6))
@@ -120,10 +139,12 @@ object UnifiedLockScreenViewBuilder {
       }
     }
 
-    // Inline PIN Container (immediately visible for App Block PIN Gate so Parent can enter PIN right away)
+    val allowLocalPin = !isDeviceTotalLock || BootPrefs.isAllowLocalPinUnlock(context)
+
+    // Inline PIN Container (hidden on total lock / a11y shield until button pressed, or hidden if Parent disabled local PIN)
     val pinContainer = LinearLayout(context).apply {
       orientation = LinearLayout.VERTICAL
-      visibility = if (isDeviceTotalLock) View.GONE else View.VISIBLE
+      visibility = if (!isDeviceTotalLock && !isA11yTamperShield && allowLocalPin) View.VISIBLE else View.GONE
       gravity = Gravity.CENTER_HORIZONTAL
       background = roundedBg("#FF0B1324", "#FF334155", 1, 16f, context)
       setPadding(dp(context, 14), dp(context, 12), dp(context, 14), dp(context, 12))
@@ -136,10 +157,11 @@ object UnifiedLockScreenViewBuilder {
     }
 
     val pinHintView = TextView(context).apply {
-      text = if (isDeviceTotalLock) {
-        "Введите PIN-код родителя для разблокировки телефона:"
-      } else {
-        "Программа закрыта в фоне. Введите PIN-код родителя, чтобы открыть программу:"
+      text = when {
+        isA11yTamperShield -> "Введите PIN родителя (временный доступ на 15 мин):"
+        isDeviceTotalLock -> "Введите PIN-код родителя для разблокировки телефона:"
+        blockedPackageName == "__settings_guard__" -> "Раздел Настроек защищён. Введите PIN родителя (доступ на 5 мин):"
+        else -> "Программа заблокирована. PIN родителя откроет её временно на 15 мин:"
       }
       setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
       setTextColor(Color.parseColor("#FF94A3B8"))
@@ -148,7 +170,7 @@ object UnifiedLockScreenViewBuilder {
 
     val pinDisplayView = TextView(context).apply {
       text = "— — — —"
-      setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
       setTextColor(Color.WHITE)
       typeface = Typeface.DEFAULT_BOLD
       gravity = Gravity.CENTER
@@ -163,12 +185,16 @@ object UnifiedLockScreenViewBuilder {
       }
     }
 
+    var isVerifyingPin = false
+
     fun updatePinDisplay(errorText: String? = null) {
       if (errorText != null) {
         pinDisplayView.text = errorText
         pinDisplayView.setTextColor(Color.parseColor("#FFF43F5E"))
+        pinDisplayView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
       } else {
         pinDisplayView.setTextColor(Color.WHITE)
+        pinDisplayView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
         pinDisplayView.text = if (currentPin.isEmpty()) {
           "— — — —"
         } else {
@@ -177,35 +203,84 @@ object UnifiedLockScreenViewBuilder {
       }
     }
 
+    // Pro.95: Однократно снимаем застрявшую паузу PIN от бага ранней авто-отправки Pro.94
+    BootPrefs.clearStalePro95PinLockoutOnce(context)
+    var cachedAuthoritativePin = BootPrefs.getMasterPin(context)
+    kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+      try {
+        val cfg = com.example.data.local.KidsGuardDatabase.getDatabase(context.applicationContext)
+          .kidsGuardDao()
+          .getFamilyConfigOnce()
+        val resolved = BootPrefs.resolveAuthoritativePin(
+          roomMasterPin = cfg?.parentMasterPin,
+          roomUninstallPin = cfg?.childUninstallPin,
+          bootPrefsPin = BootPrefs.getMasterPin(context)
+        )
+        cachedAuthoritativePin = resolved
+        BootPrefs.saveMasterPin(context, resolved, explicitUserChange = false)
+      } catch (_: Exception) {}
+    }
+
+    // Show lockout immediately if PIN is currently locked out
+    val initialLockoutMs = BootPrefs.getPinLockoutRemainingMs(context)
+    if (initialLockoutMs > 0L) {
+      val m = initialLockoutMs / 60_000L
+      val s = (initialLockoutMs % 60_000L) / 1000L
+      updatePinDisplay("⛔ Пауза PIN: ${m}м ${s}с")
+    }
+
     fun submitCurrentPin() {
-      if (currentPin.isEmpty()) {
-        updatePinDisplay("Введите PIN")
+      if (isVerifyingPin) return
+      val lockoutRem = BootPrefs.getPinLockoutRemainingMs(context)
+      if (lockoutRem > 0L) {
+        val m = lockoutRem / 60_000L
+        val s = (lockoutRem % 60_000L) / 1000L
+        currentPin = ""
+        updatePinDisplay("⛔ Пауза PIN: ${m}м ${s}с")
+        return
+      }
+      if (currentPin.length < 4) {
+        updatePinDisplay("Введите PIN (4–8 цифр) и нажмите ОК")
         return
       }
       val pinToVerify = currentPin
-      SosEmergencySender.verifyPinAndUnlockDevice(context, pinToVerify, blockedPackageName) { unlocked ->
-        if (unlocked) {
+      isVerifyingPin = true
+      SosEmergencySender.verifyPinAndUnlockDeviceDetailed(
+        context = context,
+        enteredPin = pinToVerify,
+        blockedPackageName = blockedPackageName,
+        isTotalDeviceLock = isDeviceTotalLock
+      ) { res ->
+        isVerifyingPin = false
+        if (res.unlocked) {
           onUnlocked()
         } else {
           currentPin = ""
-          updatePinDisplay("❌ Неверный PIN")
+          updatePinDisplay(res.feedbackMessage.ifBlank { "❌ Неверный PIN" })
         }
       }
     }
 
     fun onDigitPressed(digit: String) {
+      if (isVerifyingPin) return
+      val lockoutRem = BootPrefs.getPinLockoutRemainingMs(context)
+      if (lockoutRem > 0L) {
+        val m = lockoutRem / 60_000L
+        val s = (lockoutRem % 60_000L) / 1000L
+        updatePinDisplay("⛔ Пауза PIN: ${m}м ${s}с")
+        return
+      }
       if (currentPin.length < 8) {
         currentPin += digit
         updatePinDisplay()
-        // Автоматическая проверка только при достижении длины установленного PIN-кода родителя (от 4 до 8 цифр)
-        val expectedLen = BootPrefs.getMasterPin(context).length.coerceIn(4, 8)
-        if (currentPin.length >= expectedLen) {
-          val candidate = currentPin
-          SosEmergencySender.verifyPinAndUnlockDevice(context, candidate, blockedPackageName) { unlocked ->
-            if (unlocked) {
-              onUnlocked()
-            }
-          }
+        // Pro.95: Авто-разблокировка ТОЛЬКО при точном совпадении с актуальным PIN;
+        // никогда не сбрасываем ввод на 4-й цифре, чтобы 8-значный PIN всегда вводился целиком!
+        val knownPin = BootPrefs.resolveAuthoritativePin(
+          roomMasterPin = cachedAuthoritativePin,
+          bootPrefsPin = BootPrefs.getMasterPin(context)
+        )
+        if (BootPrefs.shouldAutoSubmitPinDigit(currentPin, knownPin)) {
+          submitCurrentPin()
         }
       }
     }
@@ -269,8 +344,26 @@ object UnifiedLockScreenViewBuilder {
       pinContainer.addView(rowLayout)
     }
 
+    val remoteOnlyNotice = TextView(context).apply {
+      text = "🔐 Разблокировка доступна только с устройства родителя"
+      visibility = if (isDeviceTotalLock && !allowLocalPin) View.VISIBLE else View.GONE
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+      setTextColor(Color.parseColor("#FFFBBF24"))
+      gravity = Gravity.CENTER
+      typeface = Typeface.DEFAULT_BOLD
+      background = roundedBg("#FF1E1B18", "#FFF59E0B", 1, 12f, context)
+      setPadding(dp(context, 12), dp(context, 10), dp(context, 12), dp(context, 10))
+      layoutParams = LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.MATCH_PARENT,
+        LinearLayout.LayoutParams.WRAP_CONTENT
+      ).apply {
+        bottomMargin = dp(context, 10)
+      }
+    }
+
     val unlockScreenButton = Button(context).apply {
       text = "🔓 РАЗБЛОКИРОВАТЬ ЭКРАН (PIN)"
+      visibility = if (allowLocalPin) View.VISIBLE else View.GONE
       isAllCaps = false
       setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
       typeface = Typeface.DEFAULT_BOLD
@@ -288,7 +381,12 @@ object UnifiedLockScreenViewBuilder {
           text = "🔓 РАЗБЛОКИРОВАТЬ ЭКРАН (PIN)"
         } else {
           currentPin = ""
-          updatePinDisplay()
+          val rem = BootPrefs.getPinLockoutRemainingMs(context)
+          if (rem > 0L) {
+            updatePinDisplay("⛔ Пауза PIN: ${rem / 60_000L}м ${(rem % 60_000L) / 1000L}с")
+          } else {
+            updatePinDisplay()
+          }
           pinContainer.visibility = View.VISIBLE
           text = "Скрыть ввод PIN-кода ▲"
         }
@@ -322,6 +420,29 @@ object UnifiedLockScreenViewBuilder {
     cardLayout.addView(titleView)
     cardLayout.addView(descView)
     cardLayout.addView(statusBanner)
+    cardLayout.addView(remoteOnlyNotice)
+
+    if (isA11yTamperShield && onOpenAccessibilitySettings != null) {
+      val restoreA11yButton = Button(context).apply {
+        text = "⚙️ ВКЛЮЧИТЬ «СПЕЦ. ВОЗМОЖНОСТИ»"
+        isAllCaps = false
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+        typeface = Typeface.DEFAULT_BOLD
+        setTextColor(Color.parseColor("#FF022C22"))
+        background = roundedBg("#FF10B981", "#FF6EE7B7", 1, 12f, context)
+        layoutParams = LinearLayout.LayoutParams(
+          LinearLayout.LayoutParams.MATCH_PARENT,
+          dp(context, 50)
+        ).apply {
+          bottomMargin = dp(context, 10)
+        }
+        setOnClickListener {
+          onOpenAccessibilitySettings.invoke()
+        }
+      }
+      cardLayout.addView(restoreA11yButton)
+    }
+
     cardLayout.addView(unlockScreenButton)
     cardLayout.addView(pinContainer)
 

@@ -640,6 +640,7 @@ fun MainScreen(viewModel: ParentControlViewModel = viewModel()) {
             onAddGeofence = { name, lat, lng, radius, icon -> viewModel.addGeofence(name, lat, lng, radius, icon) },
             onDeleteGeofence = { viewModel.deleteGeofence(it) },
             onToggleGpsTracking = { viewModel.toggleChildGpsTracking(it) },
+            onEnableMobileData = { cid -> viewModel.setChildAllowMobileData(cid, true) },
             onRefreshLocation = {
               viewModel.requestFreshChildGps()
               activeChild?.let { viewModel.sendCustomCloudCommand(it.id, "QUERY_ACTIVE_APP", "") }

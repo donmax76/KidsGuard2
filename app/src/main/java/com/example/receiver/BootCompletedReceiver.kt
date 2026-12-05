@@ -80,6 +80,7 @@ class BootCompletedReceiver : BroadcastReceiver() {
         }
         PackageInstaller.STATUS_SUCCESS -> {
           ApkUpdateInstaller.isInstallingUpdate = false
+          com.example.util.ChildUpdatePromptOverlay.clearPendingReadyUpdate(appContext)
           Log.i(TAG, "OTA PackageInstaller STATUS_SUCCESS! Restoring child services & reporting new version.")
           restoreServicesAndNotifyParentAfterUpdate(appContext, isPackageReplacedOrSuccess = true)
         }
@@ -101,7 +102,10 @@ class BootCompletedReceiver : BroadcastReceiver() {
     val isRecoveryEvent = action == Intent.ACTION_BOOT_COMPLETED ||
       action == Intent.ACTION_LOCKED_BOOT_COMPLETED ||
       action == "android.intent.action.QUICKBOOT_POWERON" ||
+      action == "com.htc.intent.action.QUICKBOOT_POWERON" ||
+      action == Intent.ACTION_REBOOT ||
       action == Intent.ACTION_USER_UNLOCKED ||
+      action == Intent.ACTION_USER_PRESENT ||
       action == Intent.ACTION_POWER_CONNECTED ||
       action == Intent.ACTION_POWER_DISCONNECTED ||
       action == Intent.ACTION_BATTERY_OKAY ||
@@ -112,10 +116,27 @@ class BootCompletedReceiver : BroadcastReceiver() {
       ApkUpdateInstaller.isInstallingUpdate = false
       Log.i(TAG, "Recovery event ($action). Restoring Accessibility Service & 24/7 KidsGuard protection with v${BuildConfig.VERSION_NAME}.")
 
+      // Всегда ставим персистентный системный JobScheduler (переживает 0% разряд и ждёт Wi-Fi/4G!)
+      val bootCheck = com.example.util.BootPrefs.load(appContext)
+      if (bootCheck.permanentHardwareRole == "CHILD" || bootCheck.role == "CHILD") {
+        com.example.service.KidsGuardBootJobService.scheduleAll(appContext)
+        KidsGuardWatchdogReceiver.scheduleWatchdog(appContext)
+        if (isSelfPackageReplaced) {
+          com.example.util.ChildUpdatePromptOverlay.clearPendingReadyUpdate(appContext)
+        } else if (action == Intent.ACTION_USER_PRESENT || action == Intent.ACTION_USER_UNLOCKED) {
+          // Если родитель прислал обновление пока экран был выключен — сразу открываем окно «Обновить сейчас»!
+          com.example.util.ChildUpdatePromptOverlay.showIfPendingOnUnlock(appContext)
+        }
+        if (action != Intent.ACTION_LOCKED_BOOT_COMPLETED) {
+          com.example.service.KidsGuardDnsFilterVpnService.startOrSyncIfPrepared(appContext)
+        }
+      }
+
       // LOCKED_BOOT_COMPLETED приходит ДО ввода ПИН-кода: Room ещё недоступен.
-      // Поднимаем только то, что читается из Device Protected Storage.
+      // Поднимаем только то, что читается из Device Protected Storage, удерживая процесс через goAsync().
       if (action == Intent.ACTION_LOCKED_BOOT_COMPLETED) {
-        startChildFromProtectedStorage(appContext)
+        val pendingResult = goAsync()
+        startChildFromProtectedStorage(appContext, pendingResult)
         return
       }
 
@@ -131,22 +152,53 @@ class BootCompletedReceiver : BroadcastReceiver() {
         },
         "SUCCESS"
       )
-      restoreServicesAndNotifyParentAfterUpdate(appContext, isPackageReplacedOrSuccess = isSelfPackageReplaced)
+      val pendingResult = goAsync()
+      restoreServicesAndNotifyParentAfterUpdate(
+        appContext = appContext,
+        isPackageReplacedOrSuccess = isSelfPackageReplaced,
+        pendingResult = pendingResult
+      )
     }
   }
 
-  /** Direct Boot: старт сервиса и тихого сокета без Room (из device-protected prefs). */
-  private fun startChildFromProtectedStorage(appContext: Context) {
-    try {
-      val boot = com.example.util.BootPrefs.load(appContext)
-      if (boot.role != "CHILD" || boot.childId <= 0L) return
-      com.example.data.cloud.DirectP2pSocketEngine.appContext = appContext
-      com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(boot.allowMobileData)
-      DirectP2pSocketEngine.startEngine("CHILD", boot.childId)
-      KidsGuardBackgroundService.start(appContext, boot.childId, enableProjectionFgs = false)
-      Log.i(TAG, "LOCKED_BOOT_COMPLETED: started child service from protected storage (childId=${boot.childId})")
-    } catch (e: Exception) {
-      Log.e(TAG, "startChildFromProtectedStorage error: ${e.message}")
+  /** Direct Boot: старт сервиса и тихого сокета без Room (из device-protected prefs) с удержанием процесса через goAsync(). */
+  private fun startChildFromProtectedStorage(
+    appContext: Context,
+    pendingResult: PendingResult? = null
+  ) {
+    CoroutineScope(Dispatchers.IO).launch {
+      var wl: android.os.PowerManager.WakeLock? = null
+      try {
+        val pm = appContext.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+        wl = pm?.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "KidsGuard:DirectBootWake")?.apply {
+          setReferenceCounted(false)
+          acquire(6_500L)
+        }
+      } catch (_: Exception) {}
+      try {
+        val boot = com.example.util.BootPrefs.load(appContext)
+        if (boot.role != "CHILD" && boot.permanentHardwareRole != "CHILD") return@launch
+        val cid = boot.childId.takeIf { it > 0L } ?: 1L
+        com.example.data.cloud.DirectP2pSocketEngine.appContext = appContext
+        com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(boot.allowMobileData)
+        DirectP2pSocketEngine.startEngine("CHILD", cid)
+        DirectP2pSocketEngine.ensureConnectedAndWake()
+        KidsGuardBackgroundService.start(appContext, cid, enableProjectionFgs = false)
+        KidsGuardWatchdogReceiver.scheduleWatchdog(appContext)
+        com.example.service.KidsGuardBootJobService.scheduleAll(appContext)
+        if (com.example.util.BootPrefs.isDeviceLocked(appContext)) {
+          com.example.data.cloud.RealtimeCloudRelay.setLocalAuthoritativeLock(cid, true)
+          LockOverlayService.start(appContext)
+        }
+        kotlinx.coroutines.delay(1_800L)
+        com.example.data.cloud.RealtimeCloudRelay.publishChildPong(cid)
+        Log.i(TAG, "LOCKED_BOOT_COMPLETED: started child service from protected storage (childId=$cid, locked=${com.example.util.BootPrefs.isDeviceLocked(appContext)})")
+      } catch (e: Exception) {
+        Log.e(TAG, "startChildFromProtectedStorage error: ${e.message}")
+      } finally {
+        try { if (wl?.isHeld == true) wl.release() } catch (_: Exception) {}
+        try { pendingResult?.finish() } catch (_: Exception) {}
+      }
     }
   }
 
@@ -190,9 +242,18 @@ class BootCompletedReceiver : BroadcastReceiver() {
 
   private fun restoreServicesAndNotifyParentAfterUpdate(
     appContext: Context,
-    isPackageReplacedOrSuccess: Boolean
+    isPackageReplacedOrSuccess: Boolean,
+    pendingResult: PendingResult? = null
   ) {
     CoroutineScope(Dispatchers.IO).launch {
+      var wl: android.os.PowerManager.WakeLock? = null
+      try {
+        val pm = appContext.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+        wl = pm?.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "KidsGuard:BootRestoreWake")?.apply {
+          setReferenceCounted(false)
+          acquire(9_000L)
+        }
+      } catch (_: Exception) {}
       try {
         // 0. Always synchronize unified BuildConfig.VERSION_NAME across CoreEngineHotUpdater & restore Accessibility
         val unifiedBuildVer = com.example.util.CoreEngineHotUpdater.syncUnifiedBuildConfigVersion(appContext)
@@ -236,7 +297,7 @@ class BootCompletedReceiver : BroadcastReceiver() {
               context = appContext,
               role = "CHILD",
               childId = childId,
-              allowMobileData = bootChild?.allowMobileData ?: true,
+              allowMobileData = bootChild?.allowMobileData ?: false,
               familyId = config?.familyId.orEmpty(),
               permanentHardwareRole = "CHILD",
               masterPin = config?.parentMasterPin
@@ -262,6 +323,7 @@ class BootCompletedReceiver : BroadcastReceiver() {
           // 3. Restart 24/7 Background service immediately with all persisted permissions (without opening any Settings screens!)
           val liveStreamEnabled = com.example.util.ScreenShotManager.isLiveStreamEnabled(appContext)
           KidsGuardBackgroundService.start(appContext, childId, enableProjectionFgs = liveStreamEnabled)
+          KidsGuardWatchdogReceiver.scheduleWatchdog(appContext)
 
           // 4. Push updated APK version, battery, PONG, and initial screen image to Parent phone
           try {
@@ -300,16 +362,24 @@ class BootCompletedReceiver : BroadcastReceiver() {
             Log.e(TAG, "Cloud sync after update error: ${e.message}")
           }
 
-          // 5. Re-enforce lock if device was locked prior to reboot/update
+          // 5. Re-enforce lock if device was locked prior to reboot/update (check BOTH Room DB and Device Protected BootPrefs!)
           val child = dao.getChildByIdOnce(childId)
-          if (child != null && child.isDeviceLocked) {
-            Log.w(TAG, "Child device was locked prior to reboot/update! Enforcing lock immediately.")
+          val persistedLocked = com.example.util.BootPrefs.isDeviceLocked(appContext)
+          val shouldBeLocked = (child?.isDeviceLocked == true) || persistedLocked
+          if (shouldBeLocked) {
+            Log.w(TAG, "Child device was locked prior to reboot/update (db=${child?.isDeviceLocked}, bootPrefs=$persistedLocked)! Enforcing lock immediately.")
+            com.example.util.BootPrefs.saveDeviceLockState(appContext, true)
+            com.example.data.cloud.RealtimeCloudRelay.setLocalAuthoritativeLock(childId, true)
+            dao.setChildDeviceLocked(childId, true)
             DeviceControlDebugger.logEvent("БЛОКИРОВКА_ПОСЛЕ_РЕБУТА", "Телефон был заблокирован! Замок наложен сразу при старте.", "BLOCKED")
-            LockOverlayService.start(appContext)
-            ChildLockScreenActivity.launch(appContext, "Телефон заблокирован родителем!\nПерезагрузка не отменяет блокировку.")
+            com.example.util.DeviceTotalLockManager.enforceTotalLock(
+              appContext,
+              com.example.util.BootPrefs.getDeviceLockReason(appContext)
+            )
           }
 
-          // 6. Second-pass Accessibility watchdog & immediate screen capture so parent gets image right away
+          // 6. Second-pass Accessibility watchdog, persisted JobScheduler & immediate screen capture so parent gets image right away
+          com.example.service.KidsGuardBootJobService.scheduleAll(appContext)
           kotlinx.coroutines.delay(1500L)
           if (KidsGuardAccessibilityService.instance == null) {
             Log.w(TAG, "AccessibilityService not yet bound 1.5s after OTA/boot; running second-pass restoreAccessibilityServiceAfterOta")
@@ -320,9 +390,28 @@ class BootCompletedReceiver : BroadcastReceiver() {
           kotlinx.coroutines.delay(2500L)
           com.example.data.cloud.RealtimeCloudRelay.publishChildPong(childId)
           KidsGuardAccessibilityService.instance?.triggerImmediateCaptureNow()
+
+          // Если MIUI / Android отключил или не привязал Accessibility после перезагрузки/разряда — сразу уведомляем родителя!
+          if (KidsGuardAccessibilityService.instance == null) {
+            val oemHint = if (com.example.util.DeviceSecurityPermissionHelper.isXiaomiDevice()) {
+              "На Xiaomi/MIUI включите «Автозапуск в фоне» и «Контроль активности → Нет ограничений», затем включите «Спец. возможности» для KidsGuard."
+            } else {
+              "Включите «Спец. возможности» для KidsGuard в настройках телефона ребёнка."
+            }
+            com.example.util.SosEmergencySender.sendTamperAlert(
+              context = appContext,
+              alertType = "TAMPER_A11Y_RESET_AFTER_BOOT",
+              title = "⚠️ После перезагрузки отключены «Спец. возможности»",
+              message = "Телефон ребёнка вышел на связь после перезагрузки/разряда, но система отключила службу «Спец. возможности». $oemHint",
+              minIntervalMs = 10L * 60L * 1000L
+            )
+          }
         }
       } catch (e: Exception) {
         Log.e(TAG, "Error handling boot/update restore: ${e.message}")
+      } finally {
+        try { if (wl?.isHeld == true) wl.release() } catch (_: Exception) {}
+        try { pendingResult?.finish() } catch (_: Exception) {}
       }
     }
   }

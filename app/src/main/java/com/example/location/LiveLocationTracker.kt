@@ -61,7 +61,7 @@ class LiveLocationTracker(
     const val DEFAULT_BAKU_ADDRESS = "Ожидание точного GPS-сигнала с телефона ребёнка..."
 
     @Volatile
-    var isGpsTrackingAllowed: Boolean = true
+    var isGpsTrackingAllowed: Boolean = false
 
     private val activeInstances = java.util.Collections.synchronizedSet(java.util.LinkedHashSet<LiveLocationTracker>())
 
@@ -141,68 +141,327 @@ class LiveLocationTracker(
     @Volatile
     var lastKnownHighAccuracyLocation: Location? = null
 
+    @Volatile
+    var lastFixProvider: String = ""
+
+    @Volatile
+    var lastFixAccuracyMeters: Float = 0f
+
+    @Volatile
+    var lastFixReceivedAtMs: Long = 0L
+
+    @Volatile
+    var lastFixAttemptError: String = ""
+
+    data class GpsDiagClassification(
+      val code: String,
+      val label: String
+    )
+
     /**
-     * Actively awaits a fresh PRIORITY_HIGH_ACCURACY location fix from FusedLocationProviderClient
-     * with a bounded timeout, falling back to getBestImmediateLocation if satellites/Wi-Fi time out.
+     * Классифицирует живое состояние GPS на телефоне ребёнка для диагностической строки родителя.
+     */
+    fun classifyGpsDiagStatus(
+      gpsEnabledByParent: Boolean,
+      hasFineOrCoarsePermission: Boolean,
+      hasBackgroundPermission: Boolean,
+      isSystemLocationEnabled: Boolean,
+      isBatteryUnrestricted: Boolean,
+      isNetworkAllowed: Boolean,
+      lastFixAgeSec: Int,
+      provider: String,
+      accuracyMeters: Int,
+      lastAttemptTimedOut: Boolean,
+      pendingSystemLocationToggle: Boolean? = null
+    ): GpsDiagClassification {
+      if (!gpsEnabledByParent) {
+        return GpsDiagClassification("GPS_DISABLED_BY_PARENT", "GPS выключен родителем")
+      }
+      if (!hasFineOrCoarsePermission) {
+        return GpsDiagClassification("NO_PERMISSION", "Нет разрешения геолокации у ребёнка")
+      }
+      if (!isSystemLocationEnabled) {
+        if (pendingSystemLocationToggle == true) {
+          return GpsDiagClassification("PENDING_UNLOCK_LOCATION", "Location ВЫКЛ • авто-включение при разблокировке")
+        }
+        return GpsDiagClassification("SYSTEM_LOCATION_OFF", "Геолокация выключена в шторке ребёнка")
+      }
+      if (!isNetworkAllowed) {
+        return GpsDiagClassification("WIFI_ONLY_WAITING", "Только Wi-Fi: ждёт Wi-Fi для отправки")
+      }
+      if (!hasBackgroundPermission) {
+        return GpsDiagClassification("NO_BG_PERMISSION", "Нужно разрешение GPS «Разрешить всегда»")
+      }
+      val provLabel = when (provider.lowercase()) {
+        "gps" -> "Спутники"
+        "network" -> "Wi-Fi/Сеть"
+        "fused" -> "Fused"
+        else -> if (provider.isNotBlank()) provider else "GPS"
+      }
+      val accText = if (accuracyMeters > 0) "±${accuracyMeters}м" else ""
+      if (lastFixAgeSec in 0..300) {
+        val batteryWarn = if (!isBatteryUnrestricted) " • Xiaomi фон ограничен" else ""
+        val ageText = if (lastFixAgeSec < 60) "${lastFixAgeSec}с назад" else "${lastFixAgeSec / 60}м назад"
+        return GpsDiagClassification(
+          code = if (!isBatteryUnrestricted) "BATTERY_RESTRICTED" else "OK",
+          label = listOf("GPS OK", provLabel, accText, ageText).filter { it.isNotBlank() }.joinToString(" • ") + batteryWarn
+        )
+      }
+      if (!isBatteryUnrestricted) {
+        return GpsDiagClassification("BATTERY_RESTRICTED", "Xiaomi режет фон — выберите «Нет ограничений»")
+      }
+      if (lastAttemptTimedOut) {
+        return GpsDiagClassification("FIX_TIMEOUT", "Таймаут GPS (слабый сигнал в помещении)")
+      }
+      return GpsDiagClassification("WAITING_FIX", "Ожидание свежей точки GPS...")
+    }
+
+    /**
+     * Выбирает лучшую точку среди нескольких провайдеров (Fused, Network/Wi-Fi, GPS),
+     * отдавая строгий приоритет свежим фиксам (<= 90 с) над устаревшим кэшем.
+     */
+    fun selectFreshestCandidateLocation(
+      candidates: List<Location>,
+      nowMs: Long = System.currentTimeMillis()
+    ): Location? {
+      val valid = candidates.filter {
+        !isEmulatorSyntheticUsLocation(it.latitude, it.longitude) &&
+          it.latitude != 0.0 && it.longitude != 0.0
+      }
+      if (valid.isEmpty()) return null
+      val fresh = valid.filter { loc ->
+        val ageMs = (nowMs - loc.time).coerceAtLeast(0L)
+        loc.time > 0L && ageMs <= 90_000L
+      }
+      val pool = fresh.ifEmpty { valid }
+      return pool.minByOrNull { loc ->
+        val ageSec = if (loc.time > 0L) ((nowMs - loc.time).coerceAtLeast(0L) / 1000.0) else 600.0
+        val acc = if (loc.accuracy > 0f) loc.accuracy.toDouble() else 150.0
+        // Свежесть важнее старой «идеальной» точности из дома
+        acc + (ageSec * 4.0)
+      }
+    }
+
+    /**
+     * Запрашивает живую точку напрямую через системный LocationManager (NETWORK_PROVIDER для Wi-Fi
+     * внутри помещений + GPS_PROVIDER для спутников), когда Google Play Fused задерживается на Xiaomi.
      */
     @SuppressLint("MissingPermission")
-    suspend fun awaitHighAccuracyLocation(context: Context, timeoutMs: Long = 4_000L): Location? {
+    suspend fun requestNativeLocationManagerFix(context: Context, timeoutMs: Long = 8_000L): Location? {
       if (isEmulator()) return null
-      val hasPerm = com.example.util.DeviceSecurityPermissionHelper.hasLocationPermission(context)
-      if (!hasPerm) return getBestImmediateLocation(context)
-
-      val fused = try {
-        LocationServices.getFusedLocationProviderClient(context.applicationContext)
-      } catch (_: Exception) {
-        null
+      if (!com.example.util.DeviceSecurityPermissionHelper.hasLocationPermission(context)) return null
+      val lm = context.applicationContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return null
+      val enabledProviders = listOf(LocationManager.NETWORK_PROVIDER, LocationManager.GPS_PROVIDER).filter { prov ->
+        try { lm.isProviderEnabled(prov) } catch (_: Exception) { false }
       }
+      if (enabledProviders.isEmpty()) return null
 
-      if (fused != null) {
-        val freshFix = withTimeoutOrNull(timeoutMs) {
-          suspendCancellableCoroutine<Location?> { cont ->
-            val cts = CancellationTokenSource()
-            cont.invokeOnCancellation { cts.cancel() }
-            try {
-              val req = CurrentLocationRequest.Builder()
-                .setPriority(Priority.PRIORITY_HIGH_ACCURACY)
-                .setMaxUpdateAgeMillis(5_000L)
-                .setDurationMillis(timeoutMs)
-                .build()
-              fused.getCurrentLocation(req, cts.token)
-                .addOnSuccessListener { loc ->
-                  if (cont.isActive) {
-                    if (loc != null && !isEmulatorSyntheticUsLocation(loc.latitude, loc.longitude) &&
-                        loc.latitude != 0.0 && loc.longitude != 0.0) {
-                      latestHardwareFix = loc
-                      if (loc.accuracy in 0.1f..80f) {
-                        lastKnownHighAccuracyLocation = loc
-                      }
-                      cont.resume(loc)
-                    } else {
-                      cont.resume(null)
-                    }
-                  }
+      return withTimeoutOrNull(timeoutMs) {
+        suspendCancellableCoroutine<Location?> { cont ->
+          val activeListeners = mutableListOf<LocationListener>()
+          val cancellationSignals = mutableListOf<android.os.CancellationSignal>()
+          var completed = false
+
+          fun completeWith(loc: Location?) {
+            synchronized(activeListeners) {
+              if (completed) return
+              if (loc != null && !isEmulatorSyntheticUsLocation(loc.latitude, loc.longitude) &&
+                  loc.latitude != 0.0 && loc.longitude != 0.0) {
+                completed = true
+                for (l in activeListeners) {
+                  try { lm.removeUpdates(l) } catch (_: Exception) {}
                 }
-                .addOnFailureListener {
-                  if (cont.isActive) cont.resume(null)
+                for (cs in cancellationSignals) {
+                  try { cs.cancel() } catch (_: Exception) {}
                 }
-            } catch (_: Exception) {
-              if (cont.isActive) cont.resume(null)
+                if (cont.isActive) cont.resume(loc)
+              }
             }
           }
-        }
-        if (freshFix != null) {
-          val fallback = getBestImmediateLocation(context)
-          // Do not let a coarse cell-tower fix (>200m) override a recent accurate GPS/Wi-Fi fix (<=55m)
-          if (fallback != null && freshFix.accuracy > 200f && fallback.accuracy in 0.1f..55f &&
-              (System.currentTimeMillis() - fallback.time) < 15 * 60_000L) {
-            return fallback
+
+          cont.invokeOnCancellation {
+            synchronized(activeListeners) {
+              completed = true
+              for (l in activeListeners) {
+                try { lm.removeUpdates(l) } catch (_: Exception) {}
+              }
+              for (cs in cancellationSignals) {
+                try { cs.cancel() } catch (_: Exception) {}
+              }
+            }
           }
-          return freshFix
+
+          for (provider in enabledProviders) {
+            try {
+              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val cs = android.os.CancellationSignal()
+                cancellationSignals.add(cs)
+                lm.getCurrentLocation(provider, cs, context.applicationContext.mainExecutor) { loc ->
+                  if (loc != null) completeWith(loc)
+                }
+              } else {
+                val listener = object : LocationListener {
+                  override fun onLocationChanged(location: Location) {
+                    completeWith(location)
+                  }
+                  override fun onStatusChanged(p: String?, s: Int, e: Bundle?) {}
+                  override fun onProviderEnabled(p: String) {}
+                  override fun onProviderDisabled(p: String) {}
+                }
+                activeListeners.add(listener)
+                @Suppress("DEPRECATION")
+                lm.requestSingleUpdate(provider, listener, Looper.getMainLooper())
+              }
+            } catch (_: Exception) {}
+          }
         }
       }
+    }
 
+    /**
+     * Параллельно запрашивает свежую точку через Google FusedLocationProviderClient И системный
+     * LocationManager (Wi-Fi/Network + GPS), чтобы на Xiaomi внутри помещений гарантированно
+     * получать актуальные координаты вместо устаревшего кэша lastLocation.
+     */
+    @SuppressLint("MissingPermission")
+    suspend fun awaitHighAccuracyLocation(context: Context, timeoutMs: Long = 10_000L): Location? {
+      if (isEmulator()) return null
+      val hasPerm = com.example.util.DeviceSecurityPermissionHelper.hasLocationPermission(context)
+      if (!hasPerm) {
+        lastFixAttemptError = "NO_PERMISSION"
+        return getBestImmediateLocation(context)
+      }
+
+      val candidates = java.util.Collections.synchronizedList(mutableListOf<Location>())
+      val effectiveTimeout = timeoutMs.coerceIn(3_000L, 14_000L)
+
+      kotlinx.coroutines.coroutineScope {
+        val fusedJob = launch(Dispatchers.IO) {
+          val fused = try {
+            LocationServices.getFusedLocationProviderClient(context.applicationContext)
+          } catch (_: Exception) { null } ?: return@launch
+          val freshFix = withTimeoutOrNull(effectiveTimeout) {
+            suspendCancellableCoroutine<Location?> { cont ->
+              val cts = CancellationTokenSource()
+              cont.invokeOnCancellation { cts.cancel() }
+              try {
+                val req = CurrentLocationRequest.Builder()
+                  .setPriority(Priority.PRIORITY_HIGH_ACCURACY)
+                  .setMaxUpdateAgeMillis(15_000L)
+                  .setDurationMillis(effectiveTimeout)
+                  .build()
+                fused.getCurrentLocation(req, cts.token)
+                  .addOnSuccessListener { loc ->
+                    if (cont.isActive) {
+                      if (loc != null && !isEmulatorSyntheticUsLocation(loc.latitude, loc.longitude) &&
+                          loc.latitude != 0.0 && loc.longitude != 0.0) {
+                        cont.resume(loc)
+                      } else {
+                        cont.resume(null)
+                      }
+                    }
+                  }
+                  .addOnFailureListener {
+                    if (cont.isActive) cont.resume(null)
+                  }
+              } catch (_: Exception) {
+                if (cont.isActive) cont.resume(null)
+              }
+            }
+          }
+          if (freshFix != null) {
+            candidates.add(freshFix)
+          }
+        }
+
+        val nativeJob = launch(Dispatchers.IO) {
+          val nativeFix = requestNativeLocationManagerFix(context, effectiveTimeout)
+          if (nativeFix != null) {
+            candidates.add(nativeFix)
+          }
+        }
+
+        // Ждём оба провайдера с общим ограничением, но если первый дал точный фикс (<=40 м),
+        // даём второму не более 1.5 с, чтобы родитель не ждал лишние секунды.
+        val deadline = System.currentTimeMillis() + effectiveTimeout
+        while ((fusedJob.isActive || nativeJob.isActive) && System.currentTimeMillis() < deadline) {
+          val snap = synchronized(candidates) { candidates.toList() }
+          if (snap.any { it.accuracy in 0.1f..45f }) {
+            kotlinx.coroutines.delay(900L)
+            break
+          }
+          if (snap.isNotEmpty() && System.currentTimeMillis() > deadline - (effectiveTimeout / 2L)) {
+            break
+          }
+          kotlinx.coroutines.delay(250L)
+        }
+        fusedJob.cancel()
+        nativeJob.cancel()
+      }
+
+      val bestLive = selectFreshestCandidateLocation(synchronized(candidates) { candidates.toList() })
+      if (bestLive != null) {
+        latestHardwareFix = bestLive
+        lastFixProvider = bestLive.provider ?: "fused"
+        lastFixAccuracyMeters = bestLive.accuracy
+        lastFixReceivedAtMs = System.currentTimeMillis()
+        lastFixAttemptError = ""
+        if (bestLive.accuracy in 0.1f..80f) {
+          lastKnownHighAccuracyLocation = bestLive
+        }
+        return bestLive
+      }
+
+      lastFixAttemptError = "FIX_TIMEOUT"
       return getBestImmediateLocation(context)
+    }
+
+    /**
+     * Решает, принимать ли новую точку геолокации поверх предыдущей.
+     * - Перемещение >= 300 м (например, ребёнок уехал в другой район города) ВСЕГДА принимается,
+     *   даже если в здании точность Wi-Fi/вышек 160–600 м.
+     * - Грубый скачок сотовой вышки (>150 м) поверх свежего точного GPS (<=65 м) отбрасывается
+     *   ТОЛЬКО если прошло < 5 минут И расстояние < 300 м (дребезг на одном месте).
+     */
+    fun shouldAcceptLocationUpdate(
+      candidateLat: Double,
+      candidateLng: Double,
+      candidateAccuracyMeters: Float,
+      candidateTimeMs: Long,
+      prevLat: Double,
+      prevLng: Double,
+      prevAccuracyMeters: Float,
+      prevTimeMs: Long,
+      forceUpload: Boolean = false
+    ): Boolean {
+      val timeDeltaMs = candidateTimeMs - prevTimeMs
+      if (timeDeltaMs < -60_000L && !forceUpload) return false
+
+      val movedMeters = haversineDistanceMeters(prevLat, prevLng, candidateLat, candidateLng)
+      val candAcc = if (candidateAccuracyMeters > 0f) candidateAccuracyMeters else 200f
+      val prevAcc = if (prevAccuracyMeters > 0f) prevAccuracyMeters else 200f
+
+      // Ребёнок реально переместился далеко (>= 300 м) — всегда принимаем более свежую точку!
+      if (movedMeters >= 300.0 && (timeDeltaMs >= 0L || forceUpload)) {
+        return true
+      }
+
+      // Отсекаем только локальный дребезг сотовой вышки на том же месте в пределах 5 минут
+      if (candAcc > 150f && prevAcc in 0.1f..65f && timeDeltaMs < 5 * 60_000L && movedMeters < 300.0) {
+        return false
+      }
+      return true
+    }
+
+    fun haversineDistanceMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
+      val r = 6371000.0
+      val dLat = Math.toRadians(lat2 - lat1)
+      val dLon = Math.toRadians(lon2 - lon1)
+      val a = kotlin.math.sin(dLat / 2) * kotlin.math.sin(dLat / 2) +
+        kotlin.math.cos(Math.toRadians(lat1)) * kotlin.math.cos(Math.toRadians(lat2)) *
+        kotlin.math.sin(dLon / 2) * kotlin.math.sin(dLon / 2)
+      val c = 2 * kotlin.math.atan2(kotlin.math.sqrt(a), kotlin.math.sqrt((1.0 - a).coerceAtLeast(0.0)))
+      return r * c
     }
 
     @SuppressLint("MissingPermission")
@@ -236,25 +495,33 @@ class LiveLocationTracker(
         if (valid.isEmpty()) return null
         val now = System.currentTimeMillis()
 
-        // If any recent high-accuracy fix (<=65m within 15 minutes) exists, discard coarse cell-tower fixes (>150m)
+        // Самый свежий фикс: если он заметно свежее и сдвинулся >= 300 м от старой точной точки,
+        // отдаём приоритет свежему перемещению (например, ребёнок уехал на другой конец города).
+        val newest = valid.maxByOrNull { it.time }
         val recentAccurate = valid.filter {
           val ageMs = (now - it.time).coerceAtLeast(0L)
-          it.accuracy in 0.1f..65f && ageMs <= 15 * 60_000L
+          it.accuracy in 0.1f..65f && ageMs <= 5 * 60_000L
         }
-        val pool = if (recentAccurate.isNotEmpty()) {
-          recentAccurate
-        } else {
-          val mediumFixes = valid.filter {
-            val ageMs = (now - it.time).coerceAtLeast(0L)
-            it.accuracy in 0.1f..180f && ageMs <= 30 * 60_000L
+        val movedFarSinceAccurate = newest != null && recentAccurate.isNotEmpty() && recentAccurate.all { accLoc ->
+          newest.time > accLoc.time &&
+            haversineDistanceMeters(accLoc.latitude, accLoc.longitude, newest.latitude, newest.longitude) >= 300.0
+        }
+        val pool = when {
+          movedFarSinceAccurate && newest != null -> listOf(newest)
+          recentAccurate.isNotEmpty() -> recentAccurate
+          else -> {
+            val mediumFixes = valid.filter {
+              val ageMs = (now - it.time).coerceAtLeast(0L)
+              it.accuracy in 0.1f..350f && ageMs <= 15 * 60_000L
+            }
+            mediumFixes.ifEmpty { valid }
           }
-          mediumFixes.ifEmpty { valid }
         }
 
         pool.minByOrNull { loc ->
           val ageMinutes = ((now - loc.time).coerceAtLeast(0L)) / 60_000.0
           val accMeters = if (loc.accuracy > 0f) loc.accuracy.toDouble() else 120.0
-          accMeters + (ageMinutes * 8.0)
+          accMeters + (ageMinutes * 20.0)
         }?.also { best ->
           latestHardwareFix = best
           if (best.accuracy in 0.1f..80f) {
@@ -455,22 +722,35 @@ class LiveLocationTracker(
 
   private fun isBetterLocation(candidate: Location, currentBest: Location?): Boolean {
     if (currentBest == null) return true
+    if (!shouldAcceptLocationUpdate(
+        candidateLat = candidate.latitude,
+        candidateLng = candidate.longitude,
+        candidateAccuracyMeters = candidate.accuracy,
+        candidateTimeMs = candidate.time,
+        prevLat = currentBest.latitude,
+        prevLng = currentBest.longitude,
+        prevAccuracyMeters = currentBest.accuracy,
+        prevTimeMs = currentBest.time,
+        forceUpload = false
+      )) {
+      return false
+    }
     val timeDelta = candidate.time - currentBest.time
     val candidateAcc = if (candidate.accuracy > 0f) candidate.accuracy else 200f
     val currentAcc = if (currentBest.accuracy > 0f) currentBest.accuracy else 200f
-
-    // Reject coarse cell-tower jumps (>120m error) if we have an accurate fix (<=60m) within the last 15 minutes
-    if (candidateAcc > 120f && currentAcc <= 60f && timeDelta < 15 * 60_000L) {
-      return false
-    }
+    val movedMeters = haversineDistanceMeters(
+      currentBest.latitude, currentBest.longitude,
+      candidate.latitude, candidate.longitude
+    )
+    if (movedMeters >= 300.0 && timeDelta >= 0L) return true
     if (timeDelta < -60_000L) return false
 
     val accuracyDelta = candidateAcc - currentAcc
     return when {
       accuracyDelta < -5f -> true
-      timeDelta > 60_000L && candidateAcc <= 85f -> true
-      timeDelta > 0L && accuracyDelta <= 20f -> true
-      timeDelta > 15 * 60_000L -> true
+      timeDelta > 60_000L && candidateAcc <= 120f -> true
+      timeDelta > 0L && accuracyDelta <= 30f -> true
+      timeDelta > 5 * 60_000L -> true
       else -> false
     }
   }
@@ -513,7 +793,7 @@ class LiveLocationTracker(
         var anyActive = false
         val parentViewing = com.example.data.cloud.DirectP2pSocketEngine.isParentMapViewing()
         val hasInitialFix = _locationState.value.hasGpsFix && _locationState.value.latitude != 0.0
-        val shouldActivelyRequest = parentViewing || !hasInitialFix
+        val shouldRequestImmediate = parentViewing || !hasInitialFix
         lastTrackingHighAccuracy = parentViewing
         // 1. Primary Google Play Services FusedLocationProviderClient
         try {
@@ -524,7 +804,7 @@ class LiveLocationTracker(
                 processNewLocation(loc)
               }
             }
-            if (shouldActivelyRequest) {
+            if (shouldRequestImmediate) {
               val currentReq = CurrentLocationRequest.Builder()
                 .setPriority(Priority.PRIORITY_HIGH_ACCURACY)
                 .setMaxUpdateAgeMillis(10_000L)
@@ -537,51 +817,59 @@ class LiveLocationTracker(
                   }
                 }
             }
-            if (shouldActivelyRequest) {
-              fusedLocationCallback?.let { prevCb ->
-                try { fused.removeLocationUpdates(prevCb) } catch (_: Exception) {}
-              }
-              val cb = object : com.google.android.gms.location.LocationCallback() {
-                override fun onLocationResult(result: com.google.android.gms.location.LocationResult) {
-                  if (!isGpsTrackingAllowed) {
-                    stopLocationUpdates()
-                    return
-                  }
-                  val bestInBatch = result.locations
-                    .filter { !isEmulatorSyntheticUsLocation(it.latitude, it.longitude) }
-                    .minByOrNull { if (it.accuracy > 0f) it.accuracy else 999f }
-                    ?: result.lastLocation
-                  if (bestInBatch != null) {
-                    processNewLocation(bestInBatch)
-                  }
+            fusedLocationCallback?.let { prevCb ->
+              try { fused.removeLocationUpdates(prevCb) } catch (_: Exception) {}
+            }
+            val cb = object : com.google.android.gms.location.LocationCallback() {
+              override fun onLocationResult(result: com.google.android.gms.location.LocationResult) {
+                if (!isGpsTrackingAllowed) {
+                  stopLocationUpdates()
+                  return
+                }
+                val bestInBatch = result.locations
+                  .filter { !isEmulatorSyntheticUsLocation(it.latitude, it.longitude) }
+                  .minByOrNull { if (it.accuracy > 0f) it.accuracy else 999f }
+                  ?: result.lastLocation
+                if (bestInBatch != null) {
+                  processNewLocation(bestInBatch)
                 }
               }
-              fusedLocationCallback = cb
-              val intervalMs = if (parentViewing) 12_000L else 45_000L
-              val minDistanceM = if (parentViewing) 10f else 25f
-              val priority = if (parentViewing) Priority.PRIORITY_HIGH_ACCURACY else Priority.PRIORITY_BALANCED_POWER_ACCURACY
-              val fusedReq = com.google.android.gms.location.LocationRequest.Builder(
-                priority,
-                intervalMs
-              )
-                .setMinUpdateIntervalMillis(8_000L)
-                .setMinUpdateDistanceMeters(minDistanceM)
-                .setWaitForAccurateLocation(false)
-                .build()
-              fused.requestLocationUpdates(fusedReq, cb, Looper.getMainLooper())
-              anyActive = true
             }
+            fusedLocationCallback = cb
+            val intervalMs = if (parentViewing) 15_000L else 150_000L
+            val minUpdateMs = if (parentViewing) 10_000L else 60_000L
+            val minDistanceM = if (parentViewing) 10f else 80f
+            val priority = if (parentViewing) Priority.PRIORITY_HIGH_ACCURACY else Priority.PRIORITY_BALANCED_POWER_ACCURACY
+            val fusedReq = com.google.android.gms.location.LocationRequest.Builder(
+              priority,
+              intervalMs
+            )
+              .setMinUpdateIntervalMillis(minUpdateMs)
+              .setMinUpdateDistanceMeters(minDistanceM)
+              .setWaitForAccurateLocation(false)
+              .build()
+            fused.requestLocationUpdates(fusedReq, cb, Looper.getMainLooper())
+            anyActive = true
           }
         } catch (_: Exception) {}
 
         // 2. Hardware LocationManager fallback
-        if (shouldActivelyRequest && !anyActive) {
-          for (provider in providers) {
+        if (!anyActive) {
+          val fallbackProviders = if (parentViewing) {
+            providers
+          } else {
+            listOf(LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER)
+          }
+          for (provider in fallbackProviders) {
             try {
               if (lm.allProviders.contains(provider)) {
                 val isSatelliteGps = provider == LocationManager.GPS_PROVIDER
-                val intervalMs = if (isSatelliteGps) 15_000L else 20_000L
-                val minDistanceM = 15f
+                val intervalMs = when {
+                  parentViewing && isSatelliteGps -> 15_000L
+                  parentViewing -> 20_000L
+                  else -> 150_000L
+                }
+                val minDistanceM = if (parentViewing) 15f else 80f
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                   val quality = if (isSatelliteGps) {
                     android.location.LocationRequest.QUALITY_HIGH_ACCURACY

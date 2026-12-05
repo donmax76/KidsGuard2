@@ -169,6 +169,7 @@ fun AppUsageDistributionChartCard(
   androidx.compose.runtime.LaunchedEffect(resolvedChildId) {
     kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
       runCatching {
+        dao.purgeDnsNoiseFromActivityLogs()
         dao.purgeSystemGarbageFromActivityLogs()
         dao.cleanAppIconNoiseInActivityLogs()
         dao.deduplicateOfflineActivityLogs()
@@ -283,10 +284,18 @@ fun AppUsageDistributionChartCard(
   ) {
     val filteredByType = effectiveAppsForDate.filter { app ->
       val isWeb = app.packageName.startsWith("web:", ignoreCase = true)
-      val isNoise = !isWeb && com.example.util.DeviceUsageTracker.isSystemShellOrNoiseEntry(
-        app.packageName,
-        app.appName
-      )
+      val procMeta = procByPkgMap[app.packageName.trim().lowercase()]
+      val isNoise = if (isWeb) {
+        com.example.service.KidsGuardDnsFilterVpnService.isLegacyDnsOnlyActivityLog(
+          app.packageName,
+          procMeta?.windowTitle.orEmpty()
+        )
+      } else {
+        com.example.util.DeviceUsageTracker.isSystemShellOrNoiseEntry(
+          app.packageName,
+          app.appName
+        )
+      }
       if (isNoise) return@filter false
       when (logTypeTab) {
         1 -> isWeb
@@ -1099,6 +1108,9 @@ fun AppUsageDistributionChartCard(
           rawIntervalLogs
             .filter { log ->
               if (!log.packageName.startsWith("web:", ignoreCase = true)) return@filter false
+              if (com.example.service.KidsGuardDnsFilterVpnService.isLegacyDnsOnlyActivityLog(log.packageName, log.windowTitle)) {
+                return@filter false
+              }
               val dom = com.example.util.BootPrefs.normalizeDomain(log.packageName.removePrefix("web:"))
               dom.isNotBlank() && dom.contains(".")
             }

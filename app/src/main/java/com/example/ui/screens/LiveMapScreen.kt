@@ -64,6 +64,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.runtime.collectAsState
+import com.example.data.cloud.ChildPowerStats
 import com.example.data.cloud.CloudSyncManager
 import com.example.data.model.ChildProfileEntity
 import com.example.data.model.GeofenceZoneEntity
@@ -103,6 +105,7 @@ fun LiveMapScreen(
   onDeleteGeofence: (GeofenceZoneEntity) -> Unit,
   onRefreshLocation: () -> Unit = {},
   onToggleGpsTracking: (Long) -> Unit = {},
+  onEnableMobileData: (Long) -> Unit = {},
   modifier: Modifier = Modifier
 ) {
   var isAddZoneDialogVisible by remember { mutableStateOf(false) }
@@ -147,9 +150,15 @@ fun LiveMapScreen(
     }
   }
 
-  // Request immediate GPS update from Child phone when Map opens, and reverse-geocode exact street if needed
+  val powerStatsMap by ChildPowerStats.byChild.collectAsState()
+  val childDiag = child?.id?.let { powerStatsMap[it] }
+
+  // Request immediate GPS update + live diagnostics from Child phone when Map opens, and reverse-geocode exact street if needed
   LaunchedEffect(child?.id, effectiveLat, effectiveLng) {
     onRefreshLocation()
+    child?.id?.let { cid ->
+      try { cloudSync.sendRemoteCommand(cid, "REQUEST_POWER_STATS", "1") } catch (_: Exception) {}
+    }
     if (effectiveLat != 0.0 && effectiveLng != 0.0) {
       val existingAddr = child?.lastLocationAddress.orEmpty()
       if (LiveLocationTracker.isStaleOrDemoAddress(existingAddr) || existingAddr.startsWith("Точные координаты")) {
@@ -448,6 +457,142 @@ fun LiveMapScreen(
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier.clickable { selectedHistoryPoint = null }
               )
+            }
+          }
+
+          // Живая строка диагностики GPS и текущего CPU% за последнюю минуту на телефоне ребёнка
+          Spacer(modifier = Modifier.height(6.dp))
+          val diagCode = childDiag?.gpsStatusCode.orEmpty()
+          val diagAccent = when (diagCode) {
+            "OK" -> EmeraldShieldLight
+            "SYSTEM_LOCATION_OFF", "NO_PERMISSION", "NO_BG_PERMISSION", "FIX_TIMEOUT" -> RoseLock
+            "BATTERY_RESTRICTED", "GPS_DISABLED_BY_PARENT", "WIFI_ONLY_WAITING" -> AmberWarning
+            else -> CyanLight
+          }
+          val diagText = childDiag?.gpsStatusLabel?.takeIf { it.isNotBlank() }
+            ?: if (!child.gpsTrackingEnabled) "GPS выключен родителем" else "Запрос живой диагностики GPS ребёнка..."
+          val cpuPct = childDiag?.cpuPercent1m ?: -1f
+          val cpuColor = when {
+            cpuPct < 0f -> Slate400
+            cpuPct <= 2.0f -> EmeraldShieldLight
+            cpuPct <= 5.0f -> AmberWarning
+            else -> RoseLock
+          }
+          val netTag = when (childDiag?.networkType) {
+            "WIFI" -> "Wi-Fi"
+            "CELLULAR" -> "4G"
+            "NONE" -> "Нет сети"
+            else -> ""
+          }
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .clip(RoundedCornerShape(9.dp))
+              .background(Slate800.copy(alpha = 0.85f))
+              .border(1.dp, diagAccent.copy(alpha = 0.45f), RoundedCornerShape(9.dp))
+              .padding(horizontal = 8.dp, vertical = 5.dp)
+              .testTag("map_live_gps_cpu_diag_strip"),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+          ) {
+            Row(
+              modifier = Modifier.weight(1f).padding(end = 6.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+              Box(
+                modifier = Modifier
+                  .size(7.dp)
+                  .clip(CircleShape)
+                  .background(diagAccent)
+              )
+              Text(
+                text = if (netTag.isNotBlank() && !diagText.contains(netTag, ignoreCase = true)) {
+                  "$diagText • $netTag"
+                } else {
+                  diagText
+                },
+                color = diagAccent,
+                fontSize = 10.sp,
+                lineHeight = 13.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+              )
+            }
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+              if (childDiag?.dnsVpnActive == true) {
+                Box(
+                  modifier = Modifier
+                    .clip(RoundedCornerShape(5.dp))
+                    .background(CyanContainer.copy(alpha = 0.55f))
+                    .padding(horizontal = 4.dp, vertical = 2.dp)
+                ) {
+                  Text(
+                    text = "VPN",
+                    color = CyanLight,
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Bold
+                  )
+                }
+              }
+              Box(
+                modifier = Modifier
+                  .clip(RoundedCornerShape(6.dp))
+                  .background(cpuColor.copy(alpha = 0.16f))
+                  .border(1.dp, cpuColor.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
+                  .padding(horizontal = 6.dp, vertical = 2.dp)
+              ) {
+                Text(
+                  text = if (cpuPct >= 0f) "CPU ${"%.1f".format(Locale.US, cpuPct)}%" else "CPU —",
+                  color = cpuColor,
+                  fontSize = 9.sp,
+                  fontWeight = FontWeight.Bold,
+                  maxLines = 1
+                )
+              }
+            }
+          }
+
+          if (!child.allowMobileData) {
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(AmberWarning.copy(alpha = 0.14f))
+                .border(1.dp, AmberWarning.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                .padding(horizontal = 9.dp, vertical = 6.dp),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically
+            ) {
+              Text(
+                text = "Режим «Только Wi-Fi»: в дороге маршрут копится локально и придёт при подключении к Wi-Fi",
+                color = AmberWarning,
+                fontSize = 10.sp,
+                lineHeight = 13.sp,
+                modifier = Modifier.weight(1f).padding(end = 8.dp)
+              )
+              Box(
+                modifier = Modifier
+                  .clip(RoundedCornerShape(8.dp))
+                  .background(AmberWarning.copy(alpha = 0.25f))
+                  .border(1.dp, AmberWarning, RoundedCornerShape(8.dp))
+                  .clickable { onEnableMobileData(child.id) }
+                  .padding(horizontal = 8.dp, vertical = 4.dp)
+                  .testTag("map_enable_mobile_data_btn")
+              ) {
+                Text(
+                  text = "Вкл. 4G",
+                  color = Color.White,
+                  fontSize = 10.sp,
+                  fontWeight = FontWeight.Bold,
+                  maxLines = 1
+                )
+              }
             }
           }
         }

@@ -13,11 +13,35 @@ class KidsGuardDeviceAdminReceiver : DeviceAdminReceiver() {
   }
 
   override fun onDisableRequested(context: Context, intent: Intent): CharSequence {
-    return "Внимание! KidsGuard защищен родительским контролем. Для отключения требуется ввести мастер-пароль родителя в приложении."
+    try {
+      com.example.util.SosEmergencySender.sendTamperAlert(
+        context = context.applicationContext,
+        alertType = "TAMPER_ADMIN_ATTEMPT",
+        title = "🚨 Попытка отключить Администратора устройства!",
+        message = "Ребёнок пытается деактивировать защиту от удаления KidsGuard в Настройках.",
+        minIntervalMs = 10_000L
+      )
+      if (com.example.util.BootPrefs.isDeviceLocked(context)) {
+        com.example.util.DeviceTotalLockManager.enforceTotalLock(
+          context.applicationContext,
+          "Экран заблокирован родителем! Отключение защиты запрещено."
+        )
+      }
+    } catch (_: Exception) {}
+    return "Внимание! KidsGuard защищён родительским контролем. Уведомление об этой попытке уже отправлено родителю!"
   }
 
   override fun onDisabled(context: Context, intent: Intent) {
     super.onDisabled(context, intent)
-    Toast.makeText(context, "Администратор устройства отключен родителем", Toast.LENGTH_SHORT).show()
+    try {
+      com.example.util.SosEmergencySender.sendTamperAlert(
+        context = context.applicationContext,
+        alertType = "TAMPER_ADMIN_DISABLED",
+        title = "🚨 Администратор устройства ОТКЛЮЧЁН!",
+        message = "Защита от удаления KidsGuard была деактивирована на телефоне ребёнка.",
+        minIntervalMs = 5_000L
+      )
+    } catch (_: Exception) {}
+    Toast.makeText(context, "Администратор устройства отключен — родитель уведомлён", Toast.LENGTH_SHORT).show()
   }
 }

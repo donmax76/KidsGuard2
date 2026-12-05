@@ -16,6 +16,7 @@ import android.location.LocationManager
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.example.MainActivity
@@ -75,24 +76,9 @@ class KidsGuardBackgroundService : Service() {
   }
 
   private fun scheduleNextDozeStandbyPulse() {
-    try {
-      val am = getSystemService(Context.ALARM_SERVICE) as? android.app.AlarmManager ?: return
-      val intent = Intent(ACTION_DOZE_STANDBY_PULSE).apply {
-        setPackage(packageName)
-      }
-      val pi = PendingIntent.getBroadcast(
-        applicationContext,
-        9402,
-        intent,
-        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-      )
-      val triggerAt = System.currentTimeMillis() + 210_000L // раз в 3.5 минуты только при выключенном экране
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-        am.setAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, triggerAt, pi)
-      } else {
-        am.set(android.app.AlarmManager.RTC_WAKEUP, triggerAt, pi)
-      }
-    } catch (_: Exception) {}
+    // Объединено с единым энергосберегающим сторожем KidsGuardWatchdogReceiver (раз в 10 мин),
+    // чтобы два конкурирующих AlarmManager не будили процессор по ~37 раз в час!
+    com.example.receiver.KidsGuardWatchdogReceiver.scheduleWatchdog(applicationContext)
   }
 
   private fun cancelDozeStandbyPulse() {
@@ -111,9 +97,8 @@ class KidsGuardBackgroundService : Service() {
     } catch (_: Exception) {}
   }
 
-  // Погас экран — живого просмотра быть не может: сразу гасим стрим и GPS,
-  // включаем редкий Doze-пульс (раз в 3.5 мин) и шлём родителю PONG + статус «Телефон не используется • Экран выключен»,
-  // чтобы телефон ребёнка ВСЕГДА оставался на связи даже после многих часов бездействия!
+  // Погас экран — живого просмотра быть не может: сразу гасим стрим, GPS и переводим сеть в экономный режим (1 сокет),
+  // а при включении экрана мгновенно будим сокет и синхронизируем статистику приложений!
   private val screenOffReceiver = object : android.content.BroadcastReceiver() {
     override fun onReceive(context: Context?, intent: Intent?) {
       when (intent?.action) {
@@ -122,7 +107,15 @@ class KidsGuardBackgroundService : Service() {
           try {
             KidsGuardAccessibilityService.stopLiveStreamingWindow()
           } catch (_: Exception) {}
-          stopGpsTracking()
+          // Не отключаем фоновый GPS полностью при погашенном экране, если трекинг включён:
+          // переводим его в энергосберегающий дорожный режим (раз в 2,5 мин / 80 м, <1% батареи/день).
+          if (com.example.location.LiveLocationTracker.isGpsTrackingAllowed) {
+            startGpsTracking(requestImmediateFix = false)
+          } else {
+            stopGpsTracking()
+          }
+          cancelDozeStandbyPulse()
+          com.example.data.cloud.DirectP2pSocketEngine.onChildScreenStateChanged(false)
           scheduleNextDozeStandbyPulse()
           wakeSocketAndSendHeartbeatNow("SCREEN_OFF")
         }
@@ -130,7 +123,30 @@ class KidsGuardBackgroundService : Service() {
         Intent.ACTION_USER_PRESENT -> {
           screenOffSinceMs = 0L
           cancelDozeStandbyPulse()
+          com.example.data.cloud.DirectP2pSocketEngine.onChildScreenStateChanged(true)
           wakeSocketAndSendHeartbeatNow("SCREEN_ON")
+          if (com.example.location.LiveLocationTracker.isGpsTrackingAllowed && !isGpsTrackingStarted) {
+            startGpsTracking(requestImmediateFix = false)
+          }
+          if (intent.action == Intent.ACTION_USER_PRESENT) {
+            com.example.util.ChildUpdatePromptOverlay.showIfPendingOnUnlock(applicationContext)
+            serviceScope.launch(Dispatchers.IO) {
+              delay(900L)
+              com.example.location.SystemLocationController.executePendingOnUnlockIfAny(applicationContext) { ok, _ ->
+                if (ok && com.example.location.LiveLocationTracker.isGpsTrackingAllowed) {
+                  serviceScope.launch(Dispatchers.Main) {
+                    startGpsTracking(requestImmediateFix = true)
+                  }
+                }
+                serviceScope.launch(Dispatchers.IO) {
+                  if (activeChildId > 0) publishLiveDiagnostics(activeChildId)
+                }
+              }
+              if (activeChildId > 0) {
+                DeviceUsageTracker.syncRealUsageStats(applicationContext, activeChildId, force = false)
+              }
+            }
+          }
         }
       }
     }
@@ -138,13 +154,7 @@ class KidsGuardBackgroundService : Service() {
 
   private fun wakeSocketAndSendHeartbeatNow(reason: String) {
     if (com.example.location.LiveLocationTracker.isEmulator()) return
-    try {
-      val pm = getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
-      val wl = pm?.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "KidsGuard:BgPulseWake")
-      wl?.setReferenceCounted(false)
-      wl?.acquire(4_500L)
-    } catch (_: Exception) {}
-
+    // Pro.91: Foreground-служба уже защищена системой — НЕ берём лишний PARTIAL_WAKE_LOCK на каждый SCREEN_ON/OFF!
     serviceScope.launch(Dispatchers.IO) {
       try {
         val dao = KidsGuardDatabase.getDatabase(applicationContext).kidsGuardDao()
@@ -160,7 +170,9 @@ class KidsGuardBackgroundService : Service() {
 
         com.example.data.cloud.DirectP2pSocketEngine.appContext = applicationContext
         com.example.data.cloud.DirectP2pSocketEngine.startEngine("CHILD", cid)
-        com.example.data.cloud.DirectP2pSocketEngine.ensureConnectedAndWake()
+        if (reason != "SCREEN_OFF") {
+          com.example.data.cloud.DirectP2pSocketEngine.ensureConnectedAndWake()
+        }
         val batt = readBatteryLevel()
         if (batt in 1..100) {
           dao.updateChildBattery(cid, batt)
@@ -229,6 +241,26 @@ class KidsGuardBackgroundService : Service() {
     }
 
     startProtectionLoops()
+    com.example.receiver.KidsGuardWatchdogReceiver.scheduleWatchdog(applicationContext)
+    KidsGuardBootJobService.schedulePeriodic(applicationContext)
+  }
+
+  @Volatile
+  private var lastFgsIncludedLocation: Boolean = false
+
+  @Volatile
+  private var lastFgsIncludedMediaProjection: Boolean = false
+
+  private fun hasAnyLocationPermission(): Boolean {
+    val fine = androidx.core.content.ContextCompat.checkSelfPermission(
+      this,
+      android.Manifest.permission.ACCESS_FINE_LOCATION
+    ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+    val coarse = androidx.core.content.ContextCompat.checkSelfPermission(
+      this,
+      android.Manifest.permission.ACCESS_COARSE_LOCATION
+    ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+    return fine || coarse
   }
 
   private fun promoteToForeground(includeMediaProjection: Boolean) {
@@ -237,20 +269,29 @@ class KidsGuardBackgroundService : Service() {
     } else {
       "KidsGuard • Фоновая защита"
     }
+    // Pro.91: НЕ заявляем FOREGROUND_SERVICE_TYPE_LOCATION, пока GPS-трекинг выключен!
+    // Иначе MIUI/Android постоянно приписывает расход подсистемы геолокации нашему приложению.
+    val includeLocation = hasAnyLocationPermission() && com.example.location.LiveLocationTracker.isGpsTrackingAllowed
     try {
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-        val fgsType = if (includeMediaProjection) {
-          ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-        } else {
-          ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+        var fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+        if (includeLocation) {
+          fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+        }
+        if (includeMediaProjection) {
+          fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
         }
         startForeground(
           NOTIFICATION_ID,
           buildForegroundNotification(notifTitle),
           fgsType
         )
+        lastFgsIncludedLocation = includeLocation
+        lastFgsIncludedMediaProjection = includeMediaProjection
       } else {
         startForeground(NOTIFICATION_ID, buildForegroundNotification(notifTitle))
+        lastFgsIncludedLocation = includeLocation
+        lastFgsIncludedMediaProjection = includeMediaProjection
       }
     } catch (e: Exception) {
       Log.e(TAG, "startForeground fallback: ${e.message}")
@@ -264,6 +305,8 @@ class KidsGuardBackgroundService : Service() {
         } else {
           startForeground(NOTIFICATION_ID, buildForegroundNotification("KidsGuard • Фоновая защита"))
         }
+        lastFgsIncludedLocation = false
+        lastFgsIncludedMediaProjection = false
       } catch (_: Exception) {}
     }
   }
@@ -304,6 +347,8 @@ class KidsGuardBackgroundService : Service() {
     // из Recents, живой просмотр в этот момент не нужен и не должен жечь батарею.
     try {
       start(applicationContext, activeChildId, enableProjectionFgs = false)
+      com.example.receiver.KidsGuardWatchdogReceiver.scheduleWatchdog(applicationContext, 30_000L)
+      KidsGuardBootJobService.scheduleImmediateNetworkWake(applicationContext, 5_000L)
     } catch (_: Exception) {}
   }
 
@@ -334,6 +379,7 @@ class KidsGuardBackgroundService : Service() {
           com.example.data.cloud.DirectP2pSocketEngine.startEngine("CHILD", activeChildId)
           com.example.data.cloud.DirectP2pSocketEngine.ensureConnectedAndWake()
           com.example.data.cloud.RealtimeCloudRelay.publishChildPong(activeChildId)
+          KidsGuardDnsFilterVpnService.startOrSyncIfPrepared(applicationContext)
         } catch (_: Exception) {}
       }
 
@@ -342,8 +388,10 @@ class KidsGuardBackgroundService : Service() {
         delay(2_000L)
       }
 
+      com.example.util.BootPrefs.clearStalePro95PinLockoutOnce(applicationContext)
       val database = KidsGuardDatabase.getDatabase(applicationContext)
       val dao = database.kidsGuardDao()
+      runCatching { dao.purgeDnsNoiseFromActivityLogs() }
 
       // Resolve activeChildId and run immediately on physical Child devices
       while (isActive) {
@@ -417,7 +465,7 @@ class KidsGuardBackgroundService : Service() {
           context = applicationContext,
           role = "CHILD",
           childId = activeChildId,
-          allowMobileData = bootChild?.allowMobileData ?: true,
+          allowMobileData = bootChild?.allowMobileData ?: false,
           familyId = bootCfg?.familyId ?: "",
           permanentHardwareRole = "CHILD",
           masterPin = bootCfg?.parentMasterPin
@@ -430,11 +478,21 @@ class KidsGuardBackgroundService : Service() {
         com.example.data.cloud.RealtimeCloudRelay.publishChildPong(activeChildId)
       } catch (_: Exception) {}
 
-      // Never auto-lock on service startup unless a fresh authoritative lock was explicitly sent
+      // CRITICAL SECURITY: НИКОГДА не снимаем блокировку при перезапуске службы!
+      // Восстанавливаем статус из BootPrefs (Device Protected Storage) + Room + Authoritative Relay.
       val startupAuthLock = com.example.data.cloud.RealtimeCloudRelay.getAuthoritativeLock(activeChildId)
-      if (startupAuthLock?.first != true) {
-        dao.setChildDeviceLocked(activeChildId, false)
-        com.example.util.DeviceTotalLockManager.releaseTotalLock(applicationContext)
+      val persistedLocked = com.example.util.BootPrefs.isDeviceLocked(applicationContext)
+      val dbLocked = try { dao.getChildByIdOnce(activeChildId)?.isDeviceLocked == true } catch (_: Exception) { false }
+      val shouldBeLockedOnStartup = startupAuthLock?.first ?: (dbLocked || persistedLocked)
+      if (shouldBeLockedOnStartup) {
+        com.example.util.BootPrefs.saveDeviceLockState(applicationContext, true)
+        com.example.data.cloud.RealtimeCloudRelay.setLocalAuthoritativeLock(activeChildId, true)
+        dao.setChildDeviceLocked(activeChildId, true)
+        com.example.util.DeviceTotalLockManager.enforceTotalLock(
+          applicationContext,
+          com.example.util.BootPrefs.getDeviceLockReason(applicationContext),
+          persistToBootPrefs = false
+        )
       }
 
       // Sync real installed apps from Child's physical phone to Cloud on service start (PRESERVING existing isBlocked & BootPrefs!)
@@ -458,7 +516,7 @@ class KidsGuardBackgroundService : Service() {
               val effectiveLimit = if ((prev?.dailyLimitMinutes ?: 0) > 0) {
                 prev!!.dailyLimitMinutes
               } else {
-                bootLimits[app.packageName] ?: 0
+                bootLimits[key] ?: 0
               }
               if (prev != null) {
                 app.copy(
@@ -482,25 +540,43 @@ class KidsGuardBackgroundService : Service() {
         } catch (_: Exception) {}
       }
 
-      // 1. Observe child profile gpsTrackingEnabled flag and start/stop satellite GPS accordingly
+      // 1. Динамически наблюдаем за реальным профилем ребёнка (при любом childId, не застревая на 1L)
       launch {
-        dao.getFamilyConfig().collect { cfg ->
+        // Pro.92: Одноразовый сброс устаревшего gpsTrackingEnabled=true в базе до явной команды родителя!
+        try {
+          if (com.example.util.BootPrefs.consumeOneTimePro92GpsDefaultOffMigration(applicationContext)) {
+            val allChildrenNow = dao.getAllChildrenOnce()
+            for (c in allChildrenNow) {
+              dao.setChildGpsTrackingEnabled(c.id, false)
+              com.example.data.cloud.RealtimeCloudRelay.setAuthoritativeParentToggle(c.id, gpsTrackingEnabled = false)
+            }
+            com.example.location.LiveLocationTracker.setGpsTrackingAllowed(false)
+            launch(Dispatchers.Main) { stopGpsTracking() }
+            Log.i(TAG, "Pro.92 migration: forced legacy gpsTrackingEnabled -> false (${allChildrenNow.size} profiles)")
+          }
+        } catch (_: Exception) {}
+
+        kotlinx.coroutines.flow.combine(
+          dao.getFamilyConfig(),
+          dao.getAllChildren()
+        ) { cfg, children ->
+          val bootCfg = com.example.util.BootPrefs.load(applicationContext)
           val boundId = cfg?.thisDeviceChildId?.takeIf { it > 0 }
+            ?: bootCfg.childId.takeIf { it > 0 }
             ?: cfg?.currentActiveChildId?.takeIf { it > 0 }
             ?: activeChildId
-          if (boundId > 0 && boundId != activeChildId) {
-            activeChildId = boundId
+          if (boundId > 0L) activeChildId = boundId
+          children.find { it.id == boundId } ?: children.firstOrNull()
+        }.collect { child ->
+          if (child != null && child.id > 0L) {
+            activeChildId = child.id
+            if (child.pairingCode.length >= 6) {
+              com.example.util.BootPrefs.savePairingCode(applicationContext, child.pairingCode)
+              com.example.data.cloud.RealtimeCloudRelay.replaceCachedChildProfile(child)
+            }
           }
-        }
-      }
-
-      launch {
-        dao.getChildById(activeChildId).collect { child ->
-          if (child != null && child.pairingCode.length >= 6) {
-            com.example.util.BootPrefs.savePairingCode(applicationContext, child.pairingCode)
-            com.example.data.cloud.RealtimeCloudRelay.replaceCachedChildProfile(child)
-          }
-          val gpsEnabled = child?.gpsTrackingEnabled ?: false
+          // Pro.91: GPS по умолчанию ВЫКЛЮЧЕН (0% расхода), пока родитель явно не включил трекинг
+          val gpsEnabled = child?.gpsTrackingEnabled == true
           com.example.location.LiveLocationTracker.setGpsTrackingAllowed(gpsEnabled)
           launch(Dispatchers.Main) {
             if (gpsEnabled) {
@@ -512,76 +588,183 @@ class KidsGuardBackgroundService : Service() {
         }
       }
 
-      // 2. Fallback Foreground App & Block Enforcement Loop (runs frequently ONLY if AccessibilityService is disabled)
+      // 2. Fallback Foreground App, Anti-Tamper Reboot Shield & Block Enforcement Loop (энергосберегающий адаптивный интервал!)
       launch(Dispatchers.IO) {
         var lastUploadedAppLabel = ""
         var lastAppUploadTimeMs = 0L
+        var lastA11yAutoHealAttemptMs = 0L
+        var lastDnsSyncCheckMs = 0L
+        var lastUsageBackupSyncMs = 0L
+        val unlockedStartedElapsedMs = android.os.SystemClock.elapsedRealtime()
         while (isActive) {
           val isScreenInteractive = DeviceUsageTracker.isInteractive(applicationContext)
           val isLiveStreamActive = KidsGuardAccessibilityService.isLiveStreamingActiveNow()
           val isA11yActive = KidsGuardAccessibilityService.isAccessibilityEnabled()
           val loopDelayMs = when {
-            !isScreenInteractive -> 60_000L
-            isA11yActive -> 30_000L
-            isLiveStreamActive -> 3_000L
-            else -> 4_000L
+            !isScreenInteractive -> 300_000L
+            isA11yActive -> 120_000L
+            isLiveStreamActive -> 1_200L
+            else -> 1_500L
           }
           delay(loopDelayMs)
           try {
             if (!isScreenInteractive || com.example.location.LiveLocationTracker.isEmulator()) continue
             val latestCfg = dao.getFamilyConfigOnce()
-            if (latestCfg?.selectedRole != "CHILD") continue
-            val boundId = latestCfg.thisDeviceChildId.takeIf { it > 0 } ?: activeChildId
+            val bootCfgNow = com.example.util.BootPrefs.load(applicationContext)
+            val isChildNow = (latestCfg?.selectedRole == "CHILD") ||
+              (latestCfg == null && (bootCfgNow.permanentHardwareRole == "CHILD" || bootCfgNow.role == "CHILD"))
+            if (!isChildNow) continue
+            val boundId = latestCfg?.thisDeviceChildId?.takeIf { it > 0 }
+              ?: bootCfgNow.childId.takeIf { it > 0 }
+              ?: activeChildId
             if (boundId > 0) activeChildId = boundId
             if (activeChildId <= 0) continue
 
             // Check 00:00 Midnight Reset before evaluating any daily limit
             DeviceUsageTracker.ensureDailyMidnightReset(applicationContext, activeChildId)
 
-            // Если AccessibilityService активен — он сам перехватывает окна по событиям (0 мс) без опроса
-            if (isA11yActive) continue
+            val childProfile = dao.getChildByIdOnce(activeChildId)
+            val authLocked = com.example.data.cloud.RealtimeCloudRelay.getAuthoritativeLock(activeChildId)?.first
+            val persistedLocked = com.example.util.BootPrefs.isDeviceLocked(applicationContext)
+            val isLockedNow = authLocked ?: ((childProfile?.isDeviceLocked == true) || persistedLocked)
+
+            // Even when Accessibility is running, double-check that total lock overlay didn't silently get dismissed
+            // and record that Accessibility IS active so reboot tamper shield knows it was previously granted.
+            if (isA11yActive) {
+              com.example.util.DeviceSecurityPermissionHelper.recordAccessibilityStateBeforeOta(applicationContext, forceEnabled = true)
+              if (LockOverlayService.isShowingA11yTamperShield) {
+                LockOverlayService.hideA11yTamperShield(applicationContext)
+              }
+              if (isLockedNow && !KidsGuardAccessibilityService.isTotalLockOverlayShowing()) {
+                com.example.util.DeviceTotalLockManager.enforceTotalLock(
+                  applicationContext,
+                  com.example.util.BootPrefs.getDeviceLockReason(applicationContext),
+                  persistToBootPrefs = false
+                )
+              }
+              continue
+            }
+
+            // AccessibilityService is OFF!
+            // 1. Every 30s attempt silent restore (works instantaneously if WRITE_SECURE_SETTINGS was granted once via PC/ADB)
+            val nowLoopMs = System.currentTimeMillis()
+            if ((nowLoopMs - lastA11yAutoHealAttemptMs) >= 30_000L) {
+              lastA11yAutoHealAttemptMs = nowLoopMs
+              com.example.util.DeviceSecurityPermissionHelper.restoreAccessibilityServiceAfterOta(applicationContext)
+              if (KidsGuardAccessibilityService.isAccessibilityEnabled()) {
+                LockOverlayService.hideA11yTamperShield(applicationContext)
+                continue
+              }
+            }
+            // 2. Keep network DNS website filter alive independently of Accessibility
+            if ((nowLoopMs - lastDnsSyncCheckMs) >= 30_000L) {
+              lastDnsSyncCheckMs = nowLoopMs
+              KidsGuardDnsFilterVpnService.startOrSyncIfPrepared(applicationContext)
+            }
+
+            // 3. Alert Parent (throttled to every 10 min)
+            com.example.util.SosEmergencySender.sendTamperAlert(
+              context = applicationContext,
+              alertType = "TAMPER_A11Y_OFF_LOOP",
+              title = "⚠️ Спец. возможности (Accessibility) выключены!",
+              message = "На телефоне ребёнка отключена служба Accessibility (после перезагрузки/сброса). Включён щит анти-обхода и автономный сторож.",
+              minIntervalMs = 10L * 60_000L
+            )
 
             val appLabel = DeviceUsageTracker.resolveCurrentForegroundApp(applicationContext)
             val activePkg = DeviceUsageTracker.resolveCurrentForegroundPackage(applicationContext)
-
-            val authLocked = com.example.data.cloud.RealtimeCloudRelay.getAuthoritativeLock(activeChildId)?.first
-            val isLockedNow = authLocked == true
+            val activePkgLow = activePkg?.trim()?.lowercase().orEmpty()
             val isCoreWhitelisted = DeviceUsageTracker.isWhitelistedCoreMdmPackage(applicationContext, activePkg)
+
+            // 4. Anti-Tamper Reboot Shield: if Accessibility was previously enabled and is STILL OFF
+            //    15 seconds after unlock, lock the screen until the child/parent re-enables Accessibility
+            //    or enters the Parent PIN — completely closing the reboot exploit!
+            val elapsedSinceUnlockMs = android.os.SystemClock.elapsedRealtime() - unlockedStartedElapsedMs
+            val isInSetupOrUpdate = com.example.util.DeviceSecurityPermissionHelper.isSettingUpPermissions ||
+              com.example.util.ApkUpdateInstaller.isInstallingUpdate
+            val isShieldEligible = !isLockedNow &&
+              !isInSetupOrUpdate &&
+              elapsedSinceUnlockMs >= 15_000L &&
+              com.example.util.BootPrefs.isA11yTamperShieldEnabled(applicationContext) &&
+              com.example.util.DeviceSecurityPermissionHelper.wasAccessibilityEnabledBeforeOta(applicationContext) &&
+              android.provider.Settings.canDrawOverlays(applicationContext)
+
+            if (isShieldEligible) {
+              val isSettingsOrSelf = activePkgLow.isBlank() ||
+                activePkgLow == packageName.lowercase() ||
+                activePkgLow == "com.android.settings" ||
+                activePkgLow.contains("settings") ||
+                activePkgLow.contains("miui.securitycenter") ||
+                activePkgLow.contains("permissioncontroller")
+              // If user tapped "Включить Спец. возможности" (45s grace) but tried to sneak into another app -> snap shield back immediately!
+              if (LockOverlayService.isInA11yRestoreGraceWindow() && !isSettingsOrSelf) {
+                LockOverlayService.cancelA11yRestoreGraceWindow()
+              }
+              if (!LockOverlayService.isInA11yRestoreGraceWindow() &&
+                  !LockOverlayService.isInA11yPinBypassWindow() &&
+                  !LockOverlayService.isShowingA11yTamperShield) {
+                LockOverlayService.showA11yTamperShield(applicationContext)
+              }
+            }
 
             if (!isLockedNow && com.example.util.DeviceTotalLockManager.isCurrentlyLocked) {
               dao.setChildDeviceLocked(activeChildId, false)
               com.example.util.DeviceTotalLockManager.releaseTotalLock(applicationContext)
-            } else if (isLockedNow && !com.example.util.DeviceTotalLockManager.isCurrentlyLocked) {
-              com.example.util.DeviceTotalLockManager.enforceTotalLock(applicationContext, "Экран заблокирован родителем")
-            } else if (!isLockedNow && !activePkg.isNullOrBlank() && !isCoreWhitelisted) {
-              val childProfile = dao.getChildByIdOnce(activeChildId)
+            } else if (isLockedNow && !LockOverlayService.isShowingTotalLockOverlay) {
+              com.example.util.DeviceTotalLockManager.enforceTotalLock(
+                applicationContext,
+                com.example.util.BootPrefs.getDeviceLockReason(applicationContext),
+                persistToBootPrefs = false
+              )
+              LockOverlayService.start(applicationContext)
+            } else if (!isLockedNow && activePkgLow.isNotBlank() && !isCoreWhitelisted) {
               val dailyLimit = childProfile?.dailyScreenLimitMinutes ?: 0
               val usedToday = childProfile?.usedScreenTimeMinutes ?: 0
-              val appEntity = dao.getAppByPackageOnce(activeChildId, activePkg)
+              val appEntity = dao.getAppsForChildOnce(activeChildId).firstOrNull {
+                it.packageName.trim().lowercase() == activePkgLow
+              }
               val isPkgBlocked = (appEntity?.isBlocked == true) ||
-                com.example.util.BootPrefs.isPackageBlocked(applicationContext, activePkg)
-              val isUnlockedByPin = KidsGuardAccessibilityService.instance?.isPackageTemporarilyUnlockedByPin(activePkg) == true
-              if (isPkgBlocked && !isUnlockedByPin) {
+                com.example.util.BootPrefs.isPackageBlocked(applicationContext, activePkgLow)
+              val bootLimitForPkg = com.example.util.BootPrefs.getAppLimitsMap(applicationContext)[activePkgLow] ?: 0
+              val effectiveAppLimit = (appEntity?.dailyLimitMinutes ?: 0).takeIf { it > 0 } ?: bootLimitForPkg
+              val isAppLimitExceeded = effectiveAppLimit in 1..(appEntity?.usedMinutesToday ?: 0)
+              val isUnlockedByPin = KidsGuardAccessibilityService.isPackageTemporarilyUnlocked(activePkgLow)
+
+              if ((isPkgBlocked || isAppLimitExceeded) && !isUnlockedByPin) {
                 val friendly = appEntity?.appName?.takeIf { it.isNotBlank() }
-                  ?: DeviceUsageTracker.getFriendlyAppLabel(applicationContext, activePkg)
-                KidsGuardAccessibilityService.killBlockedPackageCompletely(applicationContext, activePkg)
+                  ?: DeviceUsageTracker.getFriendlyAppLabel(applicationContext, activePkg ?: activePkgLow)
+                val blockMsg = if (isPkgBlocked) {
+                  "Программа «$friendly» заблокирована родителем.\nВведите PIN-код родителя, чтобы открыть программу на 15 мин."
+                } else {
+                  "Дневной лимит для «$friendly» ($effectiveAppLimit мин) исчерпан!"
+                }
+                KidsGuardAccessibilityService.killBlockedPackageCompletely(applicationContext, activePkg ?: activePkgLow)
+                LockOverlayService.showBlockedAppFallback(applicationContext, activePkgLow, blockMsg)
                 com.example.ui.screens.ChildLockScreenActivity.launch(
                   context = applicationContext,
-                  reason = "Программа «$friendly» заблокирована родителем.\nВведите PIN-код родителя, чтобы открыть программу.",
+                  reason = blockMsg,
                   isDeviceTotalLock = false,
-                  blockedPackageName = activePkg
+                  blockedPackageName = activePkgLow
                 )
               } else if (dailyLimit in 1..usedToday && !isUnlockedByPin) {
+                val limitMsg = "Дневной лимит экранного времени ($dailyLimit мин) на сегодня исчерпан!"
+                LockOverlayService.showBlockedAppFallback(applicationContext, activePkgLow, limitMsg)
                 com.example.ui.screens.ChildLockScreenActivity.launch(
                   context = applicationContext,
-                  reason = "Дневной лимит экранного времени ($dailyLimit мин) на сегодня исчерпан!",
+                  reason = limitMsg,
                   isDeviceTotalLock = false,
-                  blockedPackageName = activePkg
+                  blockedPackageName = activePkgLow
                 )
               }
             }
 
+            // 2b. Автономная синхронизация статистики приложений (даже при выключенных «Спец. возможностях»!)
             val nowMs = System.currentTimeMillis()
+            if ((nowMs - lastUsageBackupSyncMs) >= 60_000L) {
+              lastUsageBackupSyncMs = nowMs
+              DeviceUsageTracker.syncRealUsageStats(applicationContext, activeChildId, force = false)
+            }
+
             val isParentWatchingLive = KidsGuardAccessibilityService.isLiveStreamingActiveNow()
             val isParentConnected = com.example.data.cloud.DirectP2pSocketEngine.isParentActivelyConnected()
             if (!isLockedNow && isParentWatchingLive) {
@@ -594,18 +777,12 @@ class KidsGuardBackgroundService : Service() {
               }
               lastUploadedAppLabel = appLabel
               lastAppUploadTimeMs = nowMs
-            } else if (isParentConnected && appLabel.isNotBlank() && (appLabel != lastUploadedAppLabel || (nowMs - lastAppUploadTimeMs) >= 20_000L)) {
+            } else if (isParentConnected && appLabel.isNotBlank() && (appLabel != lastUploadedAppLabel || (nowMs - lastAppUploadTimeMs) >= 30_000L)) {
+              // Экономия батареи: без активного LIVE-эфира НЕ запускаем аппаратный захват экрана,
+              // отправляем только текстовое имя активного приложения!
               lastUploadedAppLabel = appLabel
               lastAppUploadTimeMs = nowMs
-              ScreenShotManager.triggerHardwareScreenCapture(appLabel, false) { item ->
-                serviceScope.launch(Dispatchers.IO) {
-                  if (!item.base64Bitmap.isNullOrBlank()) {
-                    cloudSync.uploadScreenSnapshot(activeChildId, appLabel, item.base64Bitmap)
-                  } else {
-                    cloudSync.updateActiveAppOnly(activeChildId, appLabel)
-                  }
-                }
-              }
+              cloudSync.updateActiveAppOnly(activeChildId, appLabel)
             }
           } catch (e: Exception) {
             Log.e(TAG, "Active app sync loop error: ${e.message}")
@@ -618,7 +795,7 @@ class KidsGuardBackgroundService : Service() {
         var screenOnSeconds = 0
         while (isActive) {
           val isScreenOn = DeviceUsageTracker.isInteractive(applicationContext)
-          delay(if (isScreenOn) 60_000L else 120_000L)
+          delay(if (isScreenOn) 120_000L else 300_000L)
           try {
             if (com.example.location.LiveLocationTracker.isEmulator()) continue
             val latestCfg = dao.getFamilyConfigOnce()
@@ -648,6 +825,7 @@ class KidsGuardBackgroundService : Service() {
         var lastSyncedChildId = -1L
         var lastSyncTimeMs = 0L
         while (isActive) {
+          com.example.util.AppEnergyMeter.recordModuleEvent(com.example.util.AppEnergyMeter.ModuleKind.BACKGROUND_TICK)
           val screenInteractive = DeviceUsageTracker.isInteractive(applicationContext)
           val a11yRunning = KidsGuardAccessibilityService.isAccessibilityEnabled()
           try {
@@ -678,27 +856,22 @@ class KidsGuardBackgroundService : Service() {
           } catch (e: Exception) {
             Log.e(TAG, "Battery sync error: ${e.message}")
           }
-          // Если AccessibilityService активен — он сам ведёт редкий пульс онлайна, поэтому не дублируем сетевые пакеты
-          if (!a11yRunning) {
-            try {
-              com.example.data.cloud.DirectP2pSocketEngine.appContext = applicationContext
-              if (activeChildId > 0) {
-                com.example.data.cloud.DirectP2pSocketEngine.startEngine("CHILD", activeChildId)
-              }
-              com.example.data.cloud.DirectP2pSocketEngine.ensureConnectedAndWake()
-              if (activeChildId > 0) {
-                com.example.data.cloud.RealtimeCloudRelay.publishChildPong(activeChildId)
-              }
-            } catch (_: Exception) {}
-          }
-          delay(
-            when {
-              a11yRunning && screenInteractive -> 120_000L
-              a11yRunning -> 240_000L
-              screenInteractive -> 35_000L
-              else -> 58_000L
+          // Ультра-экономный единый пульс: раз в 2.5 мин при активном экране, раз в 5 мин при выключенном.
+          try {
+            com.example.data.cloud.DirectP2pSocketEngine.appContext = applicationContext
+            if (activeChildId > 0) {
+              com.example.data.cloud.DirectP2pSocketEngine.startEngine("CHILD", activeChildId)
             }
-          )
+            val p2pStatus = com.example.data.cloud.DirectP2pSocketEngine.status.value
+            val isConnectedNow = p2pStatus.isGlobalTcpSocketConnected || p2pStatus.isLanSocketConnected
+            if (!isConnectedNow && com.example.data.cloud.DirectP2pSocketEngine.isChildNetworkAllowedNow()) {
+              com.example.data.cloud.DirectP2pSocketEngine.ensureConnectedAndWake()
+            }
+            if (activeChildId > 0 && isConnectedNow) {
+              com.example.data.cloud.RealtimeCloudRelay.publishChildPong(activeChildId)
+            }
+          } catch (_: Exception) {}
+          delay(if (screenInteractive) 150_000L else 300_000L)
         }
       }
 
@@ -760,6 +933,8 @@ class KidsGuardBackgroundService : Service() {
                         val pkg = payload.trim()
                         if (pkg.isNotBlank()) {
                           com.example.util.BootPrefs.saveBlockedPackage(applicationContext, pkg, isBlocked)
+                          com.example.util.PrivilegedRightsController.applyOsPackageSuspension(applicationContext, pkg, isBlocked)
+                          com.example.receiver.AppBlockGuardReceiver.sendEnforceBroadcast(applicationContext, pkg, isBlocked)
                           KidsGuardAccessibilityService.instance?.setPackageBlockedImmediate(pkg, isBlocked)
                           dao.setAppBlockedByPackageGlobal(pkg, isBlocked)
                           val existing = dao.getAppByPackageOnce(activeChildId, pkg)
@@ -779,14 +954,24 @@ class KidsGuardBackgroundService : Service() {
                             )
                           }
                           cloudSync.uploadChildApps(activeChildId, dao.getAppsForChildOnce(activeChildId))
-                          if (isBlocked && DeviceUsageTracker.resolveCurrentForegroundPackage(applicationContext) == pkg) {
+                          val fgNow = DeviceUsageTracker.resolveCurrentForegroundPackage(applicationContext)
+                          if (isBlocked && fgNow.equals(pkg, ignoreCase = true)) {
+                            KidsGuardAccessibilityService.killBlockedPackageCompletely(applicationContext, pkg)
                             val label = DeviceUsageTracker.getFriendlyAppLabel(applicationContext, pkg)
-                            com.example.ui.screens.ChildLockScreenActivity.launch(
-                              context = applicationContext,
-                              reason = "Программа «$label» заблокирована родителем.\nВведите PIN-код родителя, чтобы открыть программу.",
-                              isDeviceTotalLock = false,
-                              blockedPackageName = pkg
-                            )
+                            val a11yInst = KidsGuardAccessibilityService.instance
+                            if (a11yInst != null) {
+                              a11yInst.enforceAppOrLimitBlockFromService(
+                                reason = "Программа «$label» заблокирована родителем.\nВведите PIN-код родителя, чтобы открыть программу.",
+                                blockedPackage = pkg
+                              )
+                            } else {
+                              com.example.ui.screens.ChildLockScreenActivity.launch(
+                                context = applicationContext,
+                                reason = "Программа «$label» заблокирована родителем.\nВведите PIN-код родителя, чтобы открыть программу.",
+                                isDeviceTotalLock = false,
+                                blockedPackageName = pkg
+                              )
+                            }
                           }
                         }
                       }
@@ -819,6 +1004,7 @@ class KidsGuardBackgroundService : Service() {
                             }
                           }
                           cloudSync.syncContentRulesToCloud(dao.getAllContentRulesOnce())
+                          KidsGuardDnsFilterVpnService.startOrSyncIfPrepared(applicationContext)
                         }
                       }
                       "LIMIT_APP", "SET_APP_LIMIT" -> {
@@ -933,20 +1119,15 @@ class KidsGuardBackgroundService : Service() {
                         dao.updateChildBattery(activeChildId, sessBatt)
                         cloudSync.upsertBatteryLevel(activeChildId, sessBatt)
                         com.example.data.cloud.RealtimeCloudRelay.publishChildPong(activeChildId)
-                        // Мгновенно отправляем 1 стартовый снимок экрана родителю при старте сессии (если экран включён)
-                        if (DeviceUsageTracker.isInteractive(applicationContext)) {
-                          KidsGuardAccessibilityService.instance?.triggerImmediateCaptureNow()
-                        } else {
+                        // При подключении родителя немедленно досылаем свежую статистику приложений и историю сайтов!
+                        serviceScope.launch(Dispatchers.IO) {
+                          DeviceUsageTracker.syncRealUsageStats(applicationContext, activeChildId, force = true)
+                        }
+                        // Pro.93: 0 фоновых снимков экрана при старте сессии родителя (снимки строго по кнопке!)
+                        if (!DeviceUsageTracker.isInteractive(applicationContext)) {
                           cloudSync.updateActiveAppOnly(activeChildId, buildStandbyScreenOffLabel(sessBatt))
                         }
-                        com.example.util.AppEnergyMeter.read(applicationContext)?.let { reading ->
-                          com.example.data.cloud.RealtimeCloudRelay.publishPowerStats(
-                            activeChildId,
-                            reading.appPercent,
-                            reading.mahPerHour,
-                            reading.percentPerHour
-                          )
-                        }
+                        publishLiveDiagnostics(activeChildId)
                         cloudSync.clearRemoteCommand(activeChildId)
                       }
                       "PARENT_SESSION_STOP" -> {
@@ -960,38 +1141,16 @@ class KidsGuardBackgroundService : Service() {
                         dao.updateChildBattery(activeChildId, pingBatt)
                         cloudSync.upsertBatteryLevel(activeChildId, pingBatt)
                         com.example.data.cloud.RealtimeCloudRelay.publishChildPong(activeChildId)
-                        val nowPingMs = System.currentTimeMillis()
-                        val hasInitialSnap = !ScreenShotManager.capturedScreens.value.firstOrNull()?.base64Bitmap.isNullOrBlank()
-                        if (DeviceUsageTracker.isInteractive(applicationContext)) {
-                          // Экономия батареи: при обычном PING делаем снимок только если ещё нет ни одного кадра или идёт Live-эфир
-                          if ((!hasInitialSnap || KidsGuardAccessibilityService.isLiveStreamingActiveNow()) &&
-                              (nowPingMs - lastPingCaptureMs >= 15_000L)) {
-                            lastPingCaptureMs = nowPingMs
-                            KidsGuardAccessibilityService.instance?.triggerImmediateCaptureNow()
-                          }
-                        } else {
+                        // Pro.93: PING НИКОГДА не запускает захват экрана (0% лишнего CPU)!
+                        if (!DeviceUsageTracker.isInteractive(applicationContext)) {
                           cloudSync.updateActiveAppOnly(activeChildId, buildStandbyScreenOffLabel(pingBatt))
                         }
-                        com.example.util.AppEnergyMeter.read(applicationContext)?.let { reading ->
-                          com.example.data.cloud.RealtimeCloudRelay.publishPowerStats(
-                            activeChildId,
-                            reading.appPercent,
-                            reading.mahPerHour,
-                            reading.percentPerHour
-                          )
-                        }
+                        publishLiveDiagnostics(activeChildId)
                         cloudSync.clearRemoteCommand(activeChildId)
                       }
                       "REQUEST_POWER_STATS" -> {
                         com.example.data.cloud.DirectP2pSocketEngine.markParentPresenceActive(activeChildId)
-                        com.example.util.AppEnergyMeter.read(applicationContext)?.let { reading ->
-                          com.example.data.cloud.RealtimeCloudRelay.publishPowerStats(
-                            activeChildId,
-                            reading.appPercent,
-                            reading.mahPerHour,
-                            reading.percentPerHour
-                          )
-                        }
+                        publishLiveDiagnostics(activeChildId)
                         cloudSync.clearRemoteCommand(activeChildId)
                       }
                       "REQUEST_DEBUG_LOGS" -> {
@@ -1048,7 +1207,8 @@ class KidsGuardBackgroundService : Service() {
                         if (cleanPin.length in 4..8) {
                           dao.updateMasterPin(cleanPin)
                           dao.updateChildUninstallPin(cleanPin)
-                          com.example.util.BootPrefs.saveMasterPin(applicationContext, cleanPin)
+                          com.example.util.BootPrefs.saveMasterPin(applicationContext, cleanPin, explicitUserChange = true)
+                          com.example.util.BootPrefs.resetPinFailures(applicationContext)
                         }
                         cloudSync.clearRemoteCommand(activeChildId)
                       }
@@ -1083,11 +1243,14 @@ class KidsGuardBackgroundService : Service() {
                           launch(Dispatchers.Main) {
                             startGpsTracking(requestImmediateFix = true)
                           }
-                          val freshLoc = com.example.location.LiveLocationTracker.awaitHighAccuracyLocation(applicationContext, 4_000L)
+                          val freshLoc = com.example.location.LiveLocationTracker.awaitHighAccuracyLocation(applicationContext, 10_000L)
                             ?: com.example.location.LiveLocationTracker.getBestImmediateLocation(applicationContext)
                           if (freshLoc != null) {
                             onNewLocation(freshLoc, forceUpload = true)
                           }
+                          publishLiveDiagnostics(activeChildId)
+                        } else if (isImmediateGpsRequest) {
+                          publishLiveDiagnostics(activeChildId)
                         }
                         com.example.data.cloud.OfflineStoreAndForwardManager.flushUnsyncedHistoryToParent(applicationContext, activeChildId)
                       }
@@ -1100,12 +1263,25 @@ class KidsGuardBackgroundService : Service() {
                         dao.setChildGpsTrackingEnabled(activeChildId, true)
                         com.example.util.DeviceControlDebugger.logEvent(
                           "РЕЖИМ_GPS",
-                          "Отслеживание GPS ВКЛЮЧЕНО родителем",
+                          "Отслеживание GPS ВКЛЮЧЕНО родителем — включаем системную Location и запрашиваем свежие координаты",
                           "SUCCESS",
                           "CHILD"
                         )
-                        launch(Dispatchers.Main) {
-                          startGpsTracking(requestImmediateFix = true)
+                        com.example.location.SystemLocationController.requestSystemLocationState(
+                          context = applicationContext,
+                          desiredEnabled = true
+                        ) { _, _ ->
+                          serviceScope.launch(Dispatchers.Main) {
+                            startGpsTracking(requestImmediateFix = true)
+                          }
+                          serviceScope.launch(Dispatchers.IO) {
+                            val freshLoc = com.example.location.LiveLocationTracker.awaitHighAccuracyLocation(applicationContext, 10_000L)
+                              ?: com.example.location.LiveLocationTracker.getBestImmediateLocation(applicationContext)
+                            if (freshLoc != null) {
+                              onNewLocation(freshLoc, forceUpload = true)
+                            }
+                            publishLiveDiagnostics(activeChildId)
+                          }
                         }
                       }
                       "GPS_TRACKING_OFF" -> {
@@ -1117,13 +1293,25 @@ class KidsGuardBackgroundService : Service() {
                         dao.setChildGpsTrackingEnabled(activeChildId, false)
                         com.example.util.DeviceControlDebugger.logEvent(
                           "РЕЖИМ_GPS",
-                          "Отслеживание GPS ВЫКЛЮЧЕНО родителем",
+                          "Отслеживание GPS ВЫКЛЮЧЕНО родителем — останавливаем трекер и выключаем системную Location",
                           "WARNING",
                           "CHILD"
                         )
                         launch(Dispatchers.Main) {
                           stopGpsTracking()
                         }
+                        com.example.location.SystemLocationController.requestSystemLocationState(
+                          context = applicationContext,
+                          desiredEnabled = false
+                        ) { _, _ ->
+                          serviceScope.launch(Dispatchers.IO) {
+                            publishLiveDiagnostics(activeChildId)
+                          }
+                        }
+                      }
+                      "SET_DNS_FILTER" -> {
+                        val enabled = payload.trim() != "0" && !payload.trim().equals("false", ignoreCase = true)
+                        KidsGuardDnsFilterVpnService.applyEnabledState(applicationContext, enabled)
                       }
                       "REFRESH_APPS" -> {
                         serviceScope.launch(Dispatchers.IO) {
@@ -1168,11 +1356,10 @@ class KidsGuardBackgroundService : Service() {
                         }
                       }
                       "START_LIVE_STREAM" -> {
-                        KidsGuardAccessibilityService.activateLiveStreamingWindow(90_000L)
+                        // Если AccessibilityService активен, он сам обрабатывает START_LIVE_STREAM без дублей.
                         val accSvc = KidsGuardAccessibilityService.instance
-                        if (accSvc != null) {
-                          accSvc.triggerImmediateCaptureNow()
-                        } else {
+                        if (accSvc == null) {
+                          KidsGuardAccessibilityService.activateLiveStreamingWindow(60_000L)
                           val appLabel = DeviceUsageTracker.resolveCurrentForegroundApp(applicationContext)
                           ScreenShotManager.triggerHardwareScreenCapture(appLabel, false) { item ->
                             serviceScope.launch(Dispatchers.IO) {
@@ -1186,11 +1373,9 @@ class KidsGuardBackgroundService : Service() {
                         }
                       }
                       "TAKE_SCREENSHOT" -> {
-                        // Одиночный снимок экрана НЕ включает 90-секундный цикл видеопотока (экономия батареи!)
+                        // Одиночный снимок экрана строго по кнопке родителя (без включения Live-цикла и без дублей!)
                         val accSvc = KidsGuardAccessibilityService.instance
-                        if (accSvc != null) {
-                          accSvc.triggerImmediateCaptureNow()
-                        } else {
+                        if (accSvc == null) {
                           val appLabel = DeviceUsageTracker.resolveCurrentForegroundApp(applicationContext)
                           ScreenShotManager.triggerHardwareScreenCapture(appLabel, false) { item ->
                             serviceScope.launch(Dispatchers.IO) {
@@ -1204,9 +1389,9 @@ class KidsGuardBackgroundService : Service() {
                         }
                       }
                       "QUERY_ACTIVE_APP" -> {
+                        // Pro.93: Только текстовое имя активного приложения (0 снимков экрана!)
                         val appLabel = DeviceUsageTracker.resolveCurrentForegroundApp(applicationContext)
                         cloudSync.updateActiveAppOnly(activeChildId, appLabel)
-                        KidsGuardAccessibilityService.instance?.triggerImmediateCaptureNow()
                       }
                       "STOP_LIVE_STREAM" -> {
                         KidsGuardAccessibilityService.stopLiveStreamingWindow()
@@ -1266,7 +1451,11 @@ class KidsGuardBackgroundService : Service() {
         fusedClient?.removeLocationUpdates(cb)
       }
       isGpsTrackingStarted = false
-      Log.d(TAG, "GPS tracking stopped (Eco battery-save mode active)")
+      gpsHighAccuracyActive = false
+      if (lastFgsIncludedLocation) {
+        promoteToForeground(includeMediaProjection = lastFgsIncludedMediaProjection)
+      }
+      Log.d(TAG, "GPS tracking stopped & LOCATION FGS type released (0% GPS battery drain)")
     } catch (e: Exception) {
       Log.e(TAG, "stopGpsTracking error: ${e.message}")
     }
@@ -1293,49 +1482,47 @@ class KidsGuardBackgroundService : Service() {
       return
     }
 
-    // КЛЮЧЕВАЯ ЭКОНОМИЯ БАТАРЕИ: непрерывные обновления координат (requestLocationUpdates) включаем
-    // ИСКЛЮЧИТЕЛЬНО пока родитель реально открыл вкладку «Карта» (команда MAP_VIEWING).
-    // Для первого фикса при старте или разового запроса REQUEST_GPS_NOW используем ТОЛЬКО однократный
-    // запрос getCurrentLocation / lastLocation без бесконечного поиска спутников в помещении!
+    // Если сервис стартовал до выдачи разрешения геолокации, обновляем FGS с типом LOCATION,
+    // чтобы Android 11–15 / Xiaomi HyperOS разрешал фоновый GPS!
+    if (!lastFgsIncludedLocation) {
+      promoteToForeground(includeMediaProjection = lastFgsIncludedMediaProjection)
+    }
+
+    // Двухуровневый фоновый GPS:
+    // 1. Родитель открыл «Карту» или запросил GPS → HIGH_ACCURACY (15 с / 10 м) + мгновенный getCurrentLocation.
+    // 2. В пути (включая выключенный экран) → BALANCED_POWER_ACCURACY (2,5 мин / 80 м, <1% батареи/день),
+    //    точки пишутся и в офлайн-историю SQLite, чтобы при подключении к Wi-Fi сразу передать маршрут.
     val parentOnMap = com.example.data.cloud.DirectP2pSocketEngine.isParentMapViewing()
     val hasInitialFix = lastBgLocation != null
-    val shouldRunContinuousUpdates = parentOnMap
-    if (!shouldRunContinuousUpdates && isGpsTrackingStarted) {
-      stopGpsTracking()
-    }
+    val wantHighAccuracy = parentOnMap || requestImmediateFix
+    val needReconfigure = !isGpsTrackingStarted || (gpsHighAccuracyActive != wantHighAccuracy)
 
     try {
       val fc = fusedClient
       if (fc != null) {
         try {
-          fc.lastLocation.addOnSuccessListener { loc ->
-            if (loc != null && !com.example.location.LiveLocationTracker.isEmulatorSyntheticUsLocation(loc.latitude, loc.longitude)) {
-              onNewLocation(loc, forceUpload = requestImmediateFix || !hasInitialFix)
+          if (!hasInitialFix) {
+            fc.lastLocation.addOnSuccessListener { loc ->
+              val ageMs = if (loc != null && loc.time > 0L) (System.currentTimeMillis() - loc.time).coerceAtLeast(0L) else Long.MAX_VALUE
+              if (loc != null && ageMs <= 10 * 60_000L && !com.example.location.LiveLocationTracker.isEmulatorSyntheticUsLocation(loc.latitude, loc.longitude)) {
+                onNewLocation(loc, forceUpload = false)
+              }
             }
           }
           if (requestImmediateFix || parentOnMap || !hasInitialFix) {
-            val priority = if (parentOnMap || requestImmediateFix) {
-              com.google.android.gms.location.Priority.PRIORITY_HIGH_ACCURACY
-            } else {
-              com.google.android.gms.location.Priority.PRIORITY_BALANCED_POWER_ACCURACY
-            }
-            val oneShotReq = com.google.android.gms.location.CurrentLocationRequest.Builder()
-              .setPriority(priority)
-              .setMaxUpdateAgeMillis(20_000L)
-              .setDurationMillis(5_500L)
-              .build()
-            fc.getCurrentLocation(oneShotReq, null)
-              .addOnSuccessListener { loc ->
-                if (loc != null && !com.example.location.LiveLocationTracker.isEmulatorSyntheticUsLocation(loc.latitude, loc.longitude)) {
-                  onNewLocation(loc, forceUpload = true)
-                }
+            serviceScope.launch(Dispatchers.IO) {
+              val fresh = com.example.location.LiveLocationTracker.awaitHighAccuracyLocation(applicationContext, 10_000L)
+              if (fresh != null) {
+                onNewLocation(fresh, forceUpload = true)
               }
+              publishLiveDiagnostics(activeChildId)
+            }
           }
-          if (shouldRunContinuousUpdates && !isGpsTrackingStarted) {
+          if (needReconfigure) {
             fusedCallback?.let { prev -> try { fc.removeLocationUpdates(prev) } catch (_: Exception) {} }
             val cb = object : com.google.android.gms.location.LocationCallback() {
               override fun onLocationResult(result: com.google.android.gms.location.LocationResult) {
-                if (!com.example.data.cloud.DirectP2pSocketEngine.isParentMapViewing()) {
+                if (!com.example.location.LiveLocationTracker.isGpsTrackingAllowed) {
                   stopGpsTracking()
                   return
                 }
@@ -1344,21 +1531,32 @@ class KidsGuardBackgroundService : Service() {
                   .minByOrNull { if (it.accuracy > 0f) it.accuracy else 999f }
                   ?: result.lastLocation
                 if (bestInBatch != null) {
+                  com.example.util.AppEnergyMeter.recordModuleEvent(com.example.util.AppEnergyMeter.ModuleKind.GPS)
                   onNewLocation(bestInBatch)
+                }
+                // Если окно просмотра карты закончилось — мягко переводим на экономичный режим 2,5 мин
+                if (gpsHighAccuracyActive && !com.example.data.cloud.DirectP2pSocketEngine.isParentMapViewing()) {
+                  startGpsTracking(requestImmediateFix = false)
                 }
               }
             }
             fusedCallback = cb
-            val req = com.google.android.gms.location.LocationRequest.Builder(
-              com.google.android.gms.location.Priority.PRIORITY_HIGH_ACCURACY,
-              15_000L
-            )
-              .setMinUpdateIntervalMillis(10_000L)
-              .setMinUpdateDistanceMeters(10f)
+            val intervalMs = if (wantHighAccuracy) 15_000L else 600_000L
+            val minIntervalMs = if (wantHighAccuracy) 10_000L else 300_000L
+            val minDistanceM = if (wantHighAccuracy) 10f else 150f
+            val reqPriority = if (wantHighAccuracy) {
+              com.google.android.gms.location.Priority.PRIORITY_HIGH_ACCURACY
+            } else {
+              com.google.android.gms.location.Priority.PRIORITY_PASSIVE
+            }
+            val req = com.google.android.gms.location.LocationRequest.Builder(reqPriority, intervalMs)
+              .setMinUpdateIntervalMillis(minIntervalMs)
+              .setMinUpdateDistanceMeters(minDistanceM)
               .setWaitForAccurateLocation(false)
               .build()
             fc.requestLocationUpdates(req, cb, android.os.Looper.getMainLooper())
             isGpsTrackingStarted = true
+            gpsHighAccuracyActive = wantHighAccuracy
           }
           return
         } catch (_: Exception) {}
@@ -1367,15 +1565,14 @@ class KidsGuardBackgroundService : Service() {
       // 2. Fallback LocationManager
       val bestImmediate = com.example.location.LiveLocationTracker.getBestImmediateLocation(this)
       bestImmediate?.let { onNewLocation(it, forceUpload = requestImmediateFix || !hasInitialFix) }
-      if (!shouldRunContinuousUpdates) return
       val lm = locationManager ?: return
       val listener = bgLocationListener ?: object : LocationListener {
         override fun onLocationChanged(location: Location) {
-          if (!com.example.location.LiveLocationTracker.isGpsTrackingAllowed ||
-              !com.example.data.cloud.DirectP2pSocketEngine.isParentMapViewing()) {
+          if (!com.example.location.LiveLocationTracker.isGpsTrackingAllowed) {
             stopGpsTracking()
             return
           }
+          com.example.util.AppEnergyMeter.recordModuleEvent(com.example.util.AppEnergyMeter.ModuleKind.GPS)
           onNewLocation(location)
         }
         override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
@@ -1383,22 +1580,32 @@ class KidsGuardBackgroundService : Service() {
         override fun onProviderDisabled(provider: String) {}
       }.also { bgLocationListener = it }
 
-      if (!isGpsTrackingStarted) {
+      if (needReconfigure) {
         try { lm.removeUpdates(listener) } catch (_: Exception) {}
-        val bgProviders = listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER)
+        val minTimeMs = if (wantHighAccuracy) 15_000L else 600_000L
+        val minDistM = if (wantHighAccuracy) 10f else 150f
+        val bgProviders = if (wantHighAccuracy) {
+          listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER)
+        } else {
+          listOf(LocationManager.PASSIVE_PROVIDER)
+        }
         for (provider in bgProviders) {
           try {
             if (lm.allProviders.contains(provider)) {
-              lm.requestLocationUpdates(provider, 15_000L, 10f, listener, android.os.Looper.getMainLooper())
+              lm.requestLocationUpdates(provider, minTimeMs, minDistM, listener, android.os.Looper.getMainLooper())
             }
           } catch (_: Exception) {}
         }
         isGpsTrackingStarted = true
+        gpsHighAccuracyActive = wantHighAccuracy
       }
     } catch (e: Exception) {
       Log.e(TAG, "startGpsTracking error: ${e.message}")
     }
   }
+
+  @Volatile
+  private var gpsHighAccuracyActive: Boolean = false
 
   @Volatile
   private var lastBgLocation: Location? = null
@@ -1417,15 +1624,24 @@ class KidsGuardBackgroundService : Service() {
     }
     val prev = lastBgLocation
     if (prev != null) {
-      // Never allow a coarse cell-tower location (>150m error) to overwrite a fine GPS/Wi-Fi fix (<=65m) within 15 minutes
-      if (loc.accuracy > 150f && prev.accuracy in 0.1f..65f && (nowMs - lastLocationUploadTimeMs) < 15 * 60_000L) {
+      if (!com.example.location.LiveLocationTracker.shouldAcceptLocationUpdate(
+          candidateLat = loc.latitude,
+          candidateLng = loc.longitude,
+          candidateAccuracyMeters = loc.accuracy,
+          candidateTimeMs = nowMs,
+          prevLat = prev.latitude,
+          prevLng = prev.longitude,
+          prevAccuracyMeters = prev.accuracy,
+          prevTimeMs = lastLocationUploadTimeMs,
+          forceUpload = forceUpload
+        )) {
         return
       }
       if (!forceUpload) {
-        if ((loc.time - prev.time) < 60_000L && loc.accuracy > prev.accuracy + 35f) {
+        val movedMeters = try { loc.distanceTo(prev) } catch (_: Exception) { 100f }
+        if ((loc.time - prev.time) < 60_000L && loc.accuracy > prev.accuracy + 35f && movedMeters < 300f) {
           return
         }
-        val movedMeters = try { loc.distanceTo(prev) } catch (_: Exception) { 100f }
         val isMuchMoreAccurate = loc.accuracy > 0f && prev.accuracy > 0f && (prev.accuracy - loc.accuracy) >= 25f
         val heartbeatIntervalMs = if (com.example.data.cloud.DirectP2pSocketEngine.isParentMapViewing()) 20_000L else 120_000L
         if (movedMeters < 15f && !isMuchMoreAccurate && (nowMs - lastLocationUploadTimeMs) < heartbeatIntervalMs) {
@@ -1435,6 +1651,10 @@ class KidsGuardBackgroundService : Service() {
     }
     lastBgLocation = loc
     lastLocationUploadTimeMs = nowMs
+    com.example.location.LiveLocationTracker.lastFixProvider = loc.provider ?: "fused"
+    com.example.location.LiveLocationTracker.lastFixAccuracyMeters = loc.accuracy
+    com.example.location.LiveLocationTracker.lastFixReceivedAtMs = nowMs
+    com.example.location.LiveLocationTracker.lastFixAttemptError = ""
 
     serviceScope.launch(Dispatchers.IO) {
       try {
@@ -1461,11 +1681,76 @@ class KidsGuardBackgroundService : Service() {
           accuracyMeters = if (loc.accuracy > 0f) loc.accuracy else 10f
         )
         cloudSync.updateLocation(childId, loc.latitude, loc.longitude, address)
+        publishLiveDiagnostics(childId)
         Log.d(TAG, "Real Child Location synced: ${loc.latitude}, ${loc.longitude} ($address)")
       } catch (e: Exception) {
         Log.e(TAG, "onNewLocation error: ${e.message}")
       }
     }
+  }
+
+  private suspend fun publishLiveDiagnostics(childId: Long) {
+    try {
+      val powerReading = com.example.util.AppEnergyMeter.read(applicationContext)
+      val cpu1m = com.example.util.AppEnergyMeter.measureProcessCpuPercent1m()
+      val fineGranted = androidx.core.content.ContextCompat.checkSelfPermission(
+        applicationContext,
+        android.Manifest.permission.ACCESS_FINE_LOCATION
+      ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+      val coarseGranted = androidx.core.content.ContextCompat.checkSelfPermission(
+        applicationContext,
+        android.Manifest.permission.ACCESS_COARSE_LOCATION
+      ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+      val bgGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        androidx.core.content.ContextCompat.checkSelfPermission(
+          applicationContext,
+          android.Manifest.permission.ACCESS_BACKGROUND_LOCATION
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+      } else true
+      val lm = applicationContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+      val sysLocationOn = try {
+        if (lm == null) false
+        else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) lm.isLocationEnabled
+        else lm.isProviderEnabled(LocationManager.GPS_PROVIDER) || lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
+      } catch (_: Exception) { true }
+      val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+      val batteryUnrestricted = try {
+        pm?.isIgnoringBatteryOptimizations(applicationContext.packageName) ?: true
+      } catch (_: Exception) { true }
+      val nowMs = System.currentTimeMillis()
+      val lastFixMs = com.example.location.LiveLocationTracker.lastFixReceivedAtMs
+      val fixAgeSec = if (lastFixMs > 0L) ((nowMs - lastFixMs).coerceAtLeast(0L) / 1000L).toInt() else -1
+      val provider = com.example.location.LiveLocationTracker.lastFixProvider
+      val accuracyM = com.example.location.LiveLocationTracker.lastFixAccuracyMeters.toInt().coerceAtLeast(0)
+      val timedOut = com.example.location.LiveLocationTracker.lastFixAttemptError == "FIX_TIMEOUT"
+      val diag = com.example.location.LiveLocationTracker.classifyGpsDiagStatus(
+        gpsEnabledByParent = com.example.location.LiveLocationTracker.isGpsTrackingAllowed,
+        hasFineOrCoarsePermission = fineGranted || coarseGranted,
+        hasBackgroundPermission = bgGranted,
+        isSystemLocationEnabled = sysLocationOn,
+        isBatteryUnrestricted = batteryUnrestricted,
+        isNetworkAllowed = com.example.data.cloud.DirectP2pSocketEngine.isChildNetworkAllowedNow(),
+        lastFixAgeSec = fixAgeSec,
+        provider = provider,
+        accuracyMeters = accuracyM,
+        lastAttemptTimedOut = timedOut,
+        pendingSystemLocationToggle = com.example.location.SystemLocationController.getPendingState(applicationContext)
+      )
+      com.example.data.cloud.RealtimeCloudRelay.publishPowerStats(
+        childId = childId,
+        appPercent = powerReading?.appPercent ?: -1,
+        mahPerHour = powerReading?.mahPerHour ?: 0f,
+        percentPerHour = powerReading?.percentPerHour ?: 0f,
+        cpuPercent1m = cpu1m,
+        gpsStatusCode = diag.code,
+        gpsStatusLabel = diag.label,
+        gpsProvider = provider,
+        gpsAccuracyMeters = accuracyM,
+        gpsFixAgeSec = fixAgeSec,
+        networkType = com.example.data.cloud.DirectP2pSocketEngine.getActiveNetworkTypeLabel(),
+        dnsVpnActive = KidsGuardDnsFilterVpnService.isRunning
+      )
+    } catch (_: Exception) {}
   }
 
   private fun readBatteryLevel(): Int {
@@ -1573,7 +1858,8 @@ class KidsGuardBackgroundService : Service() {
     @Volatile
     var isRunning = false
 
-    fun start(context: Context, childId: Long = 0L, enableProjectionFgs: Boolean = false) {      try {
+    fun start(context: Context, childId: Long = 0L, enableProjectionFgs: Boolean = false): Boolean {
+      return try {
         val intent = Intent(context, KidsGuardBackgroundService::class.java).apply {
           putExtra("CHILD_ID", childId)
           putExtra("ENABLE_PROJECTION_FGS", enableProjectionFgs)
@@ -1583,8 +1869,10 @@ class KidsGuardBackgroundService : Service() {
         } else {
           context.startService(intent)
         }
+        true
       } catch (e: Exception) {
         Log.e(TAG, "Failed starting KidsGuardBackgroundService: ${e.message}")
+        false
       }
     }
 

@@ -99,16 +99,18 @@ class ChildLockScreenActivity : ComponentActivity() {
         if (isTotalLock) {
           DeviceTotalLockManager.releaseTotalLock(applicationContext)
         } else if (!blockedPkg.isNullOrBlank()) {
-          // После ввода PIN-кода родителя открываем запрошенную программу
-          com.example.service.KidsGuardAccessibilityService.instance?.grantTemporaryPinUnlockForPackage(blockedPkg)
-          try {
-            val launchIntent = packageManager.getLaunchIntentForPackage(blockedPkg)?.apply {
-              addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-            }
-            if (launchIntent != null) {
-              startActivity(launchIntent)
-            }
-          } catch (_: Exception) {}
+          // После ввода PIN-кода родителя открываем запрошенную программу (или активируем пропуск Настроек)
+          com.example.service.KidsGuardAccessibilityService.grantTemporaryPinUnlock(blockedPkg)
+          if (blockedPkg != com.example.service.KidsGuardAccessibilityService.SETTINGS_GUARD_PACKAGE_TOKEN) {
+            try {
+              val launchIntent = packageManager.getLaunchIntentForPackage(blockedPkg)?.apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+              }
+              if (launchIntent != null) {
+                startActivity(launchIntent)
+              }
+            } catch (_: Exception) {}
+          }
         }
         finishAndRemoveTask()
       }

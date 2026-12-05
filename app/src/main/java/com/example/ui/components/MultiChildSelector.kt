@@ -417,7 +417,7 @@ fun EditChildProfileDialog(
             pairingCodeInput = if (digits.length > 3) "${digits.take(3)}-${digits.substring(3)}" else digits
           },
           label = { Text("6-значный код подключения (XXX-XXX)") },
-          placeholder = { Text("Например: 102-702") },
+          placeholder = { Text("Например: 101-701") },
           singleLine = true,
           modifier = Modifier.fillMaxWidth().testTag("edit_child_code_input")
         )
@@ -608,7 +608,7 @@ fun AddChildDialog(
               pairingCodeInput = if (digits.length > 3) "${digits.take(3)}-${digits.substring(3)}" else digits
             },
             label = { Text("6-значный код привязки ребенка") },
-            placeholder = { Text("Например: 102-702") },
+            placeholder = { Text("Например: 101-701") },
             modifier = Modifier
               .fillMaxWidth()
               .testTag("second_parent_code_input"),

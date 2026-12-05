@@ -467,16 +467,11 @@ class ParentControlViewModel(application: Application) : AndroidViewModel(applic
       }
     }
 
-    // Лёгкий heartbeat родителя: без спама. PING раз в 30 с — только чтобы держать
-    // статус «Онлайн» точным во время активной сессии (сессия задаётся
-    // PARENT_SESSION_START/STOP). Тяжёлый REQUEST_POWER_STATS сюда НЕ входит.
+    // Pro.93: Лёгкий heartbeat родителя строго раз в 60 секунд (без фоновых снимков экрана).
     viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
       while (true) {
         com.example.util.DeviceUsageTracker.ensureDailyMidnightReset(getApplication())
         if (_deviceRole.value == AppRole.PARENT) {
-          // PING — это keepalive статуса «Онлайн»: он обязан идти всегда, иначе
-          // ребёнок становится «Оффлайн». Это лёгкий 2-байтовый пакет, не источник
-          // расхода батареи (его блокировка и ломала связь).
           val targetChildId = activeChild.value?.id ?: allChildren.value.firstOrNull()?.id ?: 0L
           if (targetChildId > 0L) {
             repository.sendRemoteCloudCommand(targetChildId, "PING", "1")
@@ -485,34 +480,17 @@ class ParentControlViewModel(application: Application) : AndroidViewModel(applic
               repository.sendRemoteCloudCommand(targetChildId, "MAP_VIEWING", "1")
             }
           }
-          kotlinx.coroutines.delay(8_000L)
+          kotlinx.coroutines.delay(PARENT_HEARTBEAT_PING_INTERVAL_MS)
           continue
         }
-        if (_deviceRole.value == AppRole.CHILD && !com.example.location.LiveLocationTracker.isEmulator()) {
-          val cfg = familyConfig.value ?: repository.getFamilyConfigOnce()
-          val childId = when {
-            cfg != null && cfg.thisDeviceChildId > 0L -> cfg.thisDeviceChildId
-            cfg != null && cfg.currentActiveChildId > 0L -> cfg.currentActiveChildId
-            activeChild.value != null && activeChild.value!!.id > 0L -> activeChild.value!!.id
-            else -> 0L
+        if (_deviceRole.value == AppRole.CHILD) {
+          // Pro.92: Всей фоновой связью, батареей и GPS на телефоне ребёнка управляет единый KidsGuardBackgroundService!
+          // Не дублируем GPS-запросы и пробуждения ЦП из ViewModel.
+          if (!com.example.location.LiveLocationTracker.isGpsTrackingAllowed) {
+            locationTracker.stopLocationUpdates()
           }
-          if (childId > 0L) {
-            val batt = locationTracker.readRealDeviceBattery()
-            if (com.example.data.cloud.DirectP2pSocketEngine.isParentActivelyConnected()) {
-              repository.updateChildBattery(childId, batt)
-            }
-            val gpsEnabled = activeChild.value?.gpsTrackingEnabled ?: com.example.location.LiveLocationTracker.isGpsTrackingAllowed
-            com.example.location.LiveLocationTracker.setGpsTrackingAllowed(gpsEnabled)
-            if (gpsEnabled && com.example.data.cloud.DirectP2pSocketEngine.isParentActivelyConnected()) {
-              val loc = com.example.location.LiveLocationTracker.getBestImmediateLocation(getApplication())
-              if (loc != null && !com.example.location.LiveLocationTracker.isEmulatorSyntheticUsLocation(loc.latitude, loc.longitude)) {
-                val addr = com.example.location.LiveLocationTracker.reverseGeocodeExact(getApplication(), loc.latitude, loc.longitude)
-                repository.updateChildLocation(childId, loc.latitude, loc.longitude, addr)
-              }
-            } else if (!gpsEnabled) {
-              locationTracker.stopLocationUpdates()
-            }
-          }
+          kotlinx.coroutines.delay(180_000L)
+          continue
         }
         kotlinx.coroutines.delay(60_000L)
       }
@@ -534,9 +512,12 @@ class ParentControlViewModel(application: Application) : AndroidViewModel(applic
         Pair(config, child)
       }.collect { (config, child) ->
         config?.let {
-          if (it.parentMasterPin.length in 4..8) {
-            com.example.util.BootPrefs.saveMasterPin(getApplication(), it.parentMasterPin)
-          }
+          val resolvedMasterPin = com.example.util.BootPrefs.resolveAuthoritativePin(
+            roomMasterPin = it.parentMasterPin,
+            roomUninstallPin = it.childUninstallPin,
+            bootPrefsPin = com.example.util.BootPrefs.getMasterPin(getApplication())
+          )
+          com.example.util.BootPrefs.saveMasterPin(getApplication(), resolvedMasterPin, explicitUserChange = false)
           if (_selectedChildId.value == null && it.currentActiveChildId > 0) {
             _selectedChildId.value = it.currentActiveChildId
           }
@@ -560,11 +541,12 @@ class ParentControlViewModel(application: Application) : AndroidViewModel(applic
             else -> AppRole.UNCONFIGURED
           }
           _deviceRole.value = role
-          val gpsAllowed = child?.gpsTrackingEnabled ?: true
+          val gpsAllowed = child?.gpsTrackingEnabled == true
           com.example.location.LiveLocationTracker.setGpsTrackingAllowed(gpsAllowed)
-          if ((role == AppRole.CHILD || permanentChild) && !com.example.location.LiveLocationTracker.isEmulator() && gpsAllowed) {
+          val bgServiceOwnsGps = com.example.service.KidsGuardBackgroundService.isRunning
+          if ((role == AppRole.CHILD || permanentChild) && !com.example.location.LiveLocationTracker.isEmulator() && gpsAllowed && !bgServiceOwnsGps) {
             locationTracker.startRealLocationUpdates()
-          } else if (!permanentChild) {
+          } else {
             locationTracker.stopLocationUpdates()
           }
         }
@@ -648,8 +630,12 @@ class ParentControlViewModel(application: Application) : AndroidViewModel(applic
   fun verifyPin(pin: String): Boolean {
     val cleanInput = pin.trim()
     val bootPin = com.example.util.BootPrefs.getMasterPin(getApplication())
-    val masterPin = familyConfig.value?.parentMasterPin?.takeIf { it.isNotBlank() } ?: bootPin
-    val uninstallPin = familyConfig.value?.childUninstallPin?.takeIf { it.isNotBlank() } ?: masterPin
+    val masterPin = com.example.util.BootPrefs.resolveAuthoritativePin(
+      roomMasterPin = familyConfig.value?.parentMasterPin,
+      roomUninstallPin = familyConfig.value?.childUninstallPin,
+      bootPrefsPin = bootPin
+    )
+    val uninstallPin = familyConfig.value?.childUninstallPin?.takeIf { it.isNotBlank() && it != com.example.util.BootPrefs.DEFAULT_PIN } ?: masterPin
     return if (cleanInput.length in 4..8 && (cleanInput == masterPin || cleanInput == uninstallPin)) {
       _isPinDialogVisible.value = false
       if (_isPermanentChildPhone.value) {
@@ -1387,5 +1373,10 @@ class ParentControlViewModel(application: Application) : AndroidViewModel(applic
   fun clearToast() { _uiToast.value = null }
   private fun showToast(msg: String, isError: Boolean = false) {
     _uiToast.value = UiToastMessage(msg, isError)
+  }
+
+  companion object {
+    // Pro.93: Редкий heartbeat PING родителя (раз в 60 с, согласован с PARENT_PRESENCE_TIMEOUT_MS = 160 с)
+    internal const val PARENT_HEARTBEAT_PING_INTERVAL_MS = 60_000L
   }
 }

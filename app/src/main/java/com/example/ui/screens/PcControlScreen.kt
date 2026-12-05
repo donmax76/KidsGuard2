@@ -39,6 +39,7 @@ import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Chat
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.ExpandLess
@@ -165,6 +166,16 @@ private fun formatDurationRu(totalSeconds: Long): String {
     minutes > 0L -> "${minutes} мин ${remSec} сек"
     else -> "${remSec} сек"
   }
+}
+
+private val PC_BROWSER_PROCS = setOf(
+  "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe",
+  "opera.exe", "vivaldi.exe", "browser.exe", "yandex.exe", "waterfox.exe"
+)
+
+private fun isPcBrowserProcess(proc: String): Boolean {
+  val norm = proc.trim().substringAfterLast('\\').substringAfterLast('/').lowercase()
+  return norm in PC_BROWSER_PROCS
 }
 
 private fun cleanPcWindowTitle(rawTitle: String): String {
@@ -1439,6 +1450,7 @@ fun PcControlScreen(
           } else {
             pcState.activeWindows.forEach { win ->
               val cleanedTitle = cleanPcWindowTitle(win.title).ifBlank { "Рабочий стол Windows" }
+              val isBrowserWin = isPcBrowserProcess(win.proc)
               Column(
                 modifier = Modifier
                   .fillMaxWidth()
@@ -1448,7 +1460,7 @@ fun PcControlScreen(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
               ) {
                 Text(
-                  text = "🎬 «$cleanedTitle»",
+                  text = if (isBrowserWin) "🌐 «$cleanedTitle»" else "🎬 «$cleanedTitle»",
                   color = Color.White,
                   fontSize = 14.sp,
                   fontWeight = FontWeight.ExtraBold
@@ -1471,29 +1483,91 @@ fun PcControlScreen(
                     colors = ButtonDefaults.buttonColors(containerColor = CyanLight, contentColor = Color.Black),
                     shape = RoundedCornerShape(10.dp),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                    modifier = Modifier.weight(1.4f)
+                    modifier = Modifier.weight(1.2f)
                   ) {
-                    Icon(Icons.Default.Visibility, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Icon(Icons.Default.Visibility, contentDescription = null, modifier = Modifier.size(15.dp))
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("Посмотреть у себя", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    Text("Смотреть", fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1)
                   }
                   OutlinedButton(
                     onClick = {
-                      val ruleName = win.proc.substringBeforeLast(".").replaceFirstChar { it.uppercase() }
-                      PcBlockerClient.addEntry(
-                        name = ruleName,
-                        domains = emptyList(),
-                        programs = listOf(win.proc)
-                      )
+                      PcBlockerClient.blockProgramNow(win.proc)
+                      Toast.makeText(
+                        context,
+                        "🔒 Программа ${win.proc} мгновенно закрыта и заблокирована",
+                        Toast.LENGTH_SHORT
+                      ).show()
                     },
                     border = BorderStroke(1.dp, RoseLock),
                     shape = RoundedCornerShape(10.dp),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(1.3f)
                   ) {
                     Icon(Icons.Default.Block, contentDescription = null, tint = RoseLock, modifier = Modifier.size(15.dp))
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("В блок", color = RoseLock, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    Text("Блок. программу", color = RoseLock, fontWeight = FontWeight.Bold, fontSize = 11.sp, maxLines = 1)
+                  }
+                }
+                if (isBrowserWin) {
+                  Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                  ) {
+                    OutlinedButton(
+                      onClick = {
+                        PcBlockerClient.closeBrowserTab(proc = win.proc, title = win.title)
+                        Toast.makeText(
+                          context,
+                          "✕ Отправлена команда закрыть вкладку в ${win.proc}",
+                          Toast.LENGTH_SHORT
+                        ).show()
+                      },
+                      border = BorderStroke(1.dp, AmberWarning),
+                      shape = RoundedCornerShape(10.dp),
+                      contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                      modifier = Modifier.weight(1f)
+                    ) {
+                      Icon(Icons.Default.Close, contentDescription = null, tint = AmberWarning, modifier = Modifier.size(15.dp))
+                      Spacer(modifier = Modifier.width(4.dp))
+                      Text("Закрыть вкладку", color = AmberWarning, fontWeight = FontWeight.Bold, fontSize = 11.sp, maxLines = 1)
+                    }
+                    Button(
+                      onClick = {
+                        PcBlockerClient.blockBrowserTab(title = win.title, proc = win.proc)
+                        Toast.makeText(
+                          context,
+                          "🚫 Вкладка закрывается и заблокирована навсегда",
+                          Toast.LENGTH_SHORT
+                        ).show()
+                      },
+                      colors = ButtonDefaults.buttonColors(containerColor = RoseLock, contentColor = Color.White),
+                      shape = RoundedCornerShape(10.dp),
+                      contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                      modifier = Modifier.weight(1f)
+                    ) {
+                      Icon(Icons.Default.Block, contentDescription = null, modifier = Modifier.size(15.dp))
+                      Spacer(modifier = Modifier.width(4.dp))
+                      Text("Заблок. навсегда", fontWeight = FontWeight.Bold, fontSize = 11.sp, maxLines = 1)
+                    }
+                  }
+                } else {
+                  OutlinedButton(
+                    onClick = {
+                      PcBlockerClient.killProgramNow(win.proc)
+                      Toast.makeText(
+                        context,
+                        "✕ Закрываем ${win.proc} прямо сейчас",
+                        Toast.LENGTH_SHORT
+                      ).show()
+                    },
+                    border = BorderStroke(1.dp, AmberWarning.copy(alpha = 0.8f)),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier.fillMaxWidth()
+                  ) {
+                    Icon(Icons.Default.Close, contentDescription = null, tint = AmberWarning, modifier = Modifier.size(15.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Закрыть окно сейчас (разово)", color = AmberWarning, fontWeight = FontWeight.Bold, fontSize = 11.sp, maxLines = 1)
                   }
                 }
               }
@@ -2402,12 +2476,12 @@ fun PcControlScreen(
                   }
                   TextButton(
                     onClick = {
-                      val ruleName = procItem.label.substringBeforeLast(".").replaceFirstChar { it.uppercase() }
-                      PcBlockerClient.addEntry(
-                        name = ruleName,
-                        domains = emptyList(),
-                        programs = listOf(procItem.label)
-                      )
+                      PcBlockerClient.blockProgramNow(procItem.label)
+                      Toast.makeText(
+                        context,
+                        "🔒 Программа ${procItem.label} закрыта и заблокирована",
+                        Toast.LENGTH_SHORT
+                      ).show()
                     },
                     modifier = Modifier.height(36.dp)
                   ) {
@@ -2432,9 +2506,14 @@ fun PcControlScreen(
                 Row(
                   modifier = Modifier
                     .fillMaxWidth()
-                    .height(56.dp)
+                    .height(58.dp)
                     .clip(RoundedCornerShape(10.dp))
                     .background(Slate950)
+                    .clickable {
+                      PcBlockerClient.requestPcScreenshot()
+                      dismissedWhileLandscape = false
+                      showFullPcScreenDialog = true
+                    }
                     .padding(horizontal = 10.dp),
                   horizontalArrangement = Arrangement.SpaceBetween,
                   verticalAlignment = Alignment.CenterVertically
@@ -2465,17 +2544,36 @@ fun PcControlScreen(
                       overflow = TextOverflow.Ellipsis
                     )
                   }
-                  TextButton(
-                    onClick = {
-                      PcBlockerClient.requestPcScreenshot()
-                      dismissedWhileLandscape = false
-                      showFullPcScreenDialog = true
-                    },
-                    modifier = Modifier.height(36.dp)
+                  Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
                   ) {
-                    Icon(Icons.Default.Visibility, contentDescription = null, tint = CyanLight, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("Экран ПК", color = CyanLight, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                    IconButton(
+                      onClick = {
+                        PcBlockerClient.closeBrowserTab(title = titleItem.label)
+                        Toast.makeText(context, "✕ Закрываем вкладку на ПК…", Toast.LENGTH_SHORT).show()
+                      },
+                      modifier = Modifier.size(34.dp)
+                    ) {
+                      Icon(
+                        Icons.Default.Close,
+                        contentDescription = "Закрыть вкладку",
+                        tint = AmberWarning,
+                        modifier = Modifier.size(16.dp)
+                      )
+                    }
+                    TextButton(
+                      onClick = {
+                        PcBlockerClient.blockBrowserTab(title = titleItem.label)
+                        Toast.makeText(context, "🚫 Сайт/вкладка закрывается и заблокирована", Toast.LENGTH_SHORT).show()
+                      },
+                      contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                      modifier = Modifier.height(34.dp)
+                    ) {
+                      Icon(Icons.Default.Block, contentDescription = null, tint = RoseLock, modifier = Modifier.size(14.dp))
+                      Spacer(modifier = Modifier.width(3.dp))
+                      Text("Блок", color = RoseLock, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                    }
                   }
                 }
               }
@@ -2935,8 +3033,8 @@ fun PcControlScreen(
   if (showAddRuleDialog) {
     AddPcRuleDialog(
       onDismiss = { showAddRuleDialog = false },
-      onAdd = { name, domains, programs, ips ->
-        PcBlockerClient.addEntry(name, domains, programs, ips)
+      onAdd = { name, domains, programs, ips, keywords ->
+        PcBlockerClient.addEntry(name, domains, programs, ips, keywords)
         showAddRuleDialog = false
       }
     )
@@ -3032,7 +3130,10 @@ private fun PcEntryCard(
               fontWeight = FontWeight.SemiBold
             )
             Text(
-              text = "доменов: ${entry.domainsCount} · программ: ${entry.programsCount} · IP: ${entry.ipsCount}",
+              text = buildString {
+                append("доменов: ${entry.domainsCount} · программ: ${entry.programsCount} · IP: ${entry.ipsCount}")
+                if (entry.keywordsCount > 0) append(" · вкладок: ${entry.keywordsCount}")
+              },
               color = Slate400,
               fontSize = 10.sp
             )
@@ -3183,11 +3284,12 @@ private fun PcEntryCard(
 @Composable
 private fun AddPcRuleDialog(
   onDismiss: () -> Unit,
-  onAdd: (name: String, domains: List<String>, programs: List<String>, ips: List<String>) -> Unit
+  onAdd: (name: String, domains: List<String>, programs: List<String>, ips: List<String>, keywords: List<String>) -> Unit
 ) {
   var name by remember { mutableStateOf("") }
   var domainsText by remember { mutableStateOf("") }
   var programsText by remember { mutableStateOf("") }
+  var keywordsText by remember { mutableStateOf("") }
   var ipsText by remember { mutableStateOf("") }
 
   val textFieldColors = OutlinedTextFieldDefaults.colors(
@@ -3210,7 +3312,7 @@ private fun AddPcRuleDialog(
         OutlinedTextField(
           value = name,
           onValueChange = { name = it },
-          label = { Text("Название (напр. Roblox или Steam)") },
+          label = { Text("Название (напр. Chrome, Roblox, Steam)") },
           singleLine = true,
           colors = textFieldColors,
           modifier = Modifier
@@ -3221,7 +3323,7 @@ private fun AddPcRuleDialog(
           value = domainsText,
           onValueChange = { domainsText = it },
           label = { Text("Домены (через пробел или запятую)") },
-          placeholder = { Text("roblox.com, steampowered.com") },
+          placeholder = { Text("youtube.com, roblox.com") },
           colors = textFieldColors,
           modifier = Modifier
             .fillMaxWidth()
@@ -3230,12 +3332,20 @@ private fun AddPcRuleDialog(
         OutlinedTextField(
           value = programsText,
           onValueChange = { programsText = it },
-          label = { Text("Программы .exe (через запятую)") },
-          placeholder = { Text("RobloxPlayerBeta.exe, steam.exe") },
+          label = { Text("Программы (chrome.exe или просто Chrome)") },
+          placeholder = { Text("chrome.exe, RobloxPlayerBeta.exe, steam.exe") },
           colors = textFieldColors,
           modifier = Modifier
             .fillMaxWidth()
             .testTag("pc_add_rule_programs_input")
+        )
+        OutlinedTextField(
+          value = keywordsText,
+          onValueChange = { keywordsText = it },
+          label = { Text("Слова в заголовке вкладки (автозакрытие)") },
+          placeholder = { Text("мультфильмы, minecraft, сериал") },
+          colors = textFieldColors,
+          modifier = Modifier.fillMaxWidth()
         )
         OutlinedTextField(
           value = ipsText,
@@ -3251,9 +3361,10 @@ private fun AddPcRuleDialog(
         onClick = {
           val doms = domainsText.split(",", ";", " ", "\n").map { it.trim() }.filter { it.isNotBlank() }
           val progs = programsText.split(",", ";", "\n").map { it.trim() }.filter { it.isNotBlank() }
+          val kws = keywordsText.split(",", ";", "\n").map { it.trim() }.filter { it.length >= 3 }
           val ips = ipsText.split(",", ";", " ", "\n").map { it.trim() }.filter { it.isNotBlank() }
-          if (name.isNotBlank() && (doms.isNotEmpty() || progs.isNotEmpty() || ips.isNotEmpty())) {
-            onAdd(name.trim(), doms, progs, ips)
+          if (name.isNotBlank() && (doms.isNotEmpty() || progs.isNotEmpty() || ips.isNotEmpty() || kws.isNotEmpty())) {
+            onAdd(name.trim(), doms, progs, ips, kws)
           }
         },
         colors = ButtonDefaults.buttonColors(containerColor = CyanLight, contentColor = Color.Black),

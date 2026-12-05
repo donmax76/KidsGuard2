@@ -57,8 +57,126 @@ object RealtimeCloudRelay {
   // CHILD_STATE/CHILD_PATCH, чтобы старый пакет не откатывал только что нажатую кнопку.
   private val lockToggleGraceUntilMs = ConcurrentHashMap<Long, Long>()
   private val authoritativeCoreVersionMap = ConcurrentHashMap<Long, String>()
-  // Монотонная отметка времени последнего свежего пакета телеметрии от ребёнка (защита от 75% -> 78% -> 75%)
+  // Монотонная отметка времени последнего свежего пакета телеметрии от ребёнка (защита от 81% -> 9% со старых retained-брокеров)
   private val lastChildTelemetryTsByChild = ConcurrentHashMap<Long, Long>()
+  private const val TELEMETRY_TS_PREFS = "kidsguard_telemetry_ts_prefs"
+
+  private fun getPersistedNewestTelemetryTs(childId: Long): Long {
+    if (childId <= 0L) return 0L
+    val mem = lastChildTelemetryTsByChild[childId] ?: 0L
+    if (mem > 0L) return mem
+    val ctx = DirectP2pSocketEngine.appContext ?: return 0L
+    return try {
+      val saved = ctx.getSharedPreferences(TELEMETRY_TS_PREFS, android.content.Context.MODE_PRIVATE)
+        .getLong("ts_$childId", 0L)
+      if (saved > 0L) lastChildTelemetryTsByChild[childId] = saved
+      saved
+    } catch (_: Exception) {
+      0L
+    }
+  }
+
+  private fun recordNewestTelemetryTs(childId: Long, pktTs: Long) {
+    if (childId <= 0L || pktTs <= 0L) return
+    val now = System.currentTimeMillis()
+    // Отсекаем заведомо сбитые часы из далёкого будущего (+12ч), чтобы они не заблокировали будущие пакеты
+    if (pktTs > now + 12L * 3600_000L) return
+    val canonId = try { resolveCanonicalChildId(childId) } catch (_: Exception) { childId }
+    val ctx = DirectP2pSocketEngine.appContext
+    val prefs = try {
+      ctx?.getSharedPreferences(TELEMETRY_TS_PREFS, android.content.Context.MODE_PRIVATE)
+    } catch (_: Exception) { null }
+    val editor = prefs?.edit()
+    var changed = false
+    for (tid in linkedSetOf(childId, canonId)) {
+      if (tid <= 0L) continue
+      val prev = getPersistedNewestTelemetryTs(tid)
+      if (pktTs > prev) {
+        lastChildTelemetryTsByChild[tid] = pktTs
+        editor?.putLong("ts_$tid", pktTs)
+        changed = true
+      }
+    }
+    if (changed) {
+      try { editor?.apply() } catch (_: Exception) {}
+    }
+  }
+
+  private fun clearPersistedTelemetryTs(childId: Long) {
+    if (childId <= 0L) return
+    lastChildTelemetryTsByChild.remove(childId)
+    try {
+      DirectP2pSocketEngine.appContext
+        ?.getSharedPreferences(TELEMETRY_TS_PREFS, android.content.Context.MODE_PRIVATE)
+        ?.edit()
+        ?.remove("ts_$childId")
+        ?.apply()
+    } catch (_: Exception) {}
+  }
+
+  /**
+   * Возвращает true, если входящий пакет телеметрии от ребёнка СТАРШЕ уже принятого
+   * (например, архивный retained-пакет 9% со второго брокера при свежих 81% в памяти/БД).
+   * Работает БЕЗ 2-минутного окна и переживает перезапуск приложения родителя!
+   */
+  private fun isStaleTelemetryPacket(
+    childId: Long,
+    pktTs: Long,
+    isLiveRealtime: Boolean,
+    now: Long
+  ): Boolean {
+    val canonId = try { resolveCanonicalChildId(childId) } catch (_: Exception) { childId }
+    val newestTs = maxOf(
+      getPersistedNewestTelemetryTs(childId),
+      getPersistedNewestTelemetryTs(canonId)
+    )
+    if (pktTs <= 0L) {
+      return !isLiveRealtime && newestTs > 0L
+    }
+    if (pktTs > now + 12L * 3600_000L) {
+      return !isLiveRealtime
+    }
+    if (newestTs > 0L && pktTs < newestTs - 1_500L) {
+      if (!isLiveRealtime) {
+        // Архивный retained-пакет старше уже известного состояния — ВСЕГДА отбрасываем!
+        return true
+      }
+      // Для live-пакета допускаем откат часов только если newestTs явно из прошлого/сбитых часов,
+      // а текущий live-пакет соответствует реальному времени right-now (±60с)
+      val looksLikeClockCorrection = (now - newestTs) > 90_000L && kotlin.math.abs(now - pktTs) <= 60_000L
+      if (!looksLikeClockCorrection) {
+        return true
+      }
+    }
+    return false
+  }
+  // Отдельная монотонная метка времени GPS-координат ребёнка, чтобы батарейные пакеты или
+  // небольшое расхождение часов между телефонами никогда не блокировали живой GPS CHILD_PATCH.
+  private val lastChildGpsTsByChild = ConcurrentHashMap<Long, Long>()
+
+  /**
+   * Решает, принимать ли входящий живой CHILD_PATCH с GPS-координатами от ребёнка.
+   * Допускает расхождение системных часов между телефонами до 12 часов (как для команд),
+   * отсекая только явно устаревшие дубли старше уже принятого GPS-пакета.
+   */
+  internal fun shouldAcceptIncomingGpsPatch(
+    pktTs: Long,
+    nowMs: Long,
+    lastAcceptedGpsTs: Long
+  ): Boolean {
+    if (pktTs <= 0L) return true
+    if (kotlin.math.abs(nowMs - pktTs) > 12L * 3600_000L) return false
+    if (lastAcceptedGpsTs > 0L && pktTs < lastAcceptedGpsTs - 5_000L) {
+      // Допускаем сброс метки, если старая была из «будущего» или старше 2 минут, а пакет свежий сейчас
+      val isFreshNow = kotlin.math.abs(nowMs - pktTs) <= 120_000L
+      val oldLooksCorrupt = lastAcceptedGpsTs > nowMs + 60_000L || (nowMs - lastAcceptedGpsTs) > 120_000L
+      if (!(isFreshNow && oldLooksCorrupt)) {
+        return false
+      }
+    }
+    return true
+  }
+
   // Авторитетные переключатели родителя (GPS, Wi-Fi+4G, Учёба, Лимит), которые телеметрия ребёнка НЕ имеет права сбрасывать
   data class ParentAuthoritativeToggles(
     val allowMobileData: Boolean? = null,
@@ -132,9 +250,9 @@ object RealtimeCloudRelay {
   private val _liveChildrenFlow = MutableStateFlow<List<ChildProfileEntity>>(emptyList())
   val liveChildrenFlow: StateFlow<List<ChildProfileEntity>> = _liveChildrenFlow.asStateFlow()
 
-  // Порог 330 секунд (5.5 минут) синхронизирован с Doze-пульсом AlarmManager (каждые 3.5 минуты при выключенном экране),
-  // чтобы телефон ребёнка оставался на связи («Онлайн • Телефон не используется») даже в глубоком сне без разряда батареи!
-  private const val CHILD_ONLINE_TIMEOUT_MS = 330_000L
+  // Порог 1080 секунд (18 минут) синхронизирован с ультра-экономным Doze-сторожем (раз в 15 минут при выключенном экране),
+  // чтобы телефон ребёнка оставался на связи («Онлайн • Телефон не используется») в глубоком сне без разряда батареи!
+  private const val CHILD_ONLINE_TIMEOUT_MS = 1_080_000L
   private val childLastSeenMs = ConcurrentHashMap<Long, Long>()
   // Хранит статус режима ожидания ребёнка: childId -> Pair(isScreenOffStandby, standbyStatusText)
   private val childStandbyStateMap = ConcurrentHashMap<Long, Pair<Boolean, String>>()
@@ -158,12 +276,32 @@ object RealtimeCloudRelay {
     return childStandbyStateMap[canon]?.second.orEmpty()
   }
 
+  internal fun computePresenceTickerDelayMs(
+    isChildRole: Boolean,
+    hasTrackedChildren: Boolean,
+    hasActiveTyping: Boolean
+  ): Long {
+    return when {
+      isChildRole && !hasActiveTyping -> 120_000L
+      isChildRole -> 5_000L
+      !hasTrackedChildren && !hasActiveTyping -> 30_000L
+      else -> 3_000L
+    }
+  }
+
   init {
     presenceScope.launch {
       while (isActive) {
-        delay(2_000L)
-        recomputeChildPresence()
-        cleanupExpiredTypingIndicators()
+        val isChild = DirectP2pSocketEngine.currentRole == "CHILD"
+        val hasTracked = childLastSeenMs.isNotEmpty()
+        val hasTyping = typingExpiryMap.isNotEmpty()
+        delay(computePresenceTickerDelayMs(isChild, hasTracked, hasTyping))
+        if (!isChild && hasTracked) {
+          recomputeChildPresence()
+        }
+        if (hasTyping) {
+          cleanupExpiredTypingIndicators()
+        }
       }
     }
   }
@@ -208,7 +346,7 @@ object RealtimeCloudRelay {
     val now = System.currentTimeMillis()
     val snapshot = HashMap<Long, Boolean>()
     for ((id, last) in childLastSeenMs) {
-      if (now - last <= 10 * 60_000L) {
+      if (now - last <= 18 * 60_000L) {
         snapshot[id] = now - last <= CHILD_ONLINE_TIMEOUT_MS
       } else {
         childLastSeenMs.remove(id)
@@ -405,6 +543,8 @@ object RealtimeCloudRelay {
 
   data class ChildPermissionsTelemetry(
     val a11y: Boolean = true,
+    val a11yStuckInSystem: Boolean = false,
+    val isXiaomi: Boolean = false,
     val gps: Boolean = true,
     val installUpdates: Boolean = true,
     val liveStream: Boolean = true,
@@ -414,6 +554,14 @@ object RealtimeCloudRelay {
     val batteryOpt: Boolean = true,
     val grantedCount: Int = 8,
     val totalCount: Int = 8,
+    val actualLockActive: Boolean = false,
+    val persistedLocked: Boolean = false,
+    val protectSettings: Boolean = true,
+    val allowLocalPinUnlock: Boolean = true,
+    val a11yTamperShield: Boolean = true,
+    val dohBlockEnabled: Boolean = true,
+    val shadeGuardEnabled: Boolean = true,
+    val dnsFilterEnabled: Boolean = true,
     val updatedAtMs: Long = 0L
   )
 
@@ -423,6 +571,8 @@ object RealtimeCloudRelay {
   private fun parseAndStorePermissionsTelemetry(childId: Long, rawId: Long, permObj: JSONObject?) {
     if (permObj == null || childId <= 0L) return
     val a11y = permObj.optBoolean("a11y", true)
+    val a11yStuckInSystem = permObj.optBoolean("a11yStuckInSystem", false)
+    val isXiaomi = permObj.optBoolean("isXiaomi", false)
     val gps = permObj.optBoolean("gps", true)
     val installUpdates = permObj.optBoolean("installUpdates", true)
     val liveStream = permObj.optBoolean("liveStream", true)
@@ -433,6 +583,8 @@ object RealtimeCloudRelay {
     val list = listOf(a11y, gps, installUpdates, liveStream, usageStats, overlay, deviceAdmin, batteryOpt)
     val telemetry = ChildPermissionsTelemetry(
       a11y = a11y,
+      a11yStuckInSystem = a11yStuckInSystem,
+      isXiaomi = isXiaomi,
       gps = gps,
       installUpdates = installUpdates,
       liveStream = liveStream,
@@ -442,6 +594,14 @@ object RealtimeCloudRelay {
       batteryOpt = batteryOpt,
       grantedCount = permObj.optInt("grantedCount", list.count { it }),
       totalCount = permObj.optInt("totalCount", 8),
+      actualLockActive = permObj.optBoolean("actualLockActive", false),
+      persistedLocked = permObj.optBoolean("persistedLocked", false),
+      protectSettings = permObj.optBoolean("protectSettings", true),
+      allowLocalPinUnlock = permObj.optBoolean("allowLocalPinUnlock", true),
+      a11yTamperShield = permObj.optBoolean("a11yTamperShield", true),
+      dohBlockEnabled = permObj.optBoolean("dohBlockEnabled", true),
+      shadeGuardEnabled = permObj.optBoolean("shadeGuardEnabled", true),
+      dnsFilterEnabled = permObj.optBoolean("dnsFilterEnabled", true),
       updatedAtMs = System.currentTimeMillis()
     )
     val next = HashMap(_childPermissionsFlow.value)
@@ -508,6 +668,7 @@ object RealtimeCloudRelay {
   fun replaceCachedChildProfile(child: ChildProfileEntity) {
     childrenCache[child.id] = child
     if (DirectP2pSocketEngine.currentRole == "CHILD" && child.pairingCode.isNotBlank()) {
+      DirectP2pSocketEngine.updateBoundPairingCode(child.pairingCode)
       DirectP2pSocketEngine.appContext?.let { ctx ->
         com.example.util.BootPrefs.savePairingCode(ctx, child.pairingCode)
       }
@@ -563,14 +724,26 @@ object RealtimeCloudRelay {
     val locked = msg.optBoolean("isDeviceLocked", false)
     val now = System.currentTimeMillis()
     val ts = msg.optLong("timestamp", msg.optLong("ts", now))
-    if (kotlin.math.abs(now - ts) > 90_000L) return
+    // Принимаем retained LOCK_STATE до 7 дней (устойчивость к долгому оффлайну ребёнка и расхождению часов!)
+    if (ts > 0L && kotlin.math.abs(now - ts) > 7L * 24L * 3600_000L) return
     val existing = authoritativeLockState[cid]
+    val persistedTs = if (DirectP2pSocketEngine.currentRole == "CHILD") {
+      com.example.util.BootPrefs.getDeviceLockUpdatedAtMs(DirectP2pSocketEngine.appContext)
+    } else 0L
+    val latestKnownTs = maxOf(existing?.second ?: 0L, persistedTs)
     val inGrace = now < (lockToggleGraceUntilMs[cid] ?: 0L)
     if (inGrace && existing != null && locked != existing.first && ts <= existing.second + 2_000L) {
       return
     }
-    if (existing == null || ts >= existing.second) {
+    if (existing == null || ts >= latestKnownTs) {
       setLocalAuthoritativeLock(cid, locked, ts)
+      if (DirectP2pSocketEngine.currentRole == "CHILD") {
+        com.example.util.BootPrefs.saveDeviceLockState(
+          DirectP2pSocketEngine.appContext,
+          locked,
+          updatedAtMs = ts
+        )
+      }
     }
   }
 
@@ -584,12 +757,14 @@ object RealtimeCloudRelay {
 
     val aliasId = idAliasMap[targetId]
     val cachedProfile = childrenCache[targetId] ?: (if (aliasId != null) childrenCache[aliasId] else null) ?: childrenCache.values.firstOrNull()
+    val lockAuthCode = cachedProfile?.pairingCode?.takeIf { it.isNotBlank() }
+      ?: resolveAuthoritativePairingCode(targetId)
     val lockJson = JSONObject().apply {
       put("type", "LOCK_STATE")
       put("childId", targetId)
       put("id", targetId)
-      if (!cachedProfile?.pairingCode.isNullOrBlank()) {
-        put("pairingCode", cachedProfile?.pairingCode)
+      if (lockAuthCode.isNotBlank()) {
+        put("pairingCode", lockAuthCode)
       }
       put("isDeviceLocked", locked)
       put("timestamp", now)
@@ -599,6 +774,8 @@ object RealtimeCloudRelay {
       if (aliasId != null && aliasId > 0L) add(aliasId)
       if (childrenCache.size <= 1) add(1L)
     }
+    // CRITICAL SECURITY: retain = true, чтобы при перезагрузке или выходе ребёнка из оффлайна
+    // брокер мгновенно доставил последний авторитетный статус блокировки родителя!
     for (tid in targets) {
       DirectP2pSocketEngine.publishTcpSocketPacket(
         topic = "${DirectP2pSocketEngine.TOPIC_LOCK}/$tid",
@@ -606,7 +783,7 @@ object RealtimeCloudRelay {
           put("childId", tid)
           put("id", tid)
         },
-        retain = false
+        retain = true
       )
     }
     DirectP2pSocketEngine.pushDirectLanPacket(lockJson)
@@ -682,7 +859,7 @@ object RealtimeCloudRelay {
 
   fun isAuthorizedChild(childId: Long): Boolean = authorizedChildIds.contains(childId)
 
-  private fun hydrateCacheFromLocalDbIfEmpty() {
+  fun hydrateCacheFromLocalDbIfEmpty() {
     if (childrenCache.isNotEmpty()) return
     val ctx = DirectP2pSocketEngine.appContext ?: return
     try {
@@ -702,7 +879,7 @@ object RealtimeCloudRelay {
     val rawId = msg.optLong("id", msg.optLong("childId", 0L))
     val msgCodeRaw = msg.optString("pairingCode", "").trim()
     val msgCodeClean = msgCodeRaw.replace("-", "").replace(" ", "").uppercase()
-    if (childrenCache.isEmpty() && msgCodeClean.length >= 6) {
+    if (childrenCache.isEmpty()) {
       hydrateCacheFromLocalDbIfEmpty()
     }
     // Строгая привязка по 6-значному проверочному коду (поддержка одновременной работы Мамы и Папы даже с разными локальными id!)
@@ -745,7 +922,7 @@ object RealtimeCloudRelay {
         childrenCache.remove(deleteTargetId)
         authorizedChildIds.remove(deleteTargetId)
         authoritativeLockState.remove(deleteTargetId)
-        lastChildTelemetryTsByChild.remove(deleteTargetId)
+        clearPersistedTelemetryTs(deleteTargetId)
         authoritativeParentToggles.remove(deleteTargetId)
         appsCache.remove(deleteTargetId)
         historyCache.remove(deleteTargetId)
@@ -753,9 +930,13 @@ object RealtimeCloudRelay {
         markChildOfflineImmediate(deleteTargetId)
       }
       "CHILD_PONG" -> {
-        // Лёгкий пульс онлайна и режима ожидания (включая Doze-пульс при выключенном экране).
+        // Живой (non-retained) PONG принимаем в реальном времени;
+        // Retained-снимок pong_ принимаем в пределах 12 часов, НО строго с проверкой anti-rollback по pktTs,
+        // чтобы старый retained (например 9% на втором брокере) НИКОГДА не откатил свежий заряд (81%)!
+        val isLivePong = msg.optBoolean("live", true)
         val ageMs = if (pktTs > 0L) kotlin.math.abs(now - pktTs) else 0L
-        if (pktTs <= 0L || ageMs <= CHILD_ONLINE_TIMEOUT_MS) {
+        val acceptable = isLivePong || pktTs <= 0L || ageMs <= 12L * 3600_000L
+        if (acceptable) {
           val prev = childrenCache[id] ?: childrenCache.values.firstOrNull()
           val resolvedTargetId = prev?.id ?: id
           if (DirectP2pSocketEngine.currentRole != "CHILD") {
@@ -764,17 +945,31 @@ object RealtimeCloudRelay {
             }
             if (prev != null) {
               val localCode = prev.pairingCode.replace("-", "").replace(" ", "").uppercase()
-              // Отклоняем только если присланный код НЕ пустой и отличается от локального кода родителя
               if (localCode.length >= 6 && msgCodeClean.length >= 6 && localCode != msgCodeClean) {
                 return
               }
             }
+            if (isStaleTelemetryPacket(resolvedTargetId, pktTs, isLiveRealtime = isLivePong, now = now)) {
+              com.example.util.DeviceControlDebugger.logEvent(
+                "УСТАРЕВШИЙ_PONG_ОТБРОШЕН",
+                "Отброшен старый CHILD_PONG (live=$isLivePong, батарея=${msg.optInt("batteryLevel", -1)}%, ts=$pktTs < ${getPersistedNewestTelemetryTs(resolvedTargetId)})",
+                "INTERCEPTED",
+                "P2P"
+              )
+              return
+            }
+          }
+          if (pktTs > 0L) {
+            recordNewestTelemetryTs(resolvedTargetId, pktTs)
+            if (rawId > 0L && rawId != resolvedTargetId) recordNewestTelemetryTs(rawId, pktTs)
           }
           val wasOnline = isChildOnline(resolvedTargetId)
           authorizeChildId(resolvedTargetId)
           if (rawId > 0L) authorizeChildId(rawId)
-          markChildSeen(resolvedTargetId)
-          if (rawId > 0L && rawId != resolvedTargetId) markChildSeen(rawId)
+          if (isLivePong || ageMs <= CHILD_ONLINE_TIMEOUT_MS) {
+            markChildSeen(resolvedTargetId)
+            if (rawId > 0L && rawId != resolvedTargetId) markChildSeen(rawId)
+          }
           parseAndStorePermissionsTelemetry(resolvedTargetId, rawId, msg.optJSONObject("permissionsStatus"))
           val screenInteractive = msg.optBoolean("screenInteractive", true)
           val pongActiveApp = msg.optString("activeAppName", "").trim()
@@ -801,7 +996,7 @@ object RealtimeCloudRelay {
             )
             _liveChildrenFlow.value = deduplicateChildrenCache()
           }
-          if (!wasOnline) {
+          if (!wasOnline && (isLivePong || ageMs <= CHILD_ONLINE_TIMEOUT_MS)) {
             val modeNote = if (!screenInteractive) "в режиме ожидания (экран выключен)" else "активен"
             com.example.util.DeviceControlDebugger.logEvent(
               "СТАТУС_ОНЛАЙН",
@@ -809,23 +1004,32 @@ object RealtimeCloudRelay {
               "SUCCESS",
               "P2P"
             )
+            // Как только родитель видит возвращение ребёнка в сеть — автоматически ре-синкаем полный пакет политик и замка!
+            if (DirectP2pSocketEngine.currentRole != "CHILD") {
+              kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+                try {
+                  publishAuthoritativeParentPolicy(resolvedTargetId)
+                } catch (_: Exception) {}
+              }
+            }
           }
         }
         return
       }
       "CHILD_STATE" -> {
         val isFromChild = msg.optBoolean("isChildDevice", false)
-        // Защита от старых пакетов с учётом возможного расхождения часов на телефонах родителя и ребёнка (до 15 минут):
+        // Персистентная anti-rollback защита: старый retained CHILD_STATE (например 9% на другом брокере)
+        // НИКОГДА не перезапишет более свежие показатели (81%) — даже спустя часы и после перезапуска приложения!
         if (isFromChild) {
           val ageMs = if (pktTs > 0L) kotlin.math.abs(now - pktTs) else 0L
-          if (pktTs > 0L && ageMs > 900_000L) {
+          if (pktTs > 0L && ageMs > 12L * 3600_000L) {
             return
           }
-          val lastTs = lastChildTelemetryTsByChild[id] ?: 0L
-          if (pktTs > 0L && lastTs > 0L && pktTs < lastTs - 1500L && (now - lastTs) < 120_000L) {
+          if (isStaleTelemetryPacket(id, pktTs, isLiveRealtime = false, now = now)) {
+            val newestTs = getPersistedNewestTelemetryTs(id)
             com.example.util.DeviceControlDebugger.logEvent(
               "ДУБЛЬ_БРОКЕРА_ОТБРОШЕН",
-              "Отброшен запаздывающий CHILD_STATE со второго брокера (батарея=${msg.optInt("batteryLevel", -1)}%, старше на ${lastTs - pktTs} мс)",
+              "Отброшен устаревший CHILD_STATE со второго брокера (батарея=${msg.optInt("batteryLevel", -1)}%, старше на ${newestTs - pktTs} мс)",
               "INTERCEPTED",
               "P2P"
             )
@@ -865,11 +1069,13 @@ object RealtimeCloudRelay {
 
         if (isFromChild) {
           if (pktTs > 0L) {
-            val lastTs = lastChildTelemetryTsByChild[id] ?: 0L
-            lastChildTelemetryTsByChild[id] = maxOf(lastTs, pktTs)
+            recordNewestTelemetryTs(id, pktTs)
           }
           authorizeChildId(id)
-          markChildSeen(id)
+          val stateAgeMs = if (pktTs > 0L) kotlin.math.abs(now - pktTs) else 0L
+          if (pktTs <= 0L || stateAgeMs <= CHILD_ONLINE_TIMEOUT_MS) {
+            markChildSeen(id)
+          }
           parseAndStorePermissionsTelemetry(id, rawId, msg.optJSONObject("permissionsStatus"))
           deletedChildIds.remove(id)
           if (rawId > 0L) deletedChildIds.remove(rawId)
@@ -889,8 +1095,8 @@ object RealtimeCloudRelay {
           if (msg.has("allowMobileData") || msg.has("gpsTrackingEnabled") || msg.has("studyModeActive") || msg.has("dailyScreenLimitMinutes")) {
             val prevToggles = authoritativeParentToggles[id] ?: ParentAuthoritativeToggles()
             authoritativeParentToggles[id] = prevToggles.copy(
-              allowMobileData = if (msg.has("allowMobileData")) msg.optBoolean("allowMobileData", true) else prevToggles.allowMobileData,
-              gpsTrackingEnabled = if (msg.has("gpsTrackingEnabled")) msg.optBoolean("gpsTrackingEnabled", true) else prevToggles.gpsTrackingEnabled,
+              allowMobileData = if (msg.has("allowMobileData")) msg.optBoolean("allowMobileData", false) else prevToggles.allowMobileData,
+              gpsTrackingEnabled = if (msg.has("gpsTrackingEnabled")) msg.optBoolean("gpsTrackingEnabled", false) else prevToggles.gpsTrackingEnabled,
               studyModeActive = if (msg.has("studyModeActive")) msg.optBoolean("studyModeActive", false) else prevToggles.studyModeActive,
               dailyScreenLimitMinutes = if (msg.has("dailyScreenLimitMinutes")) msg.optInt("dailyScreenLimitMinutes", 120) else prevToggles.dailyScreenLimitMinutes,
               updatedAtMs = now
@@ -979,16 +1185,16 @@ object RealtimeCloudRelay {
           else -> msg.optBoolean("studyModeActive", false)
         }
         val resolvedAllowMobileData = when {
-          !isFromChild && msg.has("allowMobileData") -> msg.optBoolean("allowMobileData", true)
+          !isFromChild && msg.has("allowMobileData") -> msg.optBoolean("allowMobileData", false)
           parentToggles?.allowMobileData != null -> parentToggles.allowMobileData
           prev != null -> prev.allowMobileData
-          else -> msg.optBoolean("allowMobileData", true)
+          else -> msg.optBoolean("allowMobileData", false)
         }
         val resolvedGpsTracking = when {
-          !isFromChild && msg.has("gpsTrackingEnabled") -> msg.optBoolean("gpsTrackingEnabled", true)
+          !isFromChild && msg.has("gpsTrackingEnabled") -> msg.optBoolean("gpsTrackingEnabled", false)
           parentToggles?.gpsTrackingEnabled != null -> parentToggles.gpsTrackingEnabled
           prev != null -> prev.gpsTrackingEnabled
-          else -> msg.optBoolean("gpsTrackingEnabled", true)
+          else -> msg.optBoolean("gpsTrackingEnabled", false)
         }
         val resolvedDailyLimit = when {
           !isFromChild && msg.has("dailyScreenLimitMinutes") -> msg.optInt("dailyScreenLimitMinutes", 120)
@@ -1034,16 +1240,32 @@ object RealtimeCloudRelay {
         val isFromChild = msg.optBoolean("isChildDevice", false) ||
           msg.has("batteryLevel") ||
           msg.has("lastLocationLat")
+        val hasGpsUpdate = msg.has("lastLocationLat") && msg.has("lastLocationLng")
         if (isFromChild) {
-          if (pktTs > 0L && kotlin.math.abs(now - pktTs) > 900_000L) {
-            return
-          }
-          val lastTs = lastChildTelemetryTsByChild[id] ?: 0L
-          if (pktTs > 0L && lastTs > 0L && pktTs < lastTs - 1500L && (now - lastTs) < 120_000L) {
-            return
+          if (hasGpsUpdate) {
+            val prevGpsTs = lastChildGpsTsByChild[id] ?: 0L
+            if (!shouldAcceptIncomingGpsPatch(pktTs, now, prevGpsTs)) {
+              com.example.util.DeviceControlDebugger.logEvent(
+                "GPS_ПАКЕТ_ОТБРОШЕН",
+                "Отброшен устаревший GPS CHILD_PATCH #$id (разница часов=${(now - pktTs) / 1000}с)",
+                "INTERCEPTED",
+                "P2P"
+              )
+              return
+            }
+            if (pktTs > 0L) {
+              lastChildGpsTsByChild[id] = pktTs
+            }
+          } else {
+            if (pktTs > 0L && kotlin.math.abs(now - pktTs) > 12L * 3600_000L) {
+              return
+            }
+            if (isStaleTelemetryPacket(id, pktTs, isLiveRealtime = true, now = now)) {
+              return
+            }
           }
           if (pktTs > 0L) {
-            lastChildTelemetryTsByChild[id] = maxOf(lastTs, pktTs)
+            recordNewestTelemetryTs(id, pktTs)
           }
           markChildSeen(id)
         }
@@ -1190,12 +1412,25 @@ object RealtimeCloudRelay {
           val lng = msg.optDouble("lastLocationLng", 0.0)
           val addr = msg.optString("lastLocationAddress", "")
           if (!LiveLocationTracker.isEmulatorSyntheticUsLocation(lat, lng) && lat != 0.0 && lng != 0.0) {
+            val cleanLocAddr = if (LiveLocationTracker.isStaleOrDemoAddress(addr)) {
+              "Точные координаты GPS: %.5f, %.5f".format(lat, lng)
+            } else addr
+            val incomingLocTs = msg.optLong("lastLocationTime", msg.optLong("ts", now))
+            val effectiveLocTs = if (kotlin.math.abs(now - incomingLocTs) > 600_000L) now else incomingLocTs
             updated = updated.copy(
               lastLocationLat = lat,
               lastLocationLng = lng,
-              lastLocationAddress = if (LiveLocationTracker.isStaleOrDemoAddress(addr)) "Точные координаты GPS: %.5f, %.5f".format(lat, lng) else addr,
-              lastLocationTime = msg.optLong("lastLocationTime", msg.optLong("ts", now))
+              lastLocationAddress = cleanLocAddr,
+              lastLocationTime = effectiveLocTs
             )
+            if (DirectP2pSocketEngine.currentRole != "CHILD") {
+              com.example.util.DeviceControlDebugger.logEvent(
+                "GPS_ПОЛУЧЕН",
+                "Обновлены координаты #$id: %.5f, %.5f (%s)".format(lat, lng, cleanLocAddr.take(48)),
+                "SUCCESS",
+                "P2P"
+              )
+            }
           }
         }
         childrenCache[id] = updated
@@ -1403,12 +1638,81 @@ object RealtimeCloudRelay {
           appsCache[targetCid] = current
         }
         val ctx = DirectP2pSocketEngine.appContext
+        val hasLockField = m.has("isDeviceLocked")
+        val policyLocked = if (hasLockField) m.optBoolean("isDeviceLocked", false) else null
+        val policyLockTs = m.optLong("lockUpdatedAtMs", policyTs)
+        val policyLockReason = m.optString("lockReason", "").takeIf { it.isNotBlank() }
+        val policyProtectSettings = if (m.has("protectSettings")) m.optBoolean("protectSettings", true) else null
+        val policyAllowLocalPin = if (m.has("allowLocalPinUnlock")) m.optBoolean("allowLocalPinUnlock", true) else null
+        val policyA11yShield = if (m.has("a11yTamperShield")) m.optBoolean("a11yTamperShield", true) else null
+        val policyDohBlock = if (m.has("dohBlockEnabled")) m.optBoolean("dohBlockEnabled", true) else null
+        val policyShadeGuard = if (m.has("shadeGuardEnabled")) m.optBoolean("shadeGuardEnabled", true) else null
+        val policyDnsFilter = if (m.has("dnsFilterEnabled")) m.optBoolean("dnsFilterEnabled", true) else null
+        val policyMasterPin = m.optString("masterPin", "").trim().takeIf { it.length >= 4 }
+
         if (ctx != null) {
           if (DirectP2pSocketEngine.currentRole == "CHILD") {
-            com.example.util.BootPrefs.applyAuthoritativeParentPolicy(ctx, blockedSet, limitsMap, policyTs)
+            val localLockTs = com.example.util.BootPrefs.getDeviceLockUpdatedAtMs(ctx)
+            val shouldApplyPolicyLock = policyLocked != null && policyLockTs >= localLockTs
+            com.example.util.BootPrefs.applyAuthoritativeParentPolicy(
+              context = ctx,
+              blockedPackages = blockedSet,
+              limitsMap = limitsMap,
+              policyTimestampMs = policyTs,
+              isDeviceLocked = if (shouldApplyPolicyLock) policyLocked else null,
+              lockReason = policyLockReason,
+              protectSettings = policyProtectSettings,
+              allowLocalPinUnlock = policyAllowLocalPin,
+              masterPin = policyMasterPin,
+              a11yTamperShield = policyA11yShield,
+              dohBlockEnabled = policyDohBlock,
+              shadeGuardEnabled = policyShadeGuard,
+              dnsFilterEnabled = policyDnsFilter
+            )
+            if (policyA11yShield == false) {
+              com.example.service.LockOverlayService.hideA11yTamperShield(ctx)
+            }
+            if (policyDohBlock != null) {
+              com.example.service.KidsGuardDnsFilterVpnService.dohBlockEnabledCache = policyDohBlock
+            }
+            if (policyDnsFilter != null) {
+              com.example.service.KidsGuardDnsFilterVpnService.applyEnabledState(ctx, policyDnsFilter)
+            }
             val a11y = com.example.service.KidsGuardAccessibilityService.instance
             for (pkgKey in allKnownPkgs) {
               a11y?.setPackageBlockedImmediate(pkgKey, blockedSet.contains(pkgKey))
+            }
+            if (policyMasterPin != null) {
+              try {
+                val dao = com.example.data.local.KidsGuardDatabase.getDatabase(ctx).kidsGuardDao()
+                val existingCfg = dao.getFamilyConfigOnce()
+                val authoritativePin = com.example.util.BootPrefs.resolveAuthoritativePin(
+                  roomMasterPin = policyMasterPin,
+                  roomUninstallPin = existingCfg?.childUninstallPin,
+                  bootPrefsPin = com.example.util.BootPrefs.getMasterPin(ctx)
+                )
+                com.example.util.BootPrefs.saveMasterPin(ctx, authoritativePin, explicitUserChange = false)
+                dao.updateMasterPin(authoritativePin)
+                dao.updateChildUninstallPin(authoritativePin)
+                if (authoritativePin != com.example.util.BootPrefs.DEFAULT_PIN) {
+                  com.example.util.BootPrefs.resetPinFailures(ctx)
+                }
+              } catch (_: Exception) {}
+            }
+            if (shouldApplyPolicyLock && policyLocked != null) {
+              setLocalAuthoritativeLock(cid, policyLocked, policyLockTs)
+              try {
+                val dao = com.example.data.local.KidsGuardDatabase.getDatabase(ctx).kidsGuardDao()
+                dao.setChildDeviceLocked(cid, policyLocked)
+              } catch (_: Exception) {}
+              if (policyLocked) {
+                com.example.util.DeviceTotalLockManager.enforceTotalLock(
+                  ctx,
+                  policyLockReason ?: com.example.util.BootPrefs.getDeviceLockReason(ctx)
+                )
+              } else {
+                com.example.util.DeviceTotalLockManager.releaseTotalLock(ctx)
+              }
             }
           }
           try {
@@ -1801,24 +2105,44 @@ object RealtimeCloudRelay {
           com.example.service.KidsGuardAccessibilityService.currentForegroundApp()
         }
         put("activeAppName", activeLabel)
-        put("permissionsStatus", com.example.util.DeviceSecurityPermissionHelper.collectChildPermissionsStatusJson(ctx))
+        val permJson = com.example.util.DeviceSecurityPermissionHelper.collectChildPermissionsStatusJson(ctx)
+        val actualLockVisible = com.example.service.KidsGuardAccessibilityService.isTotalLockOverlayShowing() ||
+          com.example.service.LockOverlayService.isShowingTotalLockOverlay
+        permJson.put("actualLockActive", actualLockVisible)
+        permJson.put("persistedLocked", com.example.util.BootPrefs.isDeviceLocked(ctx))
+        permJson.put("protectSettings", com.example.util.BootPrefs.isProtectSettingsEnabled(ctx))
+        permJson.put("allowLocalPinUnlock", com.example.util.BootPrefs.isAllowLocalPinUnlock(ctx))
+        permJson.put("a11yTamperShield", com.example.util.BootPrefs.isA11yTamperShieldEnabled(ctx))
+        permJson.put("dohBlockEnabled", com.example.util.BootPrefs.isDohBlockEnabled(ctx))
+        permJson.put("shadeGuardEnabled", com.example.util.BootPrefs.isShadeGuardEnabled(ctx))
+        permJson.put("dnsFilterEnabled", com.example.util.BootPrefs.isDnsFilterEnabled(ctx))
+        put("permissionsStatus", permJson)
       }
       put("ts", System.currentTimeMillis())
+      put("live", true)
     }
     DirectP2pSocketEngine.publishTcpSocketPacket(
       topic = "${DirectP2pSocketEngine.TOPIC_STATE}/$targetId",
       json = json,
       retain = false
     )
+    val retainedPongJson = JSONObject(json.toString()).apply {
+      put("live", false)
+    }
     DirectP2pSocketEngine.publishTcpSocketPacket(
       topic = "${DirectP2pSocketEngine.TOPIC_DATA}/pong_$targetId",
-      json = json,
+      json = retainedPongJson,
       retain = true
     )
-    DirectP2pSocketEngine.broadcastUdpJson(json)
-    if (DirectP2pSocketEngine.currentRole == "CHILD") {
+    val isChildScreenOn = DirectP2pSocketEngine.appContext?.let {
+      com.example.util.DeviceUsageTracker.isInteractive(it)
+    } ?: true
+    if (isChildScreenOn || DirectP2pSocketEngine.currentRole != "CHILD") {
+      DirectP2pSocketEngine.broadcastUdpJson(json)
+    }
+    if (DirectP2pSocketEngine.currentRole == "CHILD" && isChildScreenOn && DirectP2pSocketEngine.isParentActivelyConnected()) {
       val now = System.currentTimeMillis()
-      if (now - lastAutoChildLogsPushMs >= 45_000L) {
+      if (now - lastAutoChildLogsPushMs >= 300_000L) {
         lastAutoChildLogsPushMs = now
         publishChildDebugLogs(
           childId = targetId,
@@ -2010,12 +2334,14 @@ object RealtimeCloudRelay {
       publishAuthoritativeLock(targetId, false)
     }
     val cachedProfile = getCachedChild(targetId)
+    val cmdAuthCode = cachedProfile?.pairingCode?.takeIf { it.isNotBlank() }
+      ?: resolveAuthoritativePairingCode(targetId)
     val uniqueCmdId = "${targetId}_${commandType}_${now}"
     val json = JSONObject().apply {
       put("type", "CMD")
       put("childId", targetId)
-      if (!cachedProfile?.pairingCode.isNullOrBlank()) {
-        put("pairingCode", cachedProfile?.pairingCode)
+      if (cmdAuthCode.isNotBlank()) {
+        put("pairingCode", cmdAuthCode)
       }
       put("command", commandType)
       put("payload", payload)
@@ -2056,9 +2382,7 @@ object RealtimeCloudRelay {
   }
 
   fun observeRemoteCommandsFlow(childId: Long): Flow<Pair<String, String>?> = flow<Pair<String, String>?> {
-    while (true) {
-      delay(5000L)
-    }
+    kotlinx.coroutines.awaitCancellation()
   }.flowOn(Dispatchers.IO)
 
   /**
@@ -2110,14 +2434,27 @@ object RealtimeCloudRelay {
   }
 
   /** Лёгкая телеметрия расхода энергии приложения (раз в минуту, без истории). */
-  suspend fun publishPowerStats(childId: Long, appPercent: Int, mahPerHour: Float, percentPerHour: Float) {
+  suspend fun publishPowerStats(
+    childId: Long,
+    appPercent: Int,
+    mahPerHour: Float,
+    percentPerHour: Float,
+    cpuPercent1m: Float = -1f,
+    gpsStatusCode: String = "",
+    gpsStatusLabel: String = "",
+    gpsProvider: String = "",
+    gpsAccuracyMeters: Int = 0,
+    gpsFixAgeSec: Int = -1,
+    networkType: String = "",
+    dnsVpnActive: Boolean = false
+  ) {
     if (DirectP2pSocketEngine.currentRole != "CHILD") return
     val rawId = if (childId > 0L) childId else 1L
     val authCode = resolveAuthoritativePairingCode(rawId)
     val canonicalId = resolveCanonicalChildId(rawId, authCode)
     com.example.util.DeviceControlDebugger.logEvent(
       "РАСХОД_ЭНЕРГИИ",
-      "Потребление KidsGuard на телефоне ребёнка #$canonicalId: $appPercent% (${"%.1f".format(mahPerHour)} мА·ч, ${"%.1f".format(percentPerHour)}%/ч)",
+      "Потребление KidsGuard #$canonicalId: $appPercent% • CPU=${if (cpuPercent1m >= 0f) "%.1f%%".format(cpuPercent1m) else "—"} • GPS=${gpsStatusCode.ifBlank { "—" }}",
       "INFO",
       "CHILD"
     )
@@ -2131,6 +2468,14 @@ object RealtimeCloudRelay {
       put("appEnergyPercent", appPercent)
       put("appMahPerHour", mahPerHour.toDouble())
       put("percentPerHour", percentPerHour.toDouble())
+      if (cpuPercent1m >= 0f) put("cpuPercent1m", cpuPercent1m.toDouble())
+      if (gpsStatusCode.isNotBlank()) put("gpsStatusCode", gpsStatusCode)
+      if (gpsStatusLabel.isNotBlank()) put("gpsStatusLabel", gpsStatusLabel)
+      if (gpsProvider.isNotBlank()) put("gpsProvider", gpsProvider)
+      if (gpsAccuracyMeters > 0) put("gpsAccuracyMeters", gpsAccuracyMeters)
+      if (gpsFixAgeSec >= 0) put("gpsFixAgeSec", gpsFixAgeSec)
+      if (networkType.isNotBlank()) put("networkType", networkType)
+      put("dnsVpnActive", dnsVpnActive)
       put("timestamp", System.currentTimeMillis())
     }
     DirectP2pSocketEngine.publishTcpSocketPacket(
@@ -2321,11 +2666,13 @@ object RealtimeCloudRelay {
       }
     }
     val cachedProfile = getCachedChild(targetId)
+    val patchAuthCode = cachedProfile?.pairingCode?.takeIf { it.isNotBlank() }
+      ?: resolveAuthoritativePairingCode(targetId)
     val json = JSONObject().apply {
       put("type", "APP_PATCH")
       put("childId", targetId)
-      if (!cachedProfile?.pairingCode.isNullOrBlank()) {
-        put("pairingCode", cachedProfile?.pairingCode)
+      if (patchAuthCode.isNotBlank()) {
+        put("pairingCode", patchAuthCode)
       }
       put("packageName", packageName)
       if (isBlocked != null) put("isBlocked", isBlocked)
@@ -2399,6 +2746,9 @@ object RealtimeCloudRelay {
 
     val cachedProfile = getCachedChild(targetId)
     val now = System.currentTimeMillis()
+    val authLock = getAuthoritativeLock(targetId)
+    val resolvedLocked = authLock?.first ?: (cachedProfile?.isDeviceLocked == true)
+    val resolvedLockTs = authLock?.second?.takeIf { it > 0L } ?: now
     val policyJson = JSONObject().apply {
       put("type", "PARENT_POLICY_SYNC")
       put("childId", targetId)
@@ -2409,6 +2759,26 @@ object RealtimeCloudRelay {
       }
       put("blockedPackages", blockedArr)
       put("appLimits", limitsObj)
+      put("isDeviceLocked", resolvedLocked)
+      put("lockUpdatedAtMs", resolvedLockTs)
+      put("protectSettings", com.example.util.BootPrefs.isProtectSettingsEnabled(ctx))
+      put("allowLocalPinUnlock", com.example.util.BootPrefs.isAllowLocalPinUnlock(ctx))
+      put("a11yTamperShield", com.example.util.BootPrefs.isA11yTamperShieldEnabled(ctx))
+      put("dohBlockEnabled", com.example.util.BootPrefs.isDohBlockEnabled(ctx))
+      put("shadeGuardEnabled", com.example.util.BootPrefs.isShadeGuardEnabled(ctx))
+      put("dnsFilterEnabled", com.example.util.BootPrefs.isDnsFilterEnabled(ctx))
+      if (ctx != null) {
+        val roomCfg = try {
+          com.example.data.local.KidsGuardDatabase.getDatabase(ctx).kidsGuardDao().getFamilyConfigOnce()
+        } catch (_: Exception) { null }
+        val pin = com.example.util.BootPrefs.resolveAuthoritativePin(
+          roomMasterPin = roomCfg?.parentMasterPin,
+          roomUninstallPin = roomCfg?.childUninstallPin,
+          bootPrefsPin = com.example.util.BootPrefs.getMasterPin(ctx)
+        )
+        com.example.util.BootPrefs.saveMasterPin(ctx, pin, explicitUserChange = false)
+        if (pin.length >= 4) put("masterPin", pin)
+      }
       put("timestamp", now)
     }
     DirectP2pSocketEngine.publishTcpSocketPacket(
@@ -2431,12 +2801,14 @@ object RealtimeCloudRelay {
         list.add(storedMsg)
       }
     }
+    val chatAuthCode = cachedProfile?.pairingCode?.takeIf { it.isNotBlank() }
+      ?: resolveAuthoritativePairingCode(targetId)
     val json = JSONObject().apply {
       put("type", "CHAT")
       put("id", effectiveTs)
       put("childId", targetId)
-      if (!cachedProfile?.pairingCode.isNullOrBlank()) {
-        put("pairingCode", cachedProfile?.pairingCode)
+      if (chatAuthCode.isNotBlank()) {
+        put("pairingCode", chatAuthCode)
       }
       if (!cachedProfile?.name.isNullOrBlank()) {
         put("childName", cachedProfile?.name)

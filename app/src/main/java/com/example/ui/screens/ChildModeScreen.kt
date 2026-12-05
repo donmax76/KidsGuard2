@@ -190,7 +190,7 @@ fun ChildModeScreen(
         }
       }
       tick++
-      kotlinx.coroutines.delay(if (isLiveStreamActive) 2800L else 15_000L)
+      kotlinx.coroutines.delay(if (isLiveStreamActive) 2800L else 60_000L)
     }
   }
 
@@ -201,12 +201,10 @@ fun ChildModeScreen(
     cloud.observeRemoteCommands(childId).collect { cmdPair ->
       cmdPair?.let { (cmd, payload) ->
         when (cmd) {
-          "START_LIVE_STREAM", "TAKE_SCREENSHOT" -> {
-            com.example.service.KidsGuardAccessibilityService.activateLiveStreamingWindow(90_000L)
-            val accSvc = com.example.service.KidsGuardAccessibilityService.instance
-            if (accSvc != null) {
-              accSvc.triggerImmediateCaptureNow()
-            } else {
+          "START_LIVE_STREAM" -> {
+            // Если AccessibilityService активен, он сам ведёт Live-эфир без дублей.
+            if (com.example.service.KidsGuardAccessibilityService.instance == null) {
+              com.example.service.KidsGuardAccessibilityService.activateLiveStreamingWindow(60_000L)
               val currentApp = com.example.util.DeviceUsageTracker.resolveCurrentForegroundApp(context)
               com.example.util.ScreenShotManager.triggerHardwareScreenCapture(
                 appName = currentApp,
@@ -219,11 +217,23 @@ fun ChildModeScreen(
                 }
               }
             }
-            val batt = com.example.util.DeviceBatteryUtil.getAccurateBatteryPercentage(context)
-            cloud.upsertBatteryLevel(childId, batt)
-            if (cmd == "TAKE_SCREENSHOT" || cmd == "QUERY_ACTIVE_APP") {
-              cloud.clearRemoteCommand(childId)
+          }
+          "TAKE_SCREENSHOT" -> {
+            // Pro.93: Одиночный снимок НИКОГДА не включает 90-секундный Live-поток и не дублирует AccessibilityService!
+            if (com.example.service.KidsGuardAccessibilityService.instance == null) {
+              val currentApp = com.example.util.DeviceUsageTracker.resolveCurrentForegroundApp(context)
+              com.example.util.ScreenShotManager.triggerHardwareScreenCapture(
+                appName = currentApp,
+                saveToDeviceGallery = false
+              ) { item ->
+                item.base64Bitmap?.let { b64 ->
+                  coroutineScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                    cloud.uploadScreenSnapshot(childId, currentApp, b64)
+                  }
+                }
+              }
             }
+            cloud.clearRemoteCommand(childId)
           }
           "REQUEST_GPS_NOW" -> {
             if (!com.example.location.LiveLocationTracker.isEmulator()) {
@@ -495,6 +505,145 @@ fun ChildModeScreen(
                 modifier = Modifier.fillMaxWidth()
               ) {
                 Text("☁️ Настройки VPS сервера", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+              }
+            }
+          }
+
+          // Pro.92: Встроенная панель системных прав (WRITE_SECURE_SETTINGS / Device Owner 0мс / Shizuku) и живая разбивка ЦП по модулям
+          item {
+            var rightsRefreshTick by remember { mutableIntStateOf(0) }
+            var rightsActionMsg by remember { mutableStateOf<String?>(null) }
+            androidx.compose.runtime.LaunchedEffect(Unit) {
+              while (true) {
+                kotlinx.coroutines.delay(15_000L)
+                rightsRefreshTick++
+              }
+            }
+            val rightsStatus = remember(rightsRefreshTick) {
+              com.example.util.PrivilegedRightsController.getRightsStatus(context)
+            }
+            val liveHealth = remember(rightsRefreshTick) {
+              com.example.util.PrivilegedRightsController.buildLiveHealthSummary(context)
+            }
+            val moduleBreakdown = remember(rightsRefreshTick) {
+              com.example.util.PrivilegedRightsController.buildModuleBreakdownSummary()
+            }
+            Card(
+              shape = RoundedCornerShape(16.dp),
+              colors = CardDefaults.cardColors(containerColor = Slate900),
+              border = androidx.compose.foundation.BorderStroke(
+                1.dp,
+                if (rightsStatus.hasWriteSecureSettings) EmeraldShield.copy(alpha = 0.55f) else CyanLight.copy(alpha = 0.45f)
+              ),
+              modifier = Modifier.fillMaxWidth()
+            ) {
+              Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+              ) {
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                  verticalAlignment = Alignment.CenterVertically
+                ) {
+                  Text(
+                    text = "⚡ Системные права и энергосбережение",
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 12.sp,
+                    modifier = Modifier.weight(1f)
+                  )
+                  Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                  ) {
+                    Text(
+                      text = "🔄 Замер",
+                      color = CyanLight,
+                      fontWeight = FontWeight.Bold,
+                      fontSize = 10.sp,
+                      modifier = Modifier.clickable {
+                        rightsRefreshTick++
+                      }
+                    )
+                    Text(
+                      text = if (rightsStatus.hasWriteSecureSettings) "АКТИВНО" else "НАСТРОИТЬ",
+                      color = if (rightsStatus.hasWriteSecureSettings) EmeraldShieldLight else AmberWarning,
+                      fontWeight = FontWeight.Bold,
+                      fontSize = 10.sp
+                    )
+                  }
+                }
+                Text(
+                  text = liveHealth,
+                  color = CyanLight,
+                  fontSize = 10.5.sp,
+                  fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                  text = moduleBreakdown,
+                  color = EmeraldShieldLight,
+                  fontSize = 10.sp,
+                  fontWeight = FontWeight.Medium
+                )
+                Text(
+                  text = buildString {
+                    append(if (rightsStatus.hasWriteSecureSettings) "✅" else "⚠️")
+                    append(" WRITE_SECURE_SETTINGS (тихий GPS + авто-защита A11y)\n")
+                    append(if (rightsStatus.isDeviceOwner) "✅" else "ℹ️")
+                    append(" OS Заморозка программ (0 мс как на ПК): ")
+                    append(if (rightsStatus.isDeviceOwner) "Device Owner активен" else "режим перехвата клика 0 мс")
+                  },
+                  color = Slate200,
+                  fontSize = 10.5.sp
+                )
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                  Button(
+                    onClick = {
+                      val res = com.example.util.PrivilegedRightsController.attemptInAppGrantWriteSecureSettings(context)
+                      rightsActionMsg = res.message
+                      rightsRefreshTick++
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                      containerColor = if (rightsStatus.hasWriteSecureSettings) EmeraldShield else CyanLight,
+                      contentColor = Slate950
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier.weight(1f)
+                  ) {
+                    Text(
+                      text = if (rightsStatus.hasWriteSecureSettings) "🔄 Проверить права" else "🔐 Выдать WRITE_SECURE",
+                      fontSize = 11.sp,
+                      fontWeight = FontWeight.Bold,
+                      maxLines = 1
+                    )
+                  }
+                  OutlinedButton(
+                    onClick = {
+                      val cmd = com.example.util.PrivilegedRightsController.copyAdbCommandToClipboard(
+                        context = context,
+                        includeDeviceOwner = !rightsStatus.isDeviceOwner
+                      )
+                      rightsActionMsg = "📋 Команда скопирована: $cmd"
+                      rightsRefreshTick++
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                  ) {
+                    Text("📋 ADB", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = CyanLight)
+                  }
+                }
+                rightsActionMsg?.let { msg ->
+                  Text(
+                    text = msg,
+                    color = Slate200,
+                    fontSize = 10.sp
+                  )
+                }
               }
             }
           }

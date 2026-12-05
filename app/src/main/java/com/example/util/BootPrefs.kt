@@ -22,7 +22,7 @@ object BootPrefs {
     val role: String = "",
     val permanentHardwareRole: String = "",
     val childId: Long = 0L,
-    val allowMobileData: Boolean = true,
+    val allowMobileData: Boolean = false,
     val familyId: String = "",
     val masterPin: String = "1234",
     val pairingCode: String = ""
@@ -35,7 +35,7 @@ object BootPrefs {
     context: Context,
     role: String,
     childId: Long,
-    allowMobileData: Boolean = true,
+    allowMobileData: Boolean = false,
     familyId: String = "family_default",
     permanentHardwareRole: String? = null,
     masterPin: String? = null,
@@ -59,7 +59,11 @@ object BootPrefs {
         editor.putString(KEY_PERMANENT_ROLE, resolvedPerm)
       }
       if (!masterPin.isNullOrBlank()) {
-        editor.putString(KEY_MASTER_PIN, masterPin)
+        val existingPin = p.getString(KEY_MASTER_PIN, DEFAULT_PIN)?.trim().orEmpty()
+        val resolved = resolvePinForSave(existingPin, masterPin, explicitUserChange = false)
+        if (resolved.isNotBlank()) {
+          editor.putString(KEY_MASTER_PIN, resolved)
+        }
       }
       if (!pairingCode.isNullOrBlank()) {
         editor.putString(KEY_PAIRING_CODE, pairingCode.trim())
@@ -106,19 +110,93 @@ object BootPrefs {
     }
   }
 
-  fun saveMasterPin(context: Context, pin: String) {
-    if (pin.isBlank()) return
+  const val DEFAULT_PIN = "1234"
+  private const val KEY_PRO95_PIN_LOCKOUT_CLEARED = "pro95PinLockoutCleared"
+
+  /**
+   * Pro.95: Единое разрешение авторитетного PIN-кода между Room и BootPrefs.
+   * Пользовательский PIN родителя (отличный от "1234", например 8-значный) ВСЕГДА имеет приоритет
+   * и никогда не перезаписывается значением по умолчанию "1234".
+   */
+  fun resolveAuthoritativePin(
+    roomMasterPin: String?,
+    roomUninstallPin: String? = null,
+    bootPrefsPin: String? = null
+  ): String {
+    val candidates = listOf(roomMasterPin, bootPrefsPin, roomUninstallPin)
+      .mapNotNull { raw -> raw?.filter { it.isDigit() }?.takeIf { it.length in 4..8 } }
+    return candidates.firstOrNull { it != DEFAULT_PIN }
+      ?: candidates.firstOrNull()
+      ?: DEFAULT_PIN
+  }
+
+  /**
+   * Защита от случайного затирания пользовательского PIN значением по умолчанию "1234"
+   * при авто-сохранении конфига или синхронизации.
+   */
+  internal fun resolvePinForSave(
+    existingPin: String?,
+    incomingPin: String?,
+    explicitUserChange: Boolean
+  ): String {
+    val cleanIncoming = incomingPin?.filter { it.isDigit() }?.takeIf { it.length in 4..8 }.orEmpty()
+    val cleanExisting = existingPin?.filter { it.isDigit() }?.takeIf { it.length in 4..8 }.orEmpty()
+    if (cleanIncoming.isBlank()) return cleanExisting.ifBlank { DEFAULT_PIN }
+    if (explicitUserChange) return cleanIncoming
+    if (cleanIncoming == DEFAULT_PIN && cleanExisting.isNotBlank() && cleanExisting != DEFAULT_PIN) {
+      return cleanExisting
+    }
+    return cleanIncoming
+  }
+
+  /**
+   * Pro.95: Клавиатура PIN НИКОГДА не отправляет ошибочный код автоматически на 4-й цифре
+   * (что ломало ввод 8-значных PIN-кодов и приводило к 5-минутной блокировке).
+   * Авто-отправка срабатывает ТОЛЬКО при точном совпадении с известным актуальным PIN;
+   * иначе пользователь спокойно допечатывает все цифры и нажимает «ОК».
+   */
+  internal fun shouldAutoSubmitPinDigit(currentInput: String, knownMasterPin: String): Boolean {
+    val cleanIn = currentInput.trim()
+    val cleanKnown = knownMasterPin.trim()
+    return cleanIn.length in 4..8 && cleanKnown.length in 4..8 && cleanIn == cleanKnown
+  }
+
+  fun saveMasterPin(context: Context, pin: String, explicitUserChange: Boolean = false) {
+    val clean = pin.filter { it.isDigit() }
+    if (clean.length !in 4..8) return
     try {
-      prefs(context).edit().putString(KEY_MASTER_PIN, pin.trim()).commit()
+      val p = prefs(context)
+      val existing = p.getString(KEY_MASTER_PIN, DEFAULT_PIN)
+      val resolved = resolvePinForSave(existing, clean, explicitUserChange)
+      p.edit().putString(KEY_MASTER_PIN, resolved).commit()
     } catch (_: Exception) {}
   }
 
   fun getMasterPin(context: Context): String {
     return try {
-      prefs(context).getString(KEY_MASTER_PIN, "1234")?.takeIf { it.isNotBlank() } ?: "1234"
+      prefs(context).getString(KEY_MASTER_PIN, DEFAULT_PIN)?.filter { it.isDigit() }?.takeIf { it.length in 4..8 }
+        ?: DEFAULT_PIN
     } catch (_: Exception) {
-      "1234"
+      DEFAULT_PIN
     }
+  }
+
+  /**
+   * Pro.95: Однократно снимает застрявшую 5-минутную блокировку ввода PIN после обновления
+   * (вызванную ранней авто-отправкой 4 цифр в Pro.94 при вводе 8-значного PIN).
+   */
+  fun clearStalePro95PinLockoutOnce(context: Context?) {
+    if (context == null) return
+    try {
+      val p = prefs(context)
+      if (!p.getBoolean(KEY_PRO95_PIN_LOCKOUT_CLEARED, false)) {
+        p.edit()
+          .putBoolean(KEY_PRO95_PIN_LOCKOUT_CLEARED, true)
+          .putInt(KEY_PIN_FAIL_COUNT, 0)
+          .putLong(KEY_PIN_LOCKED_UNTIL, 0L)
+          .commit()
+      }
+    } catch (_: Exception) {}
   }
 
   private const val KEY_BLOCKED_PACKAGES = "blockedPackagesSet"
@@ -129,12 +207,173 @@ object BootPrefs {
   private const val KEY_AUTO_UPDATE_GRANTED = "autoUpdateGranted"
   private const val KEY_LIVE_STREAM_GRANTED = "liveStreamGranted"
   private const val KEY_USAGE_DATE_ISO = "usageDateIso"
+  private const val KEY_DEVICE_LOCKED = "deviceLocked"
+  private const val KEY_DEVICE_LOCK_REASON = "deviceLockReason"
+  private const val KEY_DEVICE_LOCK_UPDATED_AT = "deviceLockUpdatedAtMs"
+  private const val KEY_PROTECT_SETTINGS = "protectSettings"
+  private const val KEY_ALLOW_LOCAL_PIN_UNLOCK = "allowLocalPinUnlock"
+  private const val KEY_PIN_FAIL_COUNT = "pinFailCount"
+  private const val KEY_PIN_LOCKED_UNTIL = "pinLockedUntilMs"
+
+  const val MAX_PIN_ATTEMPTS = 5
+  const val PIN_LOCKOUT_DURATION_MS = 5L * 60L * 1000L // 5 minutes
 
   @Volatile
   private var cachedBlockedSet: Set<String>? = null
 
   @Volatile
   private var cachedBlockedDomainsSet: Set<String>? = null
+
+  @Volatile
+  private var cachedDeviceLocked: Boolean? = null
+
+  @Volatile
+  private var cachedDeviceLockUpdatedAtMs: Long = 0L
+
+  fun saveDeviceLockState(
+    context: Context?,
+    isLocked: Boolean,
+    reason: String? = null,
+    updatedAtMs: Long = System.currentTimeMillis()
+  ) {
+    if (context == null) return
+    try {
+      cachedDeviceLocked = isLocked
+      cachedDeviceLockUpdatedAtMs = updatedAtMs
+      val editor = prefs(context).edit()
+        .putBoolean(KEY_DEVICE_LOCKED, isLocked)
+        .putLong(KEY_DEVICE_LOCK_UPDATED_AT, updatedAtMs)
+      if (!reason.isNullOrBlank()) {
+        editor.putString(KEY_DEVICE_LOCK_REASON, reason.trim())
+      }
+      editor.commit()
+    } catch (_: Exception) {}
+  }
+
+  fun isDeviceLocked(context: Context?): Boolean {
+    cachedDeviceLocked?.let { return it }
+    if (context == null) return false
+    return try {
+      val v = prefs(context).getBoolean(KEY_DEVICE_LOCKED, false)
+      cachedDeviceLocked = v
+      v
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  fun getDeviceLockReason(context: Context?): String {
+    if (context == null) return "Экран заблокирован родительским контролем KidsGuard"
+    return try {
+      prefs(context).getString(KEY_DEVICE_LOCK_REASON, "")
+        ?.takeIf { it.isNotBlank() }
+        ?: "Экран заблокирован родительским контролем KidsGuard"
+    } catch (_: Exception) {
+      "Экран заблокирован родительским контролем KidsGuard"
+    }
+  }
+
+  fun getDeviceLockUpdatedAtMs(context: Context?): Long {
+    if (cachedDeviceLockUpdatedAtMs > 0L) return cachedDeviceLockUpdatedAtMs
+    if (context == null) return 0L
+    return try {
+      val v = prefs(context).getLong(KEY_DEVICE_LOCK_UPDATED_AT, 0L)
+      cachedDeviceLockUpdatedAtMs = v
+      v
+    } catch (_: Exception) {
+      0L
+    }
+  }
+
+  fun setProtectSettingsEnabled(context: Context?, enabled: Boolean) {
+    if (context == null) return
+    try {
+      prefs(context).edit().putBoolean(KEY_PROTECT_SETTINGS, enabled).commit()
+    } catch (_: Exception) {}
+  }
+
+  fun isProtectSettingsEnabled(context: Context?): Boolean {
+    if (context == null) return true
+    return try {
+      prefs(context).getBoolean(KEY_PROTECT_SETTINGS, true)
+    } catch (_: Exception) {
+      true
+    }
+  }
+
+  fun setAllowLocalPinUnlock(context: Context?, allowed: Boolean) {
+    if (context == null) return
+    try {
+      prefs(context).edit().putBoolean(KEY_ALLOW_LOCAL_PIN_UNLOCK, allowed).commit()
+    } catch (_: Exception) {}
+  }
+
+  fun isAllowLocalPinUnlock(context: Context?): Boolean {
+    if (context == null) return true
+    return try {
+      prefs(context).getBoolean(KEY_ALLOW_LOCAL_PIN_UNLOCK, true)
+    } catch (_: Exception) {
+      true
+    }
+  }
+
+  fun getPinLockoutRemainingMs(context: Context?): Long {
+    if (context == null) return 0L
+    return try {
+      val until = prefs(context).getLong(KEY_PIN_LOCKED_UNTIL, 0L)
+      val now = System.currentTimeMillis()
+      // Guard against child rolling system clock far backwards to cheat lockout
+      if (until > now + PIN_LOCKOUT_DURATION_MS + 60_000L) {
+        val clamped = now + PIN_LOCKOUT_DURATION_MS
+        prefs(context).edit().putLong(KEY_PIN_LOCKED_UNTIL, clamped).commit()
+        return PIN_LOCKOUT_DURATION_MS
+      }
+      (until - now).coerceAtLeast(0L)
+    } catch (_: Exception) {
+      0L
+    }
+  }
+
+  /**
+   * Записывает неудачную попытку ввода PIN. После MAX_PIN_ATTEMPTS блокирует ввод на 5 минут
+   * (сохраняется в Device Protected Storage и не сбрасывается перезагрузкой).
+   * @return Pair(remainingAttemptsBeforeLockout, lockoutRemainingMs)
+   */
+  fun recordFailedPinAttempt(context: Context?): Pair<Int, Long> {
+    if (context == null) return Pair(0, 0L)
+    return try {
+      val p = prefs(context)
+      val now = System.currentTimeMillis()
+      val existingLockout = getPinLockoutRemainingMs(context)
+      if (existingLockout > 0L) {
+        return Pair(0, existingLockout)
+      }
+      val newCount = p.getInt(KEY_PIN_FAIL_COUNT, 0) + 1
+      if (newCount >= MAX_PIN_ATTEMPTS) {
+        val lockedUntil = now + PIN_LOCKOUT_DURATION_MS
+        p.edit()
+          .putInt(KEY_PIN_FAIL_COUNT, 0)
+          .putLong(KEY_PIN_LOCKED_UNTIL, lockedUntil)
+          .commit()
+        Pair(0, PIN_LOCKOUT_DURATION_MS)
+      } else {
+        p.edit().putInt(KEY_PIN_FAIL_COUNT, newCount).commit()
+        Pair(MAX_PIN_ATTEMPTS - newCount, 0L)
+      }
+    } catch (_: Exception) {
+      Pair(1, 0L)
+    }
+  }
+
+  fun resetPinFailures(context: Context?) {
+    if (context == null) return
+    try {
+      prefs(context).edit()
+        .putInt(KEY_PIN_FAIL_COUNT, 0)
+        .putLong(KEY_PIN_LOCKED_UNTIL, 0L)
+        .commit()
+    } catch (_: Exception) {}
+  }
 
   fun normalizeDomain(raw: String?): String {
     return raw.orEmpty()
@@ -281,14 +520,23 @@ object BootPrefs {
   }
 
   /**
-   * Применяет полный авторитетный чёрный список и лимиты от родителей (PARENT_POLICY_SYNC).
+   * Применяет полный авторитетный чёрный список, лимиты, блокировку экрана и настройки защиты от родителей (PARENT_POLICY_SYNC).
    * Сохраняется в DeviceProtectedStorage (в надёжной CSV-строке и в ОЗУ) и никогда не теряется при рестарте телефона.
    */
   fun applyAuthoritativeParentPolicy(
     context: Context?,
     blockedPackages: Set<String>,
     limitsMap: Map<String, Int>,
-    policyTimestampMs: Long = System.currentTimeMillis()
+    policyTimestampMs: Long = System.currentTimeMillis(),
+    isDeviceLocked: Boolean? = null,
+    lockReason: String? = null,
+    protectSettings: Boolean? = null,
+    allowLocalPinUnlock: Boolean? = null,
+    masterPin: String? = null,
+    a11yTamperShield: Boolean? = null,
+    dohBlockEnabled: Boolean? = null,
+    shadeGuardEnabled: Boolean? = null,
+    dnsFilterEnabled: Boolean? = null
   ) {
     if (context == null) return
     try {
@@ -304,12 +552,50 @@ object BootPrefs {
           json.put(cleanK, v)
         }
       }
-      prefs(context).edit()
+      val editor = prefs(context).edit()
         .remove(KEY_BLOCKED_PACKAGES)
         .putString(KEY_BLOCKED_PACKAGES_CSV, cleanBlocked.joinToString("|"))
         .putString(KEY_APP_LIMITS_JSON, json.toString())
         .putLong(KEY_POLICY_UPDATED_AT, policyTimestampMs)
-        .commit()
+      if (isDeviceLocked != null) {
+        cachedDeviceLocked = isDeviceLocked
+        cachedDeviceLockUpdatedAtMs = policyTimestampMs
+        editor.putBoolean(KEY_DEVICE_LOCKED, isDeviceLocked)
+        editor.putLong(KEY_DEVICE_LOCK_UPDATED_AT, policyTimestampMs)
+        if (!lockReason.isNullOrBlank()) {
+          editor.putString(KEY_DEVICE_LOCK_REASON, lockReason.trim())
+        }
+      }
+      if (protectSettings != null) {
+        editor.putBoolean(KEY_PROTECT_SETTINGS, protectSettings)
+      }
+      if (allowLocalPinUnlock != null) {
+        editor.putBoolean(KEY_ALLOW_LOCAL_PIN_UNLOCK, allowLocalPinUnlock)
+      }
+      if (a11yTamperShield != null) {
+        editor.putBoolean("a11y_tamper_shield_enabled", a11yTamperShield)
+      }
+      if (dohBlockEnabled != null) {
+        editor.putBoolean("doh_block_enabled", dohBlockEnabled)
+      }
+      if (shadeGuardEnabled != null) {
+        editor.putBoolean("shade_guard_enabled", shadeGuardEnabled)
+      }
+      if (dnsFilterEnabled != null) {
+        editor.putBoolean("dns_filter_enabled", dnsFilterEnabled)
+      }
+      if (!masterPin.isNullOrBlank()) {
+        val existingPin = prefs(context).getString(KEY_MASTER_PIN, DEFAULT_PIN)
+        val resolvedPin = resolvePinForSave(existingPin, masterPin, explicitUserChange = false)
+        if (resolvedPin.isNotBlank()) {
+          editor.putString(KEY_MASTER_PIN, resolvedPin)
+          if (resolvedPin != DEFAULT_PIN) {
+            editor.putInt(KEY_PIN_FAIL_COUNT, 0)
+            editor.putLong(KEY_PIN_LOCKED_UNTIL, 0L)
+          }
+        }
+      }
+      editor.commit()
     } catch (_: Exception) {}
   }
 
@@ -382,6 +668,208 @@ object BootPrefs {
     } catch (_: Exception) {}
   }
 
+  data class VpsBootConfig(
+    val enabled: Boolean = false,
+    val host: String = "",
+    val port: Int = 443,
+    val password: String = "1234",
+    val roomCode: String = "101-701"
+  )
+
+  fun saveVpsConfig(
+    context: Context?,
+    enabled: Boolean,
+    host: String,
+    port: Int,
+    password: String,
+    roomCode: String
+  ) {
+    if (context == null) return
+    try {
+      prefs(context).edit()
+        .putBoolean("vps_enabled", enabled)
+        .putString("vps_host", host.trim())
+        .putInt("vps_port", port)
+        .putString("vps_password", password)
+        .putString("vps_room_code", roomCode.ifBlank { "101-701" })
+        .commit()
+    } catch (_: Exception) {}
+  }
+
+  fun loadVpsConfig(context: Context?): VpsBootConfig? {
+    if (context == null) return null
+    return try {
+      val p = prefs(context)
+      if (!p.contains("vps_host")) return null
+      val host = p.getString("vps_host", "").orEmpty().trim()
+      VpsBootConfig(
+        enabled = p.getBoolean("vps_enabled", false) && host.isNotBlank(),
+        host = host,
+        port = p.getInt("vps_port", 443),
+        password = p.getString("vps_password", "1234").orEmpty(),
+        roomCode = p.getString("vps_room_code", "101-701").orEmpty().ifBlank { "101-701" }
+      )
+    } catch (_: Exception) {
+      null
+    }
+  }
+
+  fun setMiuiStepDone(context: Context?, stepKey: String, done: Boolean = true) {
+    if (context == null || stepKey.isBlank()) return
+    try {
+      prefs(context).edit().putBoolean("miui_step_$stepKey", done).commit()
+    } catch (_: Exception) {}
+  }
+
+  fun isMiuiStepDone(context: Context?, stepKey: String): Boolean {
+    if (context == null || stepKey.isBlank()) return false
+    return try {
+      prefs(context).getBoolean("miui_step_$stepKey", false)
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  fun setA11yTamperShieldEnabled(context: Context?, enabled: Boolean) {
+    if (context == null) return
+    try {
+      prefs(context).edit().putBoolean("a11y_tamper_shield_enabled", enabled).commit()
+    } catch (_: Exception) {}
+  }
+
+  fun isA11yTamperShieldEnabled(context: Context?): Boolean {
+    if (context == null) return true
+    return try {
+      prefs(context).getBoolean("a11y_tamper_shield_enabled", true)
+    } catch (_: Exception) {
+      true
+    }
+  }
+
+  fun setDohBlockEnabled(context: Context?, enabled: Boolean) {
+    if (context == null) return
+    try {
+      prefs(context).edit().putBoolean("doh_block_enabled", enabled).commit()
+    } catch (_: Exception) {}
+  }
+
+  fun isDohBlockEnabled(context: Context?): Boolean {
+    if (context == null) return true
+    return try {
+      prefs(context).getBoolean("doh_block_enabled", true)
+    } catch (_: Exception) {
+      true
+    }
+  }
+
+  fun setShadeGuardEnabled(context: Context?, enabled: Boolean) {
+    if (context == null) return
+    try {
+      prefs(context).edit().putBoolean("shade_guard_enabled", enabled).commit()
+    } catch (_: Exception) {}
+  }
+
+  fun isShadeGuardEnabled(context: Context?): Boolean {
+    if (context == null) return true
+    return try {
+      prefs(context).getBoolean("shade_guard_enabled", true)
+    } catch (_: Exception) {
+      true
+    }
+  }
+
+  fun setDnsFilterEnabled(context: Context?, enabled: Boolean) {
+    if (context == null) return
+    try {
+      prefs(context).edit()
+        .putBoolean("dns_filter_enabled", enabled)
+        .putBoolean("dns_filter_explicit_v90", enabled)
+        .commit()
+    } catch (_: Exception) {}
+  }
+
+  fun isDnsFilterEnabled(context: Context?): Boolean {
+    return isDnsFilterExplicitlyEnabled(context)
+  }
+
+  fun isDnsFilterExplicitlyEnabled(context: Context?): Boolean {
+    if (context == null) return false
+    return try {
+      prefs(context).getBoolean("dns_filter_explicit_v90", false)
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  fun setPendingSystemLocationToggle(context: Context?, desiredEnabled: Boolean) {
+    if (context == null) return
+    try {
+      prefs(context).edit()
+        .putInt("pending_sys_loc_toggle", if (desiredEnabled) 1 else 0)
+        .commit()
+    } catch (_: Exception) {}
+  }
+
+  fun getPendingSystemLocationToggle(context: Context?): Boolean? {
+    if (context == null) return null
+    return try {
+      when (prefs(context).getInt("pending_sys_loc_toggle", -1)) {
+        1 -> true
+        0 -> false
+        else -> null
+      }
+    } catch (_: Exception) {
+      null
+    }
+  }
+
+  fun clearPendingSystemLocationToggle(context: Context?) {
+    if (context == null) return
+    try {
+      prefs(context).edit().remove("pending_sys_loc_toggle").commit()
+    } catch (_: Exception) {}
+  }
+
+  fun setXiaomiBatteryNoRestrictionsVisited(context: Context?, visited: Boolean) {
+    if (context == null) return
+    try {
+      prefs(context).edit().putBoolean("xiaomi_battery_no_restrictions_visited", visited).commit()
+    } catch (_: Exception) {}
+  }
+
+  fun isXiaomiBatteryNoRestrictionsVisited(context: Context?): Boolean {
+    if (context == null) return false
+    return try {
+      prefs(context).getBoolean("xiaomi_battery_no_restrictions_visited", false)
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  internal fun shouldApplyOneTimeGpsReset(alreadyMigrated: Boolean, isChildRole: Boolean): Boolean {
+    return isChildRole && !alreadyMigrated
+  }
+
+  /**
+   * Одноразовая миграция Pro.92: при первом запуске на телефоне ребёнка сбрасывает
+   * устаревший флаг `gpsTrackingEnabled = true` в `false` (0% расхода до явной команды родителя).
+   */
+  fun consumeOneTimePro92GpsDefaultOffMigration(context: Context?): Boolean {
+    if (context == null) return false
+    return try {
+      val p = prefs(context)
+      val done = p.getBoolean("pro92_gps_default_off_migrated", false)
+      if (!done) {
+        p.edit().putBoolean("pro92_gps_default_off_migrated", true).commit()
+        true
+      } else {
+        false
+      }
+    } catch (_: Exception) {
+      false
+    }
+  }
+
   fun load(context: Context): BootConfig {
     return try {
       val p = prefs(context)
@@ -391,7 +879,7 @@ object BootPrefs {
         role = r,
         permanentHardwareRole = perm,
         childId = p.getLong(KEY_CHILD_ID, 0L),
-        allowMobileData = p.getBoolean(KEY_ALLOW_MOBILE, true),
+        allowMobileData = p.getBoolean(KEY_ALLOW_MOBILE, false),
         familyId = p.getString(KEY_FAMILY_ID, "").orEmpty(),
         masterPin = p.getString(KEY_MASTER_PIN, "1234")?.takeIf { it.isNotBlank() } ?: "1234",
         pairingCode = p.getString(KEY_PAIRING_CODE, "")?.trim().orEmpty()

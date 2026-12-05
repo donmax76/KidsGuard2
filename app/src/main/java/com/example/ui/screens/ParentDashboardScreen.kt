@@ -160,6 +160,10 @@ fun ParentDashboardScreen(
   val childIsOnline = currentChild?.id?.let { childId ->
     childOnlineMap[childId] ?: com.example.data.cloud.RealtimeCloudRelay.isChildOnline(childId)
   } ?: false
+  val childPermsMap by com.example.data.cloud.RealtimeCloudRelay.childPermissionsFlow.collectAsState()
+  val activeChildPerms = currentChild?.id?.let { cid ->
+    childPermsMap[cid] ?: com.example.data.cloud.RealtimeCloudRelay.getChildPermissions(cid)
+  }
   val liveFramesMap by com.example.data.cloud.DirectP2pSocketEngine.framesByChild.collectAsState()
   val activeFrameLabel = currentChild?.id?.let { liveFramesMap[it]?.first }.orEmpty()
   val isChildStandbyScreenOff = currentChild?.id?.let { cid ->
@@ -196,26 +200,152 @@ fun ParentDashboardScreen(
           if (cid > 0L) {
             val cName = currentChild?.name?.ifBlank { "Ребёнок" } ?: "Ребёнок"
             val p2pSt = com.example.data.cloud.DirectP2pSocketEngine.status.value
+            val wanSummary = com.example.data.cloud.DirectP2pSocketEngine.getConnectedWanSummary()
             com.example.util.DeviceControlDebugger.logEvent(
               action = "БУДИЛЬНИК_РЕБЁНКА",
-              details = "Ручной сигнал пробуждения для «$cName» (#$cid, код=${currentChild?.pairingCode.orEmpty()}). Брокер=${if (p2pSt.isGlobalTcpSocketConnected) "ОНЛАЙН" else "ОФЛАЙН"}, LAN=${if (p2pSt.isLanSocketConnected) "ДА" else "НЕТ"}",
+              details = "Ручное переподключение и пробуждение «$cName» (#$cid, код=${currentChild?.pairingCode.orEmpty()}). Каналы=$wanSummary, Брокер=${if (p2pSt.isGlobalTcpSocketConnected) "ОНЛАЙН" else "ОФЛАЙН"}, LAN=${if (p2pSt.isLanSocketConnected) "ДА" else "НЕТ"}",
               status = "INFO",
               source = "P2P"
             )
             android.widget.Toast.makeText(
               localContext,
-              "🔄 Сигнал пробуждения и запрос связи отправлены для «$cName»...",
+              if (!childIsOnline) "🔄 Переподключаем каналы (WSS:443 / P2P) и будим «$cName»..."
+              else "🔄 Сигнал пробуждения и запрос связи отправлены для «$cName»...",
               android.widget.Toast.LENGTH_SHORT
             ).show()
+            val needHardReset = !childIsOnline
             pingScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-              com.example.data.cloud.DirectP2pSocketEngine.ensureConnectedAndWake()
+              com.example.data.cloud.DirectP2pSocketEngine.ensureConnectedAndWake(forceHardReset = needHardReset)
+              if (needHardReset) {
+                kotlinx.coroutines.delay(900L)
+              }
               com.example.data.cloud.RealtimeCloudRelay.publishRemoteCommand(cid, "PING", "WAKE")
               com.example.data.cloud.RealtimeCloudRelay.publishRemoteCommand(cid, "PARENT_SESSION_START", "")
               com.example.data.cloud.RealtimeCloudRelay.publishRemoteCommand(cid, "REQUEST_DEBUG_LOGS", "1")
+              if (needHardReset) {
+                kotlinx.coroutines.delay(2_200L)
+                com.example.data.cloud.RealtimeCloudRelay.publishRemoteCommand(cid, "PING", "WAKE_RETRY")
+              }
             }
           }
         }
       )
+    }
+
+    // REAL-TIME TAMPER & LOCK HEALTH WARNING BANNER
+    if (hasChildren && currentChild != null && activeChildPerms != null) {
+      val lockBypassSuspected = isLocked && childIsOnline && !activeChildPerms.actualLockActive
+      val missingCriticalPerms = buildList {
+        if (!activeChildPerms.a11y) add("Спец. возможности (Accessibility)")
+        if (!activeChildPerms.overlay) add("Поверх всех окон")
+        if (!activeChildPerms.deviceAdmin) add("Администратор устройства")
+        if (!activeChildPerms.usageStats) add("Статистика приложений")
+      }
+      if (lockBypassSuspected || missingCriticalPerms.isNotEmpty()) {
+        item {
+          Card(
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = Color(0xFF2C1018)),
+            border = androidx.compose.foundation.BorderStroke(1.5.dp, RoseLock),
+            modifier = Modifier
+              .fillMaxWidth()
+              .testTag("lock_tamper_warning_banner")
+          ) {
+            Column(
+              modifier = Modifier.padding(14.dp),
+              verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+              ) {
+                Icon(
+                  imageVector = Icons.Default.Warning,
+                  contentDescription = null,
+                  tint = RoseLock,
+                  modifier = Modifier.size(22.dp)
+                )
+                Text(
+                  text = if (lockBypassSuspected) {
+                    "⚠️ ЗАМОК НЕ АКТИВЕН НА ЭКРАНЕ РЕБЁНКА!"
+                  } else {
+                    "⚠️ У РЕБЁНКА ОТКЛЮЧЕНЫ РАЗРЕШЕНИЯ ЗАЩИТЫ"
+                  },
+                  color = Color(0xFFFFB4C2),
+                  fontSize = 13.sp,
+                  fontWeight = FontWeight.ExtraBold
+                )
+              }
+              Text(
+                text = buildString {
+                  if (lockBypassSuspected) {
+                    append("Устройство числится в блоке, но экран ребёнка сейчас не перекрыт замком. ")
+                  }
+                  if (missingCriticalPerms.isNotEmpty()) {
+                    append("Отключено: ${missingCriticalPerms.joinToString(", ")}. ")
+                  }
+                  if (!activeChildPerms.a11y && activeChildPerms.isXiaomi) {
+                    append(
+                      if (activeChildPerms.a11yStuckInSystem) {
+                        "Xiaomi/MIUI перевёл «Спец. возможности» в сбой — на телефоне ребёнка включён Щит анти-обхода. Для автоматического восстановления без участия человека выполните 1 раз fix_xiaomi_accessibility_forever.bat с ПК."
+                      } else {
+                        "Xiaomi/MIUI сбросил «Спец. возможности» после перезагрузки — Щит анти-обхода уже перекрыл доступ к играм до повторного включения тумблера. Для вечной защиты от сброса Xiaomi запустите 1 раз fix_xiaomi_accessibility_forever.bat с ПК."
+                      }
+                    )
+                  } else if (missingCriticalPerms.isNotEmpty()) {
+                    append("Включён резервный сторож, но для полной защиты восстановите отключённые разрешения.")
+                  }
+                },
+                color = Color.White,
+                fontSize = 12.sp,
+                lineHeight = 16.sp
+              )
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+              ) {
+                if (isLocked) {
+                  Button(
+                    onClick = {
+                      val cid = currentChild.id
+                      pingScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                        com.example.data.cloud.DirectP2pSocketEngine.ensureConnectedAndWake()
+                        com.example.data.cloud.RealtimeCloudRelay.publishAuthoritativeLock(cid, true)
+                        com.example.data.cloud.RealtimeCloudRelay.publishRemoteCommand(cid, "LOCK", "RE_ENFORCE")
+                        com.example.data.cloud.RealtimeCloudRelay.publishAuthoritativeParentPolicy(cid)
+                      }
+                      android.widget.Toast.makeText(
+                        localContext,
+                        "🔒 Повторная команда блокировки отправлена ребёнку",
+                        android.widget.Toast.LENGTH_SHORT
+                      ).show()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = RoseLock, contentColor = Color.White),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.weight(1f).height(38.dp)
+                  ) {
+                    Text("🔒 Повторить замок", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                  }
+                }
+                OutlinedButton(
+                  onClick = {
+                    val cid = currentChild.id
+                    pingScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                      com.example.data.cloud.DirectP2pSocketEngine.ensureConnectedAndWake()
+                      com.example.data.cloud.RealtimeCloudRelay.publishRemoteCommand(cid, "PING", "CHECK")
+                    }
+                  },
+                  shape = RoundedCornerShape(10.dp),
+                  border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFFFB4C2).copy(alpha = 0.6f)),
+                  modifier = Modifier.weight(1f).height(38.dp)
+                ) {
+                  Text("🔄 Проверить сейчас", color = Color(0xFFFFB4C2), fontSize = 11.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                }
+              }
+            }
+          }
+        }
+      }
     }
 
     // MULTI-CHILD SELECTOR ROW
@@ -905,7 +1035,7 @@ fun ParentDashboardScreen(
 
     // NETWORK MODE & MOBILE TRAFFIC CONTROL (ВКЛ/ОТКЛ WI-FI И МОБИЛЬНЫЙ ТРАФИК)
     item {
-      val allowMobile = currentChild?.allowMobileData ?: true
+      val allowMobile = currentChild?.allowMobileData ?: false
       Card(
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = Slate900),
@@ -1172,7 +1302,7 @@ fun ParentDashboardScreen(
 
     // GPS NAVIGATION & SATELLITE TRACKING TOGGLE (ВКЛ/ВЫКЛ GPS ДЛЯ ЭКОНОМИИ БАТАРЕИ)
     item {
-      val gpsEnabled = currentChild?.gpsTrackingEnabled ?: true
+      val gpsEnabled = currentChild?.gpsTrackingEnabled == true
       Card(
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = Slate900),
@@ -2439,6 +2569,278 @@ fun ParentDashboardScreen(
                     }
                   }
                 }
+              }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // Усиленная защита от обхода блокировок (передаётся ребёнку немедленно + в PARENT_POLICY_SYNC)
+            var protectSettingsChecked by remember(currentChild.id, childPerms?.protectSettings) {
+              mutableStateOf(
+                childPerms?.protectSettings ?: com.example.util.BootPrefs.isProtectSettingsEnabled(localContext)
+              )
+            }
+            var a11yShieldChecked by remember(currentChild.id, childPerms?.a11yTamperShield) {
+              mutableStateOf(
+                childPerms?.a11yTamperShield ?: com.example.util.BootPrefs.isA11yTamperShieldEnabled(localContext)
+              )
+            }
+            var dohBlockChecked by remember(currentChild.id, childPerms?.dohBlockEnabled) {
+              mutableStateOf(
+                childPerms?.dohBlockEnabled ?: com.example.util.BootPrefs.isDohBlockEnabled(localContext)
+              )
+            }
+            var shadeGuardChecked by remember(currentChild.id, childPerms?.shadeGuardEnabled) {
+              mutableStateOf(
+                childPerms?.shadeGuardEnabled ?: com.example.util.BootPrefs.isShadeGuardEnabled(localContext)
+              )
+            }
+            var dnsFilterChecked by remember(currentChild.id, childPerms?.dnsFilterEnabled) {
+              mutableStateOf(
+                childPerms?.dnsFilterEnabled ?: com.example.util.BootPrefs.isDnsFilterEnabled(localContext)
+              )
+            }
+            var remoteOnlyUnlockChecked by remember(currentChild.id, childPerms?.allowLocalPinUnlock) {
+              mutableStateOf(
+                !(childPerms?.allowLocalPinUnlock ?: com.example.util.BootPrefs.isAllowLocalPinUnlock(localContext))
+              )
+            }
+
+            Column(
+              modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(Color(0xFF0E1727))
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+              verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+              Text(
+                text = "Анти-обход блокировок",
+                color = CyanLight,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.ExtraBold
+              )
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+              ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                  Text(
+                    text = "Защита Настроек Android",
+                    color = Color.White,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Bold
+                  )
+                  Text(
+                    text = "Блокирует без PIN: Частный DNS, VPN, Параметры разработчика, Автозапуск/Батарею, Дату/Время, Клоны, Второе пространство и Удаление",
+                    color = Slate400,
+                    fontSize = 10.sp,
+                    lineHeight = 13.sp
+                  )
+                }
+                Switch(
+                  checked = protectSettingsChecked,
+                  onCheckedChange = { enabled ->
+                    protectSettingsChecked = enabled
+                    com.example.util.BootPrefs.setProtectSettingsEnabled(localContext, enabled)
+                    val cid = currentChild.id
+                    onSendCloudCommand(cid, "SET_PROTECT_SETTINGS", if (enabled) "ON" else "OFF")
+                    pingScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                      com.example.data.cloud.RealtimeCloudRelay.publishAuthoritativeParentPolicy(cid)
+                    }
+                  },
+                  colors = SwitchDefaults.colors(
+                    checkedThumbColor = Color.White,
+                    checkedTrackColor = EmeraldShield
+                  )
+                )
+              }
+
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+              ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                  Text(
+                    text = "Щит при сбросе «Спец. возможностей»",
+                    color = Color.White,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Bold
+                  )
+                  Text(
+                    text = "После перезагрузки закрывает экран щитом, если Xiaomi/Android отключил «Спец. возможности»",
+                    color = Slate400,
+                    fontSize = 10.sp,
+                    lineHeight = 13.sp
+                  )
+                }
+                Switch(
+                  checked = a11yShieldChecked,
+                  onCheckedChange = { enabled ->
+                    a11yShieldChecked = enabled
+                    com.example.util.BootPrefs.setA11yTamperShieldEnabled(localContext, enabled)
+                    val cid = currentChild.id
+                    onSendCloudCommand(cid, "SET_A11Y_SHIELD", if (enabled) "ON" else "OFF")
+                    pingScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                      com.example.data.cloud.RealtimeCloudRelay.publishAuthoritativeParentPolicy(cid)
+                    }
+                  },
+                  colors = SwitchDefaults.colors(
+                    checkedThumbColor = Color.White,
+                    checkedTrackColor = EmeraldShield
+                  )
+                )
+              }
+
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+              ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                  Text(
+                    text = "Антиобход веб-фильтра (блок DoH)",
+                    color = Color.White,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Bold
+                  )
+                  Text(
+                    text = "Блокирует скрытый шифрованный DNS в браузерах, чтобы заблокированные сайты не открывались в обход фильтра",
+                    color = Slate400,
+                    fontSize = 10.sp,
+                    lineHeight = 13.sp
+                  )
+                }
+                Switch(
+                  checked = dohBlockChecked,
+                  onCheckedChange = { enabled ->
+                    dohBlockChecked = enabled
+                    com.example.util.BootPrefs.setDohBlockEnabled(localContext, enabled)
+                    val cid = currentChild.id
+                    onSendCloudCommand(cid, "SET_DOH_BLOCK", if (enabled) "ON" else "OFF")
+                    pingScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                      com.example.data.cloud.RealtimeCloudRelay.publishAuthoritativeParentPolicy(cid)
+                    }
+                  },
+                  colors = SwitchDefaults.colors(
+                    checkedThumbColor = Color.White,
+                    checkedTrackColor = EmeraldShield
+                  )
+                )
+              }
+
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+              ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                  Text(
+                    text = "Блокировать шторку для запрещённых программ",
+                    color = Color.White,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Bold
+                  )
+                  Text(
+                    text = "Сворачивает верхнюю шторку, чтобы ребёнок не читал сообщения и не отвечал в уведомлениях из заблокированных приложений",
+                    color = Slate400,
+                    fontSize = 10.sp,
+                    lineHeight = 13.sp
+                  )
+                }
+                Switch(
+                  checked = shadeGuardChecked,
+                  onCheckedChange = { enabled ->
+                    shadeGuardChecked = enabled
+                    com.example.util.BootPrefs.setShadeGuardEnabled(localContext, enabled)
+                    val cid = currentChild.id
+                    onSendCloudCommand(cid, "SET_SHADE_GUARD", if (enabled) "ON" else "OFF")
+                    pingScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                      com.example.data.cloud.RealtimeCloudRelay.publishAuthoritativeParentPolicy(cid)
+                    }
+                  },
+                  colors = SwitchDefaults.colors(
+                    checkedThumbColor = Color.White,
+                    checkedTrackColor = EmeraldShield
+                  )
+                )
+              }
+
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+              ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                  Text(
+                    text = "Сетевой DNS-фильтр сайтов (VPN)",
+                    color = Color.White,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Bold
+                  )
+                  Text(
+                    text = "Локально блокирует запрещённые сайты с ~0% расхода CPU (значок VPN). Можно отключить удалённо",
+                    color = Slate400,
+                    fontSize = 10.sp,
+                    lineHeight = 13.sp
+                  )
+                }
+                Switch(
+                  checked = dnsFilterChecked,
+                  onCheckedChange = { enabled ->
+                    dnsFilterChecked = enabled
+                    com.example.util.BootPrefs.setDnsFilterEnabled(localContext, enabled)
+                    val cid = currentChild.id
+                    onSendCloudCommand(cid, "SET_DNS_FILTER", if (enabled) "ON" else "OFF")
+                    pingScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                      com.example.data.cloud.RealtimeCloudRelay.publishAuthoritativeParentPolicy(cid)
+                    }
+                  },
+                  colors = SwitchDefaults.colors(
+                    checkedThumbColor = Color.White,
+                    checkedTrackColor = EmeraldShield
+                  )
+                )
+              }
+
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+              ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                  Text(
+                    text = "Только удалённая разблокировка",
+                    color = Color.White,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Bold
+                  )
+                  Text(
+                    text = "Скрывает кнопку ввода PIN на экране полной блокировки — снять блок может только родитель",
+                    color = Slate400,
+                    fontSize = 10.sp,
+                    lineHeight = 13.sp
+                  )
+                }
+                Switch(
+                  checked = remoteOnlyUnlockChecked,
+                  onCheckedChange = { remoteOnly ->
+                    remoteOnlyUnlockChecked = remoteOnly
+                    val allowLocalPin = !remoteOnly
+                    com.example.util.BootPrefs.setAllowLocalPinUnlock(localContext, allowLocalPin)
+                    val cid = currentChild.id
+                    onSendCloudCommand(cid, "SET_ALLOW_LOCAL_PIN", if (allowLocalPin) "ON" else "OFF")
+                    pingScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                      com.example.data.cloud.RealtimeCloudRelay.publishAuthoritativeParentPolicy(cid)
+                    }
+                  },
+                  colors = SwitchDefaults.colors(
+                    checkedThumbColor = Color.White,
+                    checkedTrackColor = RoseLock
+                  )
+                )
               }
             }
           }
