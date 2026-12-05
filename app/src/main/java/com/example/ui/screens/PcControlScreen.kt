@@ -1987,11 +1987,24 @@ fun PcControlScreen(
       PcEntryCard(
         entry = entry,
         isExpanded = expandedEntryName == entry.name,
+        isPending = entry.name.trim().lowercase() in pcState.pendingEntryNames,
         onToggleExpand = {
           expandedEntryName = if (expandedEntryName == entry.name) null else entry.name
         },
         onToggleEnabled = { enabled ->
           PcBlockerClient.toggleEntry(entry.name, enabled)
+        },
+        onAllowForHours = { hours ->
+          PcBlockerClient.allowEntryForHours(entry.name, hours)
+          expandedEntryName = null
+        },
+        onAllowCompletely = {
+          PcBlockerClient.allowEntryCompletely(entry.name)
+          expandedEntryName = null
+        },
+        onBlockPermanently = {
+          PcBlockerClient.blockEntryPermanently(entry.name)
+          expandedEntryName = null
         },
         onSaveLimit = { daily, total, from, to, closeTab ->
           PcBlockerClient.updateEntryLimit(entry.name, daily, total, from, to, closeTab)
@@ -3039,27 +3052,108 @@ fun PcControlScreen(
       }
     )
   }
+
+  // Pro.96: Показываем диалог пароля ТОЛЬКО если ПК реально отклонил команду по auth_error
+  pcState.authErrorMessage?.let { authErr ->
+    var quickPwd by remember(authErr) { mutableStateOf("") }
+    AlertDialog(
+      onDismissRequest = { PcBlockerClient.dismissAuthError() },
+      containerColor = Slate900,
+      title = {
+        Text("🔑 Требуется пароль панели ПК", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+      },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+          Text(authErr, color = RoseLock, fontSize = 12.sp, lineHeight = 16.sp)
+          OutlinedTextField(
+            value = quickPwd,
+            onValueChange = { quickPwd = it },
+            label = { Text("Пароль программы на ПК", fontSize = 12.sp) },
+            visualTransformation = PasswordVisualTransformation(),
+            singleLine = true,
+            colors = OutlinedTextFieldDefaults.colors(
+              focusedTextColor = Color.White,
+              unfocusedTextColor = Color.White,
+              focusedBorderColor = CyanLight,
+              unfocusedBorderColor = Slate400.copy(alpha = 0.4f),
+              focusedLabelColor = CyanLight,
+              unfocusedLabelColor = Slate400
+            ),
+            modifier = Modifier.fillMaxWidth()
+          )
+        }
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            if (quickPwd.isNotBlank()) {
+              PcBlockerClient.updatePcPasswordOnly(quickPwd)
+            } else {
+              PcBlockerClient.dismissAuthError()
+            }
+          },
+          colors = ButtonDefaults.buttonColors(containerColor = CyanLight, contentColor = Color.Black)
+        ) {
+          Text("Сохранить", fontWeight = FontWeight.Bold)
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { PcBlockerClient.dismissAuthError() }) {
+          Text("Закрыть", color = Slate400)
+        }
+      }
+    )
+  }
 }
 
 @Composable
 private fun PcEntryCard(
   entry: PcEntry,
   isExpanded: Boolean,
+  isPending: Boolean,
   onToggleExpand: () -> Unit,
   onToggleEnabled: (Boolean) -> Unit,
+  onAllowForHours: (Int) -> Unit,
+  onAllowCompletely: () -> Unit,
+  onBlockPermanently: () -> Unit,
   onSaveLimit: (daily: Int, total: Int, from: String, to: String, closeTab: Boolean) -> Unit,
   onResetCounter: () -> Unit,
   onDelete: () -> Unit
 ) {
-  var dailyStr by remember(entry.limit.daily) {
+  // Pro.96: Ключуем черновик по (entry.name, isExpanded), чтобы пакеты PC_STATE (каждые 4 с)
+  // НЕ стирали цифры и время прямо во время ввода родителем!
+  var dailyStr by remember(entry.name, isExpanded) {
     mutableStateOf(if (entry.limit.daily > 0) entry.limit.daily.toString() else "")
   }
-  var totalStr by remember(entry.limit.total) {
+  var totalStr by remember(entry.name, isExpanded) {
     mutableStateOf(if (entry.limit.total > 0) entry.limit.total.toString() else "")
   }
-  var fromStr by remember(entry.limit.from) { mutableStateOf(entry.limit.from) }
-  var toStr by remember(entry.limit.to) { mutableStateOf(entry.limit.to) }
-  var closeTab by remember(entry.limit.closeTab) { mutableStateOf(entry.limit.closeTab) }
+  var fromStr by remember(entry.name, isExpanded) { mutableStateOf(entry.limit.from) }
+  var toStr by remember(entry.name, isExpanded) { mutableStateOf(entry.limit.to) }
+  var closeTab by remember(entry.name, isExpanded) { mutableStateOf(entry.limit.closeTab) }
+  var validationError by remember(entry.name, isExpanded) { mutableStateOf<String?>(null) }
+
+  val hasAnyLimit = entry.limit.daily > 0 ||
+    entry.limit.total > 0 ||
+    (entry.limit.from.isNotBlank() && entry.limit.to.isNotBlank())
+  val isLimitExhausted = entry.enabled && entry.blocked && hasAnyLimit
+  val isPermanentlyBlocked = entry.enabled && entry.blocked && !hasAnyLimit
+  val isAllowedWithinLimit = entry.enabled && !entry.blocked
+
+  val limitSummary = remember(entry.limit, entry.text) {
+    val explicit = entry.text.trim()
+    if (explicit.isNotBlank()) {
+      explicit
+    } else {
+      buildList {
+        if (entry.limit.daily > 0) add("в день: ${entry.limit.daily} мин")
+        if (entry.limit.total > 0) add("всего: ${entry.limit.total} мин")
+        if (entry.limit.from.isNotBlank() && entry.limit.to.isNotBlank()) {
+          add("окно ${entry.limit.from}–${entry.limit.to}")
+        }
+      }.joinToString(" · ")
+    }
+  }
 
   val textFieldColors = OutlinedTextFieldDefaults.colors(
     focusedTextColor = Color.White,
@@ -3075,7 +3169,12 @@ private fun PcEntryCard(
     colors = CardDefaults.cardColors(containerColor = Slate900),
     border = BorderStroke(
       1.dp,
-      if (entry.blocked) RoseLock.copy(alpha = 0.6f) else if (entry.enabled) EmeraldShield.copy(alpha = 0.5f) else Slate800
+      when {
+        isPermanentlyBlocked -> RoseLock.copy(alpha = 0.6f)
+        isLimitExhausted -> AmberWarning.copy(alpha = 0.6f)
+        isAllowedWithinLimit -> EmeraldShield.copy(alpha = 0.6f)
+        else -> Slate800
+      }
     ),
     modifier = Modifier
       .fillMaxWidth()
@@ -3098,13 +3197,30 @@ private fun PcEntryCard(
             modifier = Modifier
               .size(38.dp)
               .clip(CircleShape)
-              .background(if (entry.blocked) RoseContainer else if (entry.enabled) EmeraldContainer else Slate800),
+              .background(
+                when {
+                  isPermanentlyBlocked -> RoseContainer
+                  isLimitExhausted -> AmberWarning.copy(alpha = 0.18f)
+                  isAllowedWithinLimit -> EmeraldContainer
+                  else -> Slate800
+                }
+              ),
             contentAlignment = Alignment.Center
           ) {
             Icon(
-              imageVector = if (entry.blocked) Icons.Default.Block else if (entry.enabled) Icons.Default.Shield else Icons.Default.CheckCircle,
+              imageVector = when {
+                isPermanentlyBlocked -> Icons.Default.Block
+                isLimitExhausted -> Icons.Default.Schedule
+                isAllowedWithinLimit -> Icons.Default.Shield
+                else -> Icons.Default.CheckCircle
+              },
               contentDescription = null,
-              tint = if (entry.blocked) RoseLock else if (entry.enabled) EmeraldShieldLight else Slate400,
+              tint = when {
+                isPermanentlyBlocked -> RoseLock
+                isLimitExhausted -> AmberWarning
+                isAllowedWithinLimit -> EmeraldShieldLight
+                else -> Slate400
+              },
               modifier = Modifier.size(18.dp)
             )
           }
@@ -3117,18 +3233,28 @@ private fun PcEntryCard(
             )
             Text(
               text = when {
-                entry.blocked -> "🔒 Заблокировано на ПК"
-                entry.enabled -> "✅ Доступно в рамках лимита"
-                else -> "Блокировка выключена"
+                isPermanentlyBlocked -> "🔒 Заблокировано постоянно"
+                isLimitExhausted -> "⏳ Лимит исчерпан / вне расписания"
+                isAllowedWithinLimit -> "✅ Разрешено по лимиту"
+                else -> "🟢 Разрешено полностью (блок выкл.)"
               },
               color = when {
-                entry.blocked -> RoseLock
-                entry.enabled -> EmeraldShieldLight
+                isPermanentlyBlocked -> RoseLock
+                isLimitExhausted -> AmberWarning
+                isAllowedWithinLimit -> EmeraldShieldLight
                 else -> Slate400
               },
               fontSize = 11.sp,
               fontWeight = FontWeight.SemiBold
             )
+            if (isPending) {
+              Text(
+                text = "⏳ Отправка на ПК…",
+                color = CyanLight,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold
+              )
+            }
             Text(
               text = buildString {
                 append("доменов: ${entry.domainsCount} · программ: ${entry.programsCount} · IP: ${entry.ipsCount}")
@@ -3137,10 +3263,10 @@ private fun PcEntryCard(
               color = Slate400,
               fontSize = 10.sp
             )
-            if (entry.text.isNotBlank() && !entry.blocked) {
+            if (limitSummary.isNotBlank() && entry.enabled) {
               Text(
-                text = entry.text,
-                color = AmberWarning,
+                text = limitSummary,
+                color = if (isAllowedWithinLimit) EmeraldShieldLight else AmberWarning,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold
               )
@@ -3154,7 +3280,7 @@ private fun PcEntryCard(
             onCheckedChange = onToggleEnabled,
             colors = SwitchDefaults.colors(
               checkedThumbColor = Color.White,
-              checkedTrackColor = EmeraldShield,
+              checkedTrackColor = if (isPermanentlyBlocked) RoseLock else EmeraldShield,
               uncheckedThumbColor = Slate400,
               uncheckedTrackColor = Slate800
             ),
@@ -3180,8 +3306,71 @@ private fun PcEntryCard(
             .padding(12.dp),
           verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+          // Pro.96: Быстрые кнопки разрешения на 1 / 2 / 3 часа и полная разблокировка (совместимо с ПК v5.4–v5.8)
           Text(
-            text = "⏱ Лимиты времени для «${entry.name}» (пусто или 0 — блокировать всегда при включённом тумблере)",
+            text = "⚡ Быстро разрешить «${entry.name}» на время (потом заблокируется само):",
+            color = EmeraldShieldLight,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold
+          )
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+          ) {
+            listOf(1, 2, 3).forEach { hrs ->
+              Button(
+                onClick = { onAllowForHours(hrs) },
+                colors = ButtonDefaults.buttonColors(
+                  containerColor = EmeraldContainer,
+                  contentColor = EmeraldShieldLight
+                ),
+                shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                modifier = Modifier
+                  .weight(1f)
+                  .height(36.dp)
+                  .testTag("pc_allow_${hrs}h_${entry.name}")
+              ) {
+                Text("+$hrs ч", fontWeight = FontWeight.ExtraBold, fontSize = 12.sp)
+              }
+            }
+          }
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+          ) {
+            if (entry.enabled) {
+              OutlinedButton(
+                onClick = onAllowCompletely,
+                border = BorderStroke(1.dp, EmeraldShieldLight.copy(alpha = 0.65f)),
+                shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                modifier = Modifier
+                  .weight(1f)
+                  .height(36.dp)
+                  .testTag("pc_allow_full_${entry.name}")
+              ) {
+                Text("Разрешить полностью", color = EmeraldShieldLight, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+              }
+            }
+            if (!isPermanentlyBlocked) {
+              OutlinedButton(
+                onClick = onBlockPermanently,
+                border = BorderStroke(1.dp, RoseLock.copy(alpha = 0.65f)),
+                shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                modifier = Modifier
+                  .weight(1f)
+                  .height(36.dp)
+                  .testTag("pc_block_perm_${entry.name}")
+              ) {
+                Text("Заблокировать сейчас", color = RoseLock, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+              }
+            }
+          }
+
+          Text(
+            text = "⏱ Точные лимиты и расписание (если задать лимит — правило включится автоматически):",
             color = Slate200,
             fontSize = 11.sp,
             fontWeight = FontWeight.SemiBold
@@ -3189,7 +3378,7 @@ private fun PcEntryCard(
           Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedTextField(
               value = dailyStr,
-              onValueChange = { dailyStr = it },
+              onValueChange = { dailyStr = it.filter { ch -> ch.isDigit() }; validationError = null },
               label = { Text("В день, мин", fontSize = 11.sp) },
               singleLine = true,
               colors = textFieldColors,
@@ -3197,7 +3386,7 @@ private fun PcEntryCard(
             )
             OutlinedTextField(
               value = totalStr,
-              onValueChange = { totalStr = it },
+              onValueChange = { totalStr = it.filter { ch -> ch.isDigit() }; validationError = null },
               label = { Text("Всего, мин", fontSize = 11.sp) },
               singleLine = true,
               colors = textFieldColors,
@@ -3207,7 +3396,7 @@ private fun PcEntryCard(
           Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedTextField(
               value = fromStr,
-              onValueChange = { fromStr = it },
+              onValueChange = { fromStr = it; validationError = null },
               label = { Text("Разрешено с (ЧЧ:ММ)", fontSize = 11.sp) },
               placeholder = { Text("14:00", fontSize = 11.sp) },
               singleLine = true,
@@ -3216,12 +3405,21 @@ private fun PcEntryCard(
             )
             OutlinedTextField(
               value = toStr,
-              onValueChange = { toStr = it },
+              onValueChange = { toStr = it; validationError = null },
               label = { Text("до (ЧЧ:ММ)", fontSize = 11.sp) },
               placeholder = { Text("20:00", fontSize = 11.sp) },
               singleLine = true,
               colors = textFieldColors,
               modifier = Modifier.weight(1f)
+            )
+          }
+
+          validationError?.let { err ->
+            Text(
+              text = "⚠️ $err",
+              color = RoseLock,
+              fontSize = 11.sp,
+              fontWeight = FontWeight.SemiBold
             )
           }
 
@@ -3247,11 +3445,22 @@ private fun PcEntryCard(
           ) {
             Button(
               onClick = {
+                val normFrom = PcBlockerClient.normalizePcTimeHm(fromStr)
+                val normTo = PcBlockerClient.normalizePcTimeHm(toStr)
+                if (normFrom == null || normTo == null) {
+                  validationError = "Укажите корректное время в формате ЧЧ:ММ (например 09:00 и 21:00)"
+                  return@Button
+                }
+                if (normFrom.isNotBlank() != normTo.isNotBlank()) {
+                  validationError = "Заполните оба поля «с» и «до» или оставьте оба пустыми"
+                  return@Button
+                }
+                validationError = null
                 onSaveLimit(
                   dailyStr.toIntOrNull() ?: 0,
                   totalStr.toIntOrNull() ?: 0,
-                  fromStr,
-                  toStr,
+                  normFrom,
+                  normTo,
                   closeTab
                 )
               },

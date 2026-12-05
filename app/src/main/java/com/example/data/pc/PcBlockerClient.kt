@@ -158,6 +158,10 @@ data class PcConnectionState(
   val chatTrayEnabled: Boolean = false,
   /** История сообщений чата с ПК. */
   val chatMessages: List<PcChatMessage> = emptyList(),
+  /** Непустая ошибка авторизации (пароль панели ПК), если ПК отклонил изменение. */
+  val authErrorMessage: String? = null,
+  /** Имена правил (lowercase), для которых команда ещё ждёт подтверждения от ПК. */
+  val pendingEntryNames: Set<String> = emptySet(),
   val statusMessage: String? = null
 )
 
@@ -431,16 +435,138 @@ object PcBlockerClient {
   @Volatile
   private var pcActivityResetAtMs: Long = 0L
 
-  // Очередь команд + Optimistic Lock: пока изменение правила не подтверждено ПК,
-  // старый входящий PC_STATE не должен откатывать UI. Команда повторяется по
-  // LAN+P2P до получения обновлённого состояния (или до 5 попыток).
-  private data class PendingCmd(val action: String, val data: JSONObject, val createdAtMs: Long)
+  // Pro.96: Запоминаем, с какого топика (v34 или v33) реально отвечает ПК, чтобы отправлять
+  // команды строго в ОДИН топик и не дублировать /api/toggle на ПК v5.4–v5.8.
+  @Volatile
+  private var observedPcTopicRoot: String = ""
 
-  private val pendingCommands = ConcurrentHashMap<String, PendingCmd>()
+  // Очередь команд + Optimistic Lock с подтверждением по PC_STATE:
+  // как только ПК вернул ожидаемое состояние — повтор немедленно отменяется!
+  internal data class PendingEntryMutation(
+    val key: String,
+    val entryNameLower: String,
+    val action: String,
+    val data: JSONObject,
+    val expectedEnabled: Boolean? = null,
+    val expectedLimit: PcEntryLimit? = null,
+    val expectDeleted: Boolean = false,
+    val singleChannelOnly: Boolean = false,
+    val maxRetries: Int = 3,
+    val retryDelayMs: Long = 6_000L,
+    val createdAtMs: Long = System.currentTimeMillis()
+  )
+
+  private val pendingMutations = ConcurrentHashMap<String, PendingEntryMutation>()
   private val optimisticEntries = ConcurrentHashMap<String, PcEntry>()
   private val optimisticDeleted = ConcurrentHashMap<String, Long>()
   private val optimisticExpiryMs = ConcurrentHashMap<String, Long>()
   private const val OPTIMISTIC_HOLD_MS = 10_000L
+
+  internal fun resolveSinglePcCmdTopic(
+    code: String,
+    observedTopicRoot: String = this.observedPcTopicRoot,
+    pcScriptVersion: String = _state.value.pcScriptVersion
+  ): String {
+    val cleanCode = code.trim().ifBlank { "101-701" }
+    val root = when {
+      observedTopicRoot == DirectP2pSocketEngine.TOPIC_ROOT -> DirectP2pSocketEngine.TOPIC_ROOT
+      observedTopicRoot == DirectP2pSocketEngine.TOPIC_ROOT_LEGACY_PC -> DirectP2pSocketEngine.TOPIC_ROOT_LEGACY_PC
+      else -> {
+        val minor = pcScriptVersion.trim().substringAfter(".", "").takeWhile { it.isDigit() }.toIntOrNull()
+        if (minor != null && minor >= 5) DirectP2pSocketEngine.TOPIC_ROOT else DirectP2pSocketEngine.TOPIC_ROOT_LEGACY_PC
+      }
+    }
+    return "$root/pc_cmd/$cleanCode"
+  }
+
+  internal fun shouldAllowMutatingPcCommand(
+    configuredPcId: String,
+    codeExplicitlySet: Boolean,
+    isOnline: Boolean,
+    lastSyncMs: Long
+  ): Boolean {
+    return configuredPcId.isNotBlank() || codeExplicitlySet || isOnline || lastSyncMs > 0L
+  }
+
+  /**
+   * Нормализует ввод времени («9:00», «9.5», «09 00», «9:05») в строгий формат «ЧЧ:ММ».
+   * Пустая строка -> «». Невалидное время -> null.
+   */
+  fun normalizePcTimeHm(raw: String): String? {
+    val clean = raw.trim()
+    if (clean.isBlank()) return ""
+    val normalizedSep = clean.replace('.', ':').replace(' ', ':').replace('-', ':')
+    val parts = normalizedSep.split(':').filter { it.isNotBlank() }
+    if (parts.size != 2) return null
+    val h = parts[0].toIntOrNull() ?: return null
+    val m = parts[1].toIntOrNull() ?: return null
+    if (h !in 0..23 || m !in 0..59) return null
+    return String.format(Locale.US, "%02d:%02d", h, m)
+  }
+
+  /** Вычисляет окно «ЧЧ:ММ» -> «ЧЧ:ММ» на +hours часов от текущего момента (с учётом перехода через 00:00). */
+  fun computeQuickAllowWindow(hours: Int, nowCal: Calendar = Calendar.getInstance()): Pair<String, String> {
+    val safeHours = hours.coerceIn(1, 23)
+    val startCal = (nowCal.clone() as Calendar)
+    val endCal = (nowCal.clone() as Calendar).apply { add(Calendar.HOUR_OF_DAY, safeHours) }
+    val fromHm = String.format(Locale.US, "%02d:%02d", startCal.get(Calendar.HOUR_OF_DAY), startCal.get(Calendar.MINUTE))
+    val toHm = String.format(Locale.US, "%02d:%02d", endCal.get(Calendar.HOUR_OF_DAY), endCal.get(Calendar.MINUTE))
+    return fromHm to toHm
+  }
+
+  internal fun isMutationConfirmedByEntry(
+    expectedEnabled: Boolean?,
+    expectedLimit: PcEntryLimit?,
+    expectDeleted: Boolean,
+    parsedEntry: PcEntry?
+  ): Boolean {
+    if (expectDeleted) return parsedEntry == null
+    if (parsedEntry == null) return false
+    if (expectedEnabled != null && parsedEntry.enabled != expectedEnabled) return false
+    if (expectedLimit != null) {
+      val lim = parsedEntry.limit
+      if (lim.daily != expectedLimit.daily) return false
+      if (lim.total != expectedLimit.total) return false
+      if (lim.from.trim() != expectedLimit.from.trim()) return false
+      if (lim.to.trim() != expectedLimit.to.trim()) return false
+      if (lim.closeTab != expectedLimit.closeTab) return false
+    }
+    return true
+  }
+
+  private fun currentPendingEntryNames(): Set<String> =
+    pendingMutations.values.map { it.entryNameLower }.filter { it.isNotBlank() }.toSet()
+
+  private fun clearAllPendingMutationsOnAuthError() {
+    pendingMutations.clear()
+    optimisticEntries.clear()
+    optimisticExpiryMs.clear()
+    optimisticDeleted.clear()
+  }
+
+  internal fun reconcilePendingMutationsWithEntries(parsedEntries: List<PcEntry>, authError: String = "") {
+    if (authError.isNotBlank()) {
+      clearAllPendingMutationsOnAuthError()
+      return
+    }
+    val byName = parsedEntries.associateBy { it.name.trim().lowercase() }
+    val confirmedEntries = mutableSetOf<String>()
+    for ((key, mut) in pendingMutations.entries.toList()) {
+      val parsed = byName[mut.entryNameLower]
+      if (isMutationConfirmedByEntry(mut.expectedEnabled, mut.expectedLimit, mut.expectDeleted, parsed)) {
+        pendingMutations.remove(key)
+        confirmedEntries.add(mut.entryNameLower)
+      }
+    }
+    for (entryLower in confirmedEntries) {
+      val stillHasPending = pendingMutations.values.any { it.entryNameLower == entryLower }
+      if (!stillHasPending) {
+        optimisticEntries.remove(entryLower)
+        optimisticExpiryMs.remove(entryLower)
+        optimisticDeleted.remove(entryLower)
+      }
+    }
+  }
 
   private fun setOptimisticEntry(entry: PcEntry) {
     val key = entry.name.trim().lowercase()
@@ -454,33 +580,112 @@ object PcBlockerClient {
     optimisticEntries.remove(key)
   }
 
-  private fun dispatchCommand(action: String, data: JSONObject) {
+  /**
+   * Pro.96: Строго одноканальная отправка для команд изменения правил:
+   * если активен LAN HTTP и он успешно выполнил команду — НЕ шлём дубль по P2P.
+   * Если LAN недоступен — шлём через P2P (для /api/toggle строго в 1 сокет и 1 топик).
+   */
+  private fun dispatchCommand(
+    action: String,
+    data: JSONObject,
+    singleChannelOnly: Boolean = (action == "/api/toggle"),
+    preferSingleChannelP2p: Boolean = true
+  ) {
     loadPersistedPcIdentity()
-    sendP2pCommand(action, data)
     if (_state.value.isLanHttpAuthenticated) {
       scope.launch(Dispatchers.IO) {
-        postLanAction(action, data)
+        val lanOk = postLanAction(action, data)
+        if (!lanOk) {
+          sendP2pCommand(action, data, singleChannelOnly = singleChannelOnly || preferSingleChannelP2p)
+        }
+      }
+    } else {
+      sendP2pCommand(action, data, singleChannelOnly = singleChannelOnly || preferSingleChannelP2p)
+    }
+  }
+
+  private fun sendCommandWithRetry(
+    action: String,
+    data: JSONObject,
+    expectedEnabled: Boolean? = null,
+    expectedLimit: PcEntryLimit? = null,
+    expectDeleted: Boolean = false
+  ) {
+    val entryName = data.optString("name", "").trim()
+    val entryLower = entryName.lowercase()
+    val key = "$action:$entryLower"
+    val isToggle = action == "/api/toggle"
+    val maxRetries = if (isToggle) 2 else 3
+    val retryDelayMs = 6_000L
+    val mutation = PendingEntryMutation(
+      key = key,
+      entryNameLower = entryLower,
+      action = action,
+      data = data,
+      expectedEnabled = expectedEnabled,
+      expectedLimit = expectedLimit,
+      expectDeleted = expectDeleted,
+      singleChannelOnly = isToggle,
+      maxRetries = maxRetries,
+      retryDelayMs = retryDelayMs,
+      createdAtMs = System.currentTimeMillis()
+    )
+    pendingMutations[key] = mutation
+    _state.value = _state.value.copy(pendingEntryNames = currentPendingEntryNames())
+    dispatchCommand(action, data, singleChannelOnly = isToggle, preferSingleChannelP2p = true)
+    scope.launch {
+      var attempts = 0
+      while (isActive) {
+        delay(retryDelayMs)
+        val activeMut = pendingMutations[key]
+        if (activeMut == null || activeMut.createdAtMs != mutation.createdAtMs) return@launch
+        // Дополнительная страховка: если текущее состояние уже совпало с ожидаемым — останавливаемся!
+        val currentEntry = _state.value.entries.firstOrNull { it.name.trim().lowercase() == entryLower }
+        if (optimisticExpiryMs[entryLower]?.let { System.currentTimeMillis() >= it } != false &&
+          isMutationConfirmedByEntry(expectedEnabled, expectedLimit, expectDeleted, currentEntry)
+        ) {
+          pendingMutations.remove(key)
+          _state.value = _state.value.copy(pendingEntryNames = currentPendingEntryNames())
+          return@launch
+        }
+        attempts++
+        if (attempts > maxRetries) {
+          pendingMutations.remove(key)
+          _state.value = _state.value.copy(pendingEntryNames = currentPendingEntryNames())
+          return@launch
+        }
+        // Повторяем только если ПК реально не подтвердил изменение (для toggle — строго 1 канал!).
+        dispatchCommand(
+          action = action,
+          data = data,
+          singleChannelOnly = isToggle,
+          preferSingleChannelP2p = isToggle
+        )
       }
     }
   }
 
-  private fun sendCommandWithRetry(action: String, data: JSONObject) {
-    val key = action + ":" + data.optString("name", "")
-    pendingCommands[key] = PendingCmd(action, data, System.currentTimeMillis())
-    dispatchCommand(action, data)
-    scope.launch {
-      var attempts = 0
-      while (isActive) {
-        delay(8_000L)
-        if (!pendingCommands.containsKey(key)) return@launch
-        attempts++
-        if (attempts > 5) {
-          pendingCommands.remove(key)
-          return@launch
-        }
-        dispatchCommand(action, data)
-      }
+  /** Быстрое сохранение пароля панели ПК (например, из диалога при auth_error) без сброса IP/кода. */
+  fun updatePcPasswordOnly(password: String) {
+    val clean = password.trim()
+    if (clean.isBlank()) return
+    loadPersistedPcIdentity()
+    pcPassword = clean
+    pcPrefs()?.edit()?.putString("pc_password", clean)?.apply()
+    _state.value = _state.value.copy(
+      authErrorMessage = null,
+      statusMessage = "🔑 Пароль панели ПК сохранён — повторите действие"
+    )
+    val cur = _state.value
+    if (cur.lanIp.isNotBlank() && !forceP2pOnlyMode) {
+      connectLanWithPassword(cur.lanIp, cur.port, clean, configuredCode)
+    } else {
+      requestSync()
     }
+  }
+
+  fun dismissAuthError() {
+    _state.value = _state.value.copy(authErrorMessage = null)
   }
 
   /**
@@ -725,13 +930,18 @@ object PcBlockerClient {
     return if (raw < 10_000_000_000.0) (raw * 1000.0).toLong() else raw.toLong()
   }
 
-  fun ingestP2pStateJson(msg: JSONObject) {
+  fun ingestP2pStateJson(msg: JSONObject, topic: String = "") {
     // Телефону ребёнка пакеты о ПК не нужны: не тратим его батарею и не пишем чужую историю.
     if (DirectP2pSocketEngine.currentRole == "CHILD") return
     loadPersistedPcIdentity()
     val msgCode = msg.optString("pairing_code", "").trim()
     val msgPcId = msg.optString("pc_id", "").trim()
     if (!matchesConfiguredPc(msgCode, msgPcId)) return
+    if (topic.startsWith(DirectP2pSocketEngine.TOPIC_ROOT)) {
+      observedPcTopicRoot = DirectP2pSocketEngine.TOPIC_ROOT
+    } else if (topic.startsWith(DirectP2pSocketEngine.TOPIC_ROOT_LEGACY_PC)) {
+      observedPcTopicRoot = DirectP2pSocketEngine.TOPIC_ROOT_LEGACY_PC
+    }
     val pktTs = extractPcPacketTimestampMs(msg)
     val now = System.currentTimeMillis()
     // Пункт 7: Если пакет PC_STATE старше 35 секунд (retained-пакет на брокере при выключенном ПК) —
@@ -767,11 +977,16 @@ object PcBlockerClient {
       } else {
         parsed
       }
-      val statusErr = msg.optString("auth_error", "")
+      val statusErr = msg.optString("auth_error", "").trim()
       _state.value = if (statusErr.isNotBlank()) {
-        finalState.copy(statusMessage = statusErr)
+        clearAllPendingMutationsOnAuthError()
+        finalState.copy(
+          authErrorMessage = statusErr,
+          pendingEntryNames = emptySet(),
+          statusMessage = statusErr
+        )
       } else {
-        finalState
+        finalState.copy(authErrorMessage = null)
       }
     } catch (_: Exception) {}
   }
@@ -1496,22 +1711,21 @@ object PcBlockerClient {
     false
   }
 
-  private fun sendP2pCommand(action: String, data: JSONObject) {
+  private fun sendP2pCommand(action: String, data: JSONObject, singleChannelOnly: Boolean = false) {
     // Просмотр (синхронизация/снимок/поток) должен работать сразу, даже пока ПК ещё
-    // не опознан по pc_id. Блокируем только ИЗМЕНЕНИЕ правил, чтобы не задеть чужой ПК.
+    // не опознан. Изменение правил разрешаем также если уже был живой контакт с ПК (совместимо с v5.4 без pc_id).
     val isReadOnly = action == "/api/sync" || action == "/api/screen" ||
       action == "/api/screenshot_hd" || action == "/api/record_start" ||
       action == "/api/record_stop" || action == "/api/stream_start" || action == "/api/stream_stop" ||
       action == "/api/chat/send" || action == "/api/chat/config"
-    if (!isReadOnly && configuredPcId.isBlank() && !codeExplicitlySet) {
-      _state.value = _state.value.copy(
+    val curState = _state.value
+    if (!isReadOnly && !shouldAllowMutatingPcCommand(configuredPcId, codeExplicitlySet, curState.isOnline, curState.lastSyncMs)) {
+      _state.value = curState.copy(
         statusMessage = "Укажите код P2P компьютера в «⚙ Настройка подключения к ПК»"
       )
       return
     }
     val code = configuredCode.trim().ifBlank { "101-701" }
-    // Только свой код: раньше команда дублировалась ещё и на 101-701, из-за чего
-    // можно было случайно управлять ЧУЖИМ компьютером с кодом по умолчанию.
     val pkt = JSONObject().apply {
       put("type", "PC_CMD")
       put("pairing_code", code)
@@ -1521,6 +1735,25 @@ object PcBlockerClient {
       }
       put("data", data)
       put("ts", System.currentTimeMillis())
+    }
+    if (singleChannelOnly || !isReadOnly) {
+      // Pro.96: Для изменения правил шлём СТРОГО в ОДИН подтверждённый топик (не дублируем v33 + v34).
+      // Для /api/toggle дополнительно используем строго 1 активный сокет — на ПК v5.4–v5.8 ноль двойных переключений!
+      val targetTopic = resolveSinglePcCmdTopic(code)
+      if (singleChannelOnly) {
+        DirectP2pSocketEngine.publishSingleChannelPacket(
+          topic = targetTopic,
+          json = pkt,
+          retain = false
+        )
+      } else {
+        DirectP2pSocketEngine.publishTcpSocketPacket(
+          topic = targetTopic,
+          json = pkt,
+          retain = false
+        )
+      }
+      return
     }
     DirectP2pSocketEngine.publishTcpSocketPacket(
       topic = "${DirectP2pSocketEngine.TOPIC_ROOT}/pc_cmd/$code",
@@ -1716,44 +1949,214 @@ object PcBlockerClient {
   }
 
   fun toggleEntry(name: String, enabled: Boolean) {
-    // Оптимистичное обновление UI
+    val keyLower = name.trim().lowercase()
+    val currentEntry = _state.value.entries.firstOrNull { it.name.trim().lowercase() == keyLower }
+    val pendingToggle = pendingMutations["/api/toggle:$keyLower"]
+    // Pro.96: Не отправляем лишний /api/toggle, если правило уже в нужном состоянии (защита от инверсии на v5.4).
+    if (currentEntry != null && currentEntry.enabled == enabled && pendingToggle == null) {
+      return
+    }
     val updatedEntries = _state.value.entries.map {
-      if (it.name == name) {
+      if (it.name.trim().lowercase() == keyLower) {
         val hasLim = it.limit.daily > 0 || it.limit.total > 0 || (it.limit.from.isNotBlank() && it.limit.to.isNotBlank())
-        it.copy(enabled = enabled, blocked = if (!enabled) false else !hasLim || it.blocked)
+        it.copy(
+          enabled = enabled,
+          blocked = if (!enabled) false else !hasLim || it.blocked
+        )
       } else it
     }
     _state.value = _state.value.copy(
       entries = updatedEntries,
-      statusMessage = if (enabled) "Правило «$name» включено" else "Правило «$name» выключено"
+      statusMessage = if (enabled) "Правило «$name» включено" else "✅ Блокировка «$name» снята (разрешено полностью)"
     )
-    updatedEntries.firstOrNull { it.name == name }?.let { setOptimisticEntry(it) }
+    updatedEntries.firstOrNull { it.name.trim().lowercase() == keyLower }?.let { setOptimisticEntry(it) }
     val data = JSONObject().apply {
       put("name", name)
       put("enabled", enabled)
     }
-    sendCommandWithRetry("/api/toggle", data)
+    sendCommandWithRetry(
+      action = "/api/toggle",
+      data = data,
+      expectedEnabled = enabled
+    )
   }
 
-  fun updateEntryLimit(name: String, daily: Int, total: Int, from: String, to: String, closeTab: Boolean) {
-    val newLim = PcEntryLimit(daily = daily, total = total, from = from.trim(), to = to.trim(), closeTab = closeTab)
+  /**
+   * Pro.96: Быстрая разблокировка программы/сайта на ПК на N часов (+1 ч, +2 ч, +3 ч).
+   * Полностью совместимо с ПК v5.4–v5.8: задаёт окно с текущего ЧЧ:ММ до ЧЧ:ММ+Nч,
+   * обнуляет дневной/общий лимит (чтобы потраченные ранее минуты не блокировали доступ),
+   * и включает правило только если оно было выключено.
+   */
+  fun allowEntryForHours(name: String, hours: Int) {
+    val safeHours = hours.coerceIn(1, 23)
+    val keyLower = name.trim().lowercase()
+    val currentEntry = _state.value.entries.firstOrNull { it.name.trim().lowercase() == keyLower }
+    val wasEnabled = currentEntry?.enabled ?: true
+    val closeTab = currentEntry?.limit?.closeTab ?: true
+    val (fromHm, toHm) = computeQuickAllowWindow(safeHours)
+    val newLim = PcEntryLimit(daily = 0, total = 0, from = fromHm, to = toHm, closeTab = closeTab)
     val updatedEntries = _state.value.entries.map {
-      if (it.name == name) it.copy(limit = newLim) else it
+      if (it.name.trim().lowercase() == keyLower) {
+        it.copy(
+          enabled = true,
+          blocked = false,
+          limit = newLim,
+          text = "разрешено $fromHm–$toHm (+$safeHours ч)"
+        )
+      } else it
     }
     _state.value = _state.value.copy(
       entries = updatedEntries,
-      statusMessage = "Лимиты для «$name» сохранены"
+      statusMessage = "✅ «$name» разрешено до $toHm (+$safeHours ч), затем заблокируется автоматически"
     )
-    updatedEntries.firstOrNull { it.name == name }?.let { setOptimisticEntry(it) }
-    val data = JSONObject().apply {
+    updatedEntries.firstOrNull { it.name.trim().lowercase() == keyLower }?.let { setOptimisticEntry(it) }
+
+    val limitData = JSONObject().apply {
       put("name", name)
-      put("daily", daily)
-      put("total", total)
-      put("from", from.trim())
-      put("to", to.trim())
+      put("daily", 0)
+      put("total", 0)
+      put("from", fromHm)
+      put("to", toHm)
       put("close_tab", closeTab)
     }
-    sendCommandWithRetry("/api/limit", data)
+    sendCommandWithRetry(
+      action = "/api/limit",
+      data = limitData,
+      expectedLimit = newLim
+    )
+    if (!wasEnabled) {
+      scope.launch {
+        delay(350L)
+        val toggleData = JSONObject().apply {
+          put("name", name)
+          put("enabled", true)
+        }
+        sendCommandWithRetry(
+          action = "/api/toggle",
+          data = toggleData,
+          expectedEnabled = true
+        )
+      }
+    }
+  }
+
+  /** Полностью снимает блокировку программы на ПК без ограничений по времени. */
+  fun allowEntryCompletely(name: String) {
+    toggleEntry(name, enabled = false)
+  }
+
+  /** Возвращает постоянную блокировку (очищает временные лимиты и включает правило). */
+  fun blockEntryPermanently(name: String) {
+    val keyLower = name.trim().lowercase()
+    val currentEntry = _state.value.entries.firstOrNull { it.name.trim().lowercase() == keyLower }
+    val wasEnabled = currentEntry?.enabled ?: false
+    val closeTab = currentEntry?.limit?.closeTab ?: true
+    val emptyLim = PcEntryLimit(daily = 0, total = 0, from = "", to = "", closeTab = closeTab)
+    val updatedEntries = _state.value.entries.map {
+      if (it.name.trim().lowercase() == keyLower) {
+        it.copy(enabled = true, blocked = true, limit = emptyLim, text = "")
+      } else it
+    }
+    _state.value = _state.value.copy(
+      entries = updatedEntries,
+      statusMessage = "🔒 «$name» заблокировано постоянно на ПК"
+    )
+    updatedEntries.firstOrNull { it.name.trim().lowercase() == keyLower }?.let { setOptimisticEntry(it) }
+
+    val limitData = JSONObject().apply {
+      put("name", name)
+      put("daily", 0)
+      put("total", 0)
+      put("from", "")
+      put("to", "")
+      put("close_tab", closeTab)
+    }
+    sendCommandWithRetry(
+      action = "/api/limit",
+      data = limitData,
+      expectedLimit = emptyLim
+    )
+    if (!wasEnabled) {
+      scope.launch {
+        delay(350L)
+        val toggleData = JSONObject().apply {
+          put("name", name)
+          put("enabled", true)
+        }
+        sendCommandWithRetry(
+          action = "/api/toggle",
+          data = toggleData,
+          expectedEnabled = true
+        )
+      }
+    }
+  }
+
+  fun updateEntryLimit(name: String, daily: Int, total: Int, from: String, to: String, closeTab: Boolean) {
+    val normFrom = normalizePcTimeHm(from) ?: from.trim()
+    val normTo = normalizePcTimeHm(to) ?: to.trim()
+    val safeDaily = daily.coerceAtLeast(0)
+    val safeTotal = total.coerceAtLeast(0)
+    val newLim = PcEntryLimit(daily = safeDaily, total = safeTotal, from = normFrom, to = normTo, closeTab = closeTab)
+    val hasAnyLimit = safeDaily > 0 || safeTotal > 0 || (normFrom.isNotBlank() && normTo.isNotBlank())
+    val keyLower = name.trim().lowercase()
+    val currentEntry = _state.value.entries.firstOrNull { it.name.trim().lowercase() == keyLower }
+    val wasEnabled = currentEntry?.enabled ?: false
+    val shouldAutoEnable = hasAnyLimit && !wasEnabled
+    val targetEnabled = if (shouldAutoEnable) true else wasEnabled
+
+    val updatedEntries = _state.value.entries.map {
+      if (it.name.trim().lowercase() == keyLower) {
+        it.copy(
+          enabled = targetEnabled,
+          blocked = if (!targetEnabled) false else !hasAnyLimit,
+          limit = newLim,
+          text = buildString {
+            val parts = mutableListOf<String>()
+            if (safeDaily > 0) parts.add("в день: $safeDaily мин")
+            if (safeTotal > 0) parts.add("всего: $safeTotal мин")
+            if (normFrom.isNotBlank() && normTo.isNotBlank()) parts.add("разрешено $normFrom–$normTo")
+            append(parts.joinToString(" · "))
+          }
+        )
+      } else it
+    }
+    _state.value = _state.value.copy(
+      entries = updatedEntries,
+      statusMessage = if (shouldAutoEnable) {
+        "✅ Лимиты для «$name» сохранены, правило активировано"
+      } else {
+        "✅ Лимиты для «$name» сохранены"
+      }
+    )
+    updatedEntries.firstOrNull { it.name.trim().lowercase() == keyLower }?.let { setOptimisticEntry(it) }
+    val data = JSONObject().apply {
+      put("name", name)
+      put("daily", safeDaily)
+      put("total", safeTotal)
+      put("from", normFrom)
+      put("to", normTo)
+      put("close_tab", closeTab)
+    }
+    sendCommandWithRetry(
+      action = "/api/limit",
+      data = data,
+      expectedLimit = newLim
+    )
+    if (shouldAutoEnable) {
+      scope.launch {
+        delay(350L)
+        val toggleData = JSONObject().apply {
+          put("name", name)
+          put("enabled", true)
+        }
+        sendCommandWithRetry(
+          action = "/api/toggle",
+          data = toggleData,
+          expectedEnabled = true
+        )
+      }
+    }
   }
 
   fun resetEntryCounter(name: String) {
@@ -1884,7 +2287,7 @@ object PcBlockerClient {
       put("ips", JSONArray(normIps))
       put("keywords", JSONArray(normKws))
     }
-    sendCommandWithRetry("/api/add", data)
+    sendCommandWithRetry("/api/add", data, expectedEnabled = true)
   }
 
   /** Мгновенно закрывает конкретную открытую вкладку браузера на ПК (без закрытия всего браузера). */
@@ -1926,7 +2329,8 @@ object PcBlockerClient {
       put("proc", proc.trim().lowercase())
       if (domain.isNotBlank()) put("domain", domain.trim().lowercase())
     }
-    sendCommandWithRetry("/api/block_tab", data)
+    data.put("name", ruleLabel)
+    sendCommandWithRetry("/api/block_tab", data, expectedEnabled = true)
   }
 
   /** Мгновенно закрывает запущенный процесс (.exe) на ПК прямо сейчас (разово). */
@@ -1967,7 +2371,7 @@ object PcBlockerClient {
     val data = JSONObject().apply {
       put("name", name)
     }
-    sendCommandWithRetry("/api/delete", data)
+    sendCommandWithRetry("/api/delete", data, expectDeleted = true)
   }
 
   fun parseStateJson(
@@ -2275,8 +2679,9 @@ object PcBlockerClient {
       computerTotalSec = msg.optInt("computer_total_sec", current.computerTotalSec),
       fullLock = fullState,
       entries = if (parsedEntries.isNotEmpty()) {
-        // Optimistic Lock: пока изменение/добавление правила не подтверждено, держим локальную
-        // версию и не даём старому PC_STATE откатить UI. Удалённые — не возвращаем.
+        // Pro.96: Сначала сверяем входящее состояние ПК с очередью ожидающих команд.
+        // Как только ПК подтвердил изменение — немедленно отменяем повторы и снимаем optimistic lock!
+        reconcilePendingMutationsWithEntries(parsedEntries, msg.optString("auth_error", ""))
         val nowMs = System.currentTimeMillis()
         val mergedParsed = parsedEntries
           .filterNot { e ->
@@ -2326,6 +2731,7 @@ object PcBlockerClient {
       lastScreenshotAtMs = if (shotTs > 0L) shotTs else current.lastScreenshotAtMs,
       chatTrayEnabled = resolvedChatTray,
       chatMessages = mergePcChatLists(current.chatMessages, incomingChatList),
+      pendingEntryNames = currentPendingEntryNames(),
       lastSyncMs = System.currentTimeMillis()
     )
   }

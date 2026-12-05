@@ -2895,6 +2895,60 @@ object DirectP2pSocketEngine {
     return true
   }
 
+  /**
+   * Pro.96: Отправка пакета строго по ОДНОМУ активному каналу (без рассылки сразу по всем
+   * брокерам и WebSocket-сокетам). Критично для команд управления ПК (особенно /api/toggle на v5.4),
+   * чтобы команда не приходила 2–4 раза подряд и не переключала правило обратно.
+   */
+  fun publishSingleChannelPacket(topic: String, json: JSONObject, retain: Boolean = false): Boolean {
+    val packetBytes = buildPublishPacket(topic, json, retain)
+    // 1. Приоритет: VPS/Cloudflare Relay (если активен — самый быстрый и единственный канал)
+    if (vpsEnabled && vpsConnected) {
+      try {
+        if (vpsWebSocket?.send(ByteString.of(*packetBytes)) == true) {
+          return true
+        }
+      } catch (_: Exception) {}
+      vpsRawTcpOut?.let { rawOut ->
+        scope.launch(Dispatchers.IO) {
+          try {
+            synchronized(rawOut) {
+              rawOut.write(packetBytes)
+              rawOut.flush()
+            }
+          } catch (_: Exception) {}
+        }
+        return true
+      }
+    }
+    // 2. Первый живой глобальный TCP MQTT-сокет (ровно один брокер)
+    for (out in globalTcpOuts.toList()) {
+      scope.launch(Dispatchers.IO) {
+        try {
+          synchronized(out) {
+            out.write(packetBytes)
+            out.flush()
+          }
+        } catch (_: Exception) {
+          globalTcpOuts.remove(out)
+        }
+      }
+      return true
+    }
+    // 3. Первый живой публичный WebSocket MQTT-канал
+    for (ws in publicWssSockets.toList()) {
+      try {
+        if (ws.send(ByteString.of(*packetBytes))) {
+          return true
+        }
+      } catch (_: Exception) {
+        publicWssSockets.remove(ws)
+      }
+    }
+    // 4. Резерв: прямой LAN-сокет
+    return pushDirectLanPacket(json)
+  }
+
   private fun handleIncomingJsonPacket(topic: String, rawJson: String, isFromLan: Boolean) {
     if (!rawJson.startsWith("{")) return
     if (rawJson.contains("\"LAN_PING\"") || rawJson.contains("\"LAN_PONG\"")) return
@@ -3255,7 +3309,7 @@ object DirectP2pSocketEngine {
             }
           }
           type == "PC_STATE" || topic.contains("/pc_state") -> {
-            com.example.data.pc.PcBlockerClient.ingestP2pStateJson(msg)
+            com.example.data.pc.PcBlockerClient.ingestP2pStateJson(msg, topic)
           }
           type == "PC_STREAM_FRAME" || topic.contains("/pc_stream") -> {
             com.example.data.pc.PcBlockerClient.ingestP2pStreamFrame(msg)
