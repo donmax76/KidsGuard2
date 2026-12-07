@@ -1,7 +1,7 @@
 {
   "name": "kidsguard",
   "private": true,
-  "version": "3.3.35-pro.96",
+  "version": "3.3.36-pro.97",
   "type": "module",
   "scripts": {
     "dev": "python3 server.py",

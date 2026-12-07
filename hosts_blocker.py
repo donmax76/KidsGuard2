@@ -64,8 +64,8 @@ except ImportError:
 IS_WIN = os.name == "nt"
 
 # Версия скрипта: по ней приложение/панель понимают, что на ПК действительно новый файл.
-SCRIPT_VERSION = "5.8"
-SCRIPT_BUILD = "2026-11-27"
+SCRIPT_VERSION = "5.9"
+SCRIPT_BUILD = "2026-12-07"
 if IS_WIN:
     import winreg
 
@@ -1635,13 +1635,18 @@ class App(tk.Tk):
 #                                  видит активное окно и закрывает вкладку с сайтом
 if IS_WIN:
     PUB_DIR = os.path.join(os.environ.get("PROGRAMDATA") or r"C:\ProgramData", APP + "Pub")
+    # Бинарник держим отдельно от CONF_DIR: CONF_DIR закрыт от обычных пользователей,
+    # а BIN_DIR должен быть доступен всем учётным записям на чтение/запуск (RX),
+    # чтобы агент активности и экрана гарантированно стартовал под детской учёткой.
+    BIN_DIR = os.path.join(os.environ.get("PROGRAMDATA") or r"C:\ProgramData", APP + "Bin")
 else:
     PUB_DIR = os.path.join(CONF_DIR, "pub")
+    BIN_DIR = os.path.join(CONF_DIR, "bin")
 USAGE_FILE = os.path.join(CONF_DIR, "usage.json")
 RESET_FILE = os.path.join(CONF_DIR, "reset.json")
-BIN_DIR = os.path.join(CONF_DIR, "bin")
 LOG_FILE = os.path.join(CONF_DIR, "error.log")
 ENGINE_TASKS = (("HostsBlockerEngine", ["/SC", "ONSTART"]),)
+AGENT_LOGON_TASK = "HostsBlockerAgentLogon"
 RUN_KEY = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
 RUN_NAME = "HostsBlockerAgent"
 BROWSERS = {"chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe",
@@ -2176,6 +2181,20 @@ def ensure_pub_dir():
     os.makedirs(PUB_DIR, exist_ok=True)
     if IS_WIN:  # пользователи могут писать только сюда (отчёты агента)
         run_hidden(["icacls", PUB_DIR, "/grant", "*S-1-5-32-545:(OI)(CI)M"])
+        run_hidden(["icacls", PUB_DIR, "/grant", "*S-1-5-11:(OI)(CI)M"])
+    # Удаляем старые «призрачные» файлы агента из сессии 0 (SYSTEM / COMPUTERNAME$),
+    # оставшиеся от v5.8, чтобы они не мешали определению активного пользователя.
+    try:
+        for fn in os.listdir(PUB_DIR):
+            if fn.startswith("agent_") and fn.endswith(".json"):
+                uname = fn[6:-5].upper()
+                if uname == "SYSTEM" or uname.endswith("$"):
+                    try:
+                        os.remove(os.path.join(PUB_DIR, fn))
+                    except Exception:
+                        pass
+    except Exception:
+        pass
 
 
 # ====================== ПОЛНАЯ БЛОКИРОВКА КОМПЬЮТЕРА / АККАУНТА ======================
@@ -3009,18 +3028,50 @@ def agent_screen_frame(max_age=5.0):
     прямой GDI-захват в сессии 0 даёт чёрный экран, а агент видит рабочий стол."""
     path = os.path.join(PUB_DIR, "screen.png")
     try:
-        if os.path.exists(path) and time.time() - os.path.getmtime(path) <= max_age:
-            with open(path, "rb") as f:
-                data = f.read()
-            if data.startswith(b"\xff\xd8"):
-                return data, "image/jpeg"
-            if data.startswith(b"\x89PNG\r\n\x1a\n"):
-                return data, "image/png"
+        if os.path.exists(path):
+            age = time.time() - os.path.getmtime(path)
+            if age <= max(float(max_age), 25.0):
+                with open(path, "rb") as f:
+                    data = f.read()
+                if data.startswith(b"\xff\xd8"):
+                    return data, "image/jpeg"
+                if data.startswith(b"\x89PNG\r\n\x1a\n"):
+                    return data, "image/png"
     except Exception:
         pass
-    # Fallback: если агент сеанса не пишет screen.png (или кадр устарел) — снимаем напрямую.
+    # Прямой захват допустим ТОЛЬКО если текущий процесс реально в активной консольной сессии.
+    # Из SYSTEM-движка (сессия 0) никогда не снимаем GDI, иначе пойдёт чёрный экран.
+    if not _is_active_console_session():
+        return None
     p = stream_params()
     return capture_screen_frame(p.get("w", 640), p.get("h", 360), quality=p.get("quality", 55))
+
+
+def _fit_p2p_frame(data, ctype, max_bytes=95_000):
+    """Ужимает кадр под лимит публичных MQTT-брокеров (<=95 КБ сырых байт / <=127 КБ Base64).
+
+    Публичные брокеры (HiveMQ/EMQX) могут молча отбрасывать или обрывать пакеты крупнее
+    128–256 КБ (особенно при резервном PNG без Pillow). Для локального Wi-Fi сжатие не трогаем.
+    """
+    if not data or len(data) <= max_bytes:
+        return data, ctype
+    if _PILImage is not None:
+        try:
+            img = _PILImage.open(io.BytesIO(data)).convert("RGB")
+            w, h = img.size
+            for scale, q in ((1.0, 48), (0.85, 42), (0.7, 38), (0.55, 34)):
+                nw = max(320, int(w * scale) // 2 * 2)
+                nh = max(180, int(h * scale) // 2 * 2)
+                cand = img.resize((nw, nh)) if (nw, nh) != (w, h) else img
+                buf = io.BytesIO()
+                cand.save(buf, "JPEG", quality=q, optimize=True, subsampling=2)
+                out = buf.getvalue()
+                if len(out) <= max_bytes:
+                    return out, "image/jpeg"
+            return out, "image/jpeg"
+        except Exception:
+            pass
+    return data, ctype
 
 
 def _process_session_id():
@@ -3783,9 +3834,15 @@ def screenshot_status():
 
 
 def agent_main():
+    # Агент ДОЛЖЕН работать только в интерактивном пользовательском сеансе (Session >= 1).
+    # В системной сессии 0 нет рабочего стола, активных окон и истории браузера пользователя.
+    if IS_WIN and _process_session_id() == 0:
+        return
     if not single_instance("Local\\HostsBlockerAgent"):
         return
     user = re.sub(r"[^\w.-]", "_", os.environ.get("USERNAME", "user"))
+    if IS_WIN and (user.upper() == "SYSTEM" or user.endswith("$")):
+        return
     _start_pc_chat_desktop_agent(user)
     is_console = _is_active_console_session()
     path = os.path.join(PUB_DIR, f"agent_{user}.json")
@@ -3860,7 +3917,7 @@ def agent_main():
         title, proc = foreground_info()
         stream_cfg = None
         try:
-            if os.path.exists(stream_flag) and time.time() - os.path.getmtime(stream_flag) < 8:
+            if os.path.exists(stream_flag) and time.time() - os.path.getmtime(stream_flag) < 25:
                 with open(stream_flag, "r", encoding="utf-8") as f:
                     stream_cfg = json.load(f)
         except Exception:
@@ -3896,7 +3953,8 @@ def agent_main():
                 os.makedirs(PUB_DIR, exist_ok=True)
                 with open(path + ".tmp", "w", encoding="utf-8") as f:
                     json.dump({"ts": time.time(), "title": title, "proc": proc, "user": user,
-                               "script_version": SCRIPT_VERSION, "console": is_console}, f)
+                               "script_version": SCRIPT_VERSION, "console": is_console,
+                               "session_id": _process_session_id()}, f)
                 os.replace(path + ".tmp", path)
             except Exception:
                 pass
@@ -4139,6 +4197,19 @@ def running_names():
         return set()
 
 
+def _is_session0_ghost_agent(d):
+    """Отсекает недействительные отчёты агента из системной сессии 0 (SYSTEM / COMPUTERNAME$)."""
+    if not isinstance(d, dict):
+        return True
+    sid = d.get("session_id")
+    if sid is not None and sid == 0:
+        return True
+    uname = str(d.get("user") or "").strip().upper()
+    if uname == "SYSTEM" or uname.endswith("$"):
+        return True
+    return False
+
+
 def fresh_agents():
     res = []
     try:
@@ -4146,11 +4217,32 @@ def fresh_agents():
             if fn.startswith("agent_") and fn.endswith(".json"):
                 with open(os.path.join(PUB_DIR, fn), "r", encoding="utf-8") as f:
                     d = json.load(f)
-                if time.time() - d.get("ts", 0) < 10:
+                if _is_session0_ghost_agent(d):
+                    continue
+                if time.time() - d.get("ts", 0) < 12:
                     res.append(d)
     except Exception:
         pass
     return res
+
+
+def has_active_console_agent():
+    """Проверяет, работает ли живой интерактивный агент именно в текущей консольной сессии."""
+    agents = fresh_agents()
+    if not agents:
+        return False
+    if not IS_WIN:
+        return True
+    active_sid = _active_console_session_id()
+    if active_sid <= 0 or active_sid == 0xFFFFFFFF:
+        return True  # никто не вошёл на рабочий стол — запускать некуда
+    for a in agents:
+        sid = a.get("session_id")
+        if sid == active_sid:
+            return True
+        if sid is None and a.get("console") is True:
+            return True
+    return False
 
 
 def in_use(e, procs, agents):
@@ -4277,6 +4369,130 @@ def _agent_launch_cmd():
     return f'"{py}" "{os.path.abspath(__file__)}" --agent'
 
 
+def _launch_agent_in_active_console_session():
+    """Запускает --agent ВНУТРИ активной пользовательской сессии Windows (Session >= 1) из SYSTEM-движка.
+
+    Обычный subprocess.Popen из службы SYSTEM (Session 0) создавал агента в Session 0, где
+    нет ни рабочего стола (экран не снимался), ни активных окон (активность была пустой).
+    Используем штатный WinAPI: WTSQueryUserToken -> DuplicateTokenEx -> CreateProcessAsUserW.
+    """
+    if not IS_WIN:
+        return False
+    active_sid = _active_console_session_id()
+    if active_sid <= 0 or active_sid == 0xFFFFFFFF:
+        return False
+    # Если мы сами уже в активной пользовательской сессии — достаточно обычного Popen.
+    if _process_session_id() == active_sid:
+        try:
+            subprocess.Popen(_agent_launch_cmd(), creationflags=NO_WINDOW)
+            return True
+        except Exception:
+            return False
+
+    from ctypes import wintypes
+
+    class _STARTUPINFOW(ctypes.Structure):
+        _fields_ = [
+            ("cb", wintypes.DWORD),
+            ("lpReserved", wintypes.LPWSTR),
+            ("lpDesktop", wintypes.LPWSTR),
+            ("lpTitle", wintypes.LPWSTR),
+            ("dwX", wintypes.DWORD),
+            ("dwY", wintypes.DWORD),
+            ("dwXSize", wintypes.DWORD),
+            ("dwYSize", wintypes.DWORD),
+            ("dwXCountChars", wintypes.DWORD),
+            ("dwYCountChars", wintypes.DWORD),
+            ("dwFillAttribute", wintypes.DWORD),
+            ("dwFlags", wintypes.DWORD),
+            ("wShowWindow", wintypes.WORD),
+            ("cbReserved2", wintypes.WORD),
+            ("lpReserved2", ctypes.POINTER(ctypes.c_byte)),
+            ("hStdInput", wintypes.HANDLE),
+            ("hStdOutput", wintypes.HANDLE),
+            ("hStdError", wintypes.HANDLE),
+        ]
+
+    class _PROCESS_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("hProcess", wintypes.HANDLE),
+            ("hThread", wintypes.HANDLE),
+            ("dwProcessId", wintypes.DWORD),
+            ("dwThreadId", wintypes.DWORD),
+        ]
+
+    kernel32 = ctypes.windll.kernel32
+    wtsapi32 = ctypes.windll.wtsapi32
+    advapi32 = ctypes.windll.advapi32
+    userenv = ctypes.windll.userenv
+
+    user_token = wintypes.HANDLE()
+    primary_token = wintypes.HANDLE()
+    env_block = ctypes.c_void_p()
+    try:
+        if not wtsapi32.WTSQueryUserToken(wintypes.DWORD(active_sid), ctypes.byref(user_token)):
+            return False
+        MAXIMUM_ALLOWED = 0x02000000
+        SecurityIdentification = 2
+        TokenPrimary = 1
+        if not advapi32.DuplicateTokenEx(
+            user_token, MAXIMUM_ALLOWED, None,
+            SecurityIdentification, TokenPrimary,
+            ctypes.byref(primary_token)
+        ):
+            return False
+        userenv.CreateEnvironmentBlock(ctypes.byref(env_block), primary_token, False)
+        si = _STARTUPINFOW()
+        si.cb = ctypes.sizeof(_STARTUPINFOW)
+        si.lpDesktop = "winsta0\\default"
+        pi = _PROCESS_INFORMATION()
+        cmd = _agent_launch_cmd()
+        CREATE_UNICODE_ENVIRONMENT = 0x00000400
+        flags = NO_WINDOW | (CREATE_UNICODE_ENVIRONMENT if env_block.value else 0)
+        cwd = BIN_DIR if os.path.isdir(BIN_DIR) else None
+        ok = advapi32.CreateProcessAsUserW(
+            primary_token,
+            None,
+            ctypes.create_unicode_buffer(cmd),
+            None,
+            None,
+            False,
+            flags,
+            env_block.value if env_block.value else None,
+            cwd,
+            ctypes.byref(si),
+            ctypes.byref(pi)
+        )
+        if ok:
+            kernel32.CloseHandle(pi.hThread)
+            kernel32.CloseHandle(pi.hProcess)
+            return True
+    except Exception:
+        log_error("launch_agent_console: " + traceback.format_exc())
+    finally:
+        if env_block.value:
+            try:
+                userenv.DestroyEnvironmentBlock(env_block)
+            except Exception:
+                pass
+        if primary_token.value:
+            try:
+                kernel32.CloseHandle(primary_token)
+            except Exception:
+                pass
+        if user_token.value:
+            try:
+                kernel32.CloseHandle(user_token)
+            except Exception:
+                pass
+    # Резерв: запускаем интерактивную задачу планировщика входа пользователя.
+    try:
+        r = run_hidden(["schtasks", "/Run", "/TN", AGENT_LOGON_TASK])
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
 def engine_main():
     if not single_instance("Global\\HostsBlockerEngineUniqueMutex"):
         return
@@ -4297,12 +4513,12 @@ def engine_main():
     last_agent_check = 0.0
     while True:
         now = time.time()
-        # Движок сам следит, что агент в активной сессии жив (раз в 15 с).
-        if now - last_agent_check >= 15.0:
+        # Движок сам следит, что интерактивный агент в активной консольной сессии жив (раз в 10 с).
+        if now - last_agent_check >= 10.0:
             last_agent_check = now
             try:
-                if not fresh_agents():
-                    subprocess.Popen(_agent_launch_cmd(), creationflags=NO_WINDOW)
+                if not has_active_console_agent():
+                    _launch_agent_in_active_console_session()
             except Exception:
                 log_error("agent check: " + traceback.format_exc())
         try:
@@ -4592,7 +4808,7 @@ class PanelHandler(http.server.BaseHTTPRequestHandler):
                    cookie=f"hb_session={tok}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200")
 
 
-def panel_screen(force=False, w=640, h=360, quality=60):
+def panel_screen(force=False, w=640, h=360, quality=60, for_p2p=False):
     """Один кадр экрана ПК (Base64). force=True — запросить свежий кадр прямо сейчас."""
     req_path = os.path.join(PUB_DIR, "screen_req.flag")
     scr_path = os.path.join(PUB_DIR, "screen.png")
@@ -4607,23 +4823,26 @@ def panel_screen(force=False, w=640, h=360, quality=60):
             except Exception:
                 pass
             # Агент пользовательской сессии просыпается раз в секунду — ждём его кадр.
-            wait_until = started + (1.5 if agent_online else 0.0)
+            wait_until = started + (1.8 if agent_online else 0.0)
             while agent_online and time.time() < wait_until:
                 if os.path.exists(scr_path) and os.path.getmtime(scr_path) >= started:
                     break
                 time.sleep(0.08)
-        got_fresh = os.path.exists(scr_path) and os.path.getmtime(scr_path) >= started
         # Прямой захват из SYSTEM-движка НЕ делаем вообще: сессия 0 не имеет
         # интерактивного рабочего стола, и раньше такой fallback давал чёрный кадр.
         # Кадр поставляет только агент активной консольной сессии (agent_main).
         if os.path.exists(scr_path):
             with open(scr_path, "rb") as f:
                 blob = f.read()
+            ctype = "image/jpeg" if blob[:3] == b"\xff\xd8\xff" else "image/png"
+            if for_p2p:
+                blob, ctype = _fit_p2p_frame(blob, ctype, max_bytes=95_000)
             return {
                 "ok": True,
                 "screen_b64": base64.b64encode(blob).decode("ascii"),
-                "fmt": "image/jpeg" if blob[:3] == b"\xff\xd8\xff" else "image/png",
-                "ts": int(os.path.getmtime(scr_path) * 1000)
+                "fmt": ctype,
+                "ts": int(time.time() * 1000),
+                "captured_ts": int(os.path.getmtime(scr_path) * 1000)
             }
     except Exception as ex:
         return {"ok": False, "error": str(ex)}
@@ -5046,6 +5265,10 @@ P2P_TOPIC_ROOT_V34 = "kidsguard/eb6ecfcf/v34_p2p"
 # подключиться к любому из них, и раньше стороны могли «разойтись» по разным брокерам
 # (команды и кадры экрана просто не доходили).
 P2P_BROKERS = (("broker.hivemq.com", 1883), ("broker.emqx.io", 1883))
+P2P_WSS_FALLBACK = {
+    "broker.hivemq.com": (8884, "/mqtt"),
+    "broker.emqx.io": (8084, "/mqtt"),
+}
 
 
 def _mqtt_rem_len(n):
@@ -5271,7 +5494,7 @@ def p2p_vps_bridge_worker(st):
                             _ws_send(sock, _mqtt_pub_pkt("%s/pc_state/%s" % (r, code), state_json_str, retain=not want_full))
                         if not stream_is_active() and (now - last_screen_pub) >= 30.0:
                             last_screen_pub = now
-                            scr_auto = panel_screen(force=False)
+                            scr_auto = panel_screen(force=False, for_p2p=True)
                             if scr_auto.get("ok"):
                                 scr_json_str = json.dumps({
                                     "type": "PC_SCREEN",
@@ -5309,12 +5532,14 @@ def p2p_vps_bridge_worker(st):
                         try:
                             fr = agent_screen_frame(max_age=5.0)
                             if fr:
+                                fdata, fctype = _fit_p2p_frame(fr[0], fr[1], max_bytes=95_000)
                                 fj = json.dumps({
                                     "type": "PC_STREAM_FRAME",
                                     "pairing_code": code,
                                     "pc_id": pc_id(),
                                     "ts": int(time.time() * 1000),
-                                    "b64": base64.b64encode(fr[0]).decode("ascii")
+                                    "fmt": fctype,
+                                    "b64": base64.b64encode(fdata).decode("ascii")
                                 })
                                 for r in roots:
                                     _ws_send(sock, _mqtt_pub_pkt("%s/pc_stream/%s" % (r, code), fj))
@@ -5404,7 +5629,7 @@ def p2p_vps_bridge_worker(st):
                         if action in ("/api/chat/send", "/api/chat/config"):
                             panel_mutate(action, data)
                         if action == "/api/screen":
-                            scr_res = panel_screen(force=True)
+                            scr_res = panel_screen(force=True, for_p2p=True)
                             if scr_res.get("ok"):
                                 scr_json_str = json.dumps({
                                     "type": "PC_SCREEN",
@@ -5438,7 +5663,7 @@ def p2p_vps_bridge_worker(st):
                                 except Exception:
                                     pass
                             if is_sync:
-                                scr_now = panel_screen(force=True)
+                                scr_now = panel_screen(force=True, for_p2p=True)
                                 if scr_now.get("ok"):
                                     scr_json_str = json.dumps({
                                         "type": "PC_SCREEN",
@@ -5527,16 +5752,17 @@ def p2p_bridge_worker(st, host, port):
                         # Лёгкий пакет retained (его получают новые подписчики), полный — только живьём.
                         sock.sendall(_mqtt_pub_pkt(f"{r}/pc_state/{code}", state_json_str, retain=not want_full))
                     # Одиночный кадр для превью (не чаще раза в 30 с и не во время потока).
+                    # Одиночный кадр для превью (не чаще раза в 30 с и не во время потока).
                     if not stream_is_active() and (now - last_screen_pub) >= 30.0:
                         last_screen_pub = now
-                        scr_auto = panel_screen(force=False)
+                        scr_auto = panel_screen(force=False, for_p2p=True)
                         if scr_auto.get("ok"):
                             scr_json_str = json.dumps({
                                 "type": "PC_SCREEN",
                                 "pairing_code": code,
                                 "pc_id": pc_id(),
                                 "screen_b64": scr_auto["screen_b64"],
-                                "fmt": scr_auto.get("fmt", "image/png"),
+                                "fmt": scr_auto.get("fmt", "image/jpeg"),
                                 "ts": scr_auto.get("ts", int(time.time() * 1000))
                             }, ensure_ascii=False)
                             for r in roots:
@@ -5561,25 +5787,30 @@ def p2p_bridge_worker(st, host, port):
                 except Exception:
                     pass
 
-                # Живой стрим экрана ПК через тот же сокет (каждый проход цикла).
-                if stream_p2p_active() and (now - last_stream_send) >= 0.35:
+                # Резервный живой кадр через командный сокет (если отдельный stream-сокет ещё подключается).
+                if stream_p2p_active() and (now - last_stream_send) >= 0.45:
                     last_stream_send = now
                     try:
                         fr = agent_screen_frame(max_age=5.0)
                         if fr:
+                            fdata, fctype = _fit_p2p_frame(fr[0], fr[1], max_bytes=95_000)
                             fj = json.dumps({
                                 "type": "PC_STREAM_FRAME",
                                 "pairing_code": code,
                                 "pc_id": pc_id(),
                                 "ts": int(time.time() * 1000),
-                                "b64": base64.b64encode(fr[0]).decode("ascii")
+                                "fmt": fctype,
+                                "b64": base64.b64encode(fdata).decode("ascii")
                             })
                             for r in roots:
                                 sock.sendall(_mqtt_pub_pkt(f"{r}/pc_stream/{code}", fj))
                     except Exception:
                         pass
 
+                # Адаптивный таймаут сокета: во время активного стрима не тормозим на 2.5 с,
+                # а keepalive PINGREQ шлём раз в 15 с (а не каждые 0.25 с).
                 try:
+                    sock.settimeout(0.25 if stream_p2p_active() else 2.5)
                     h = _mqtt_read_exact(sock, 1)[0]
                     rem = _mqtt_read_rem_len(sock)
                     body = _mqtt_read_exact(sock, rem) if rem > 0 else b""
@@ -5599,9 +5830,6 @@ def p2p_bridge_worker(st, host, port):
                             if action in ("/api/toggle", "/api/limit", "/api/reset", "/api/fulllock",
                                           "/api/full_lock", "/api/fulllock_schedule", "/api/add", "/api/delete",
                                           "/api/close_tab", "/api/block_tab", "/api/kill_proc"):
-                                # Если на ПК задан пароль панели — команда ОБЯЗАНА его содержать.
-                                # Раньше пустой пароль проходил проверку, и чужое приложение
-                                # с кодом по умолчанию 101-701 могло менять правила на этом ПК.
                                 if cur_cfg.get("hash") and not (
                                         pwd and check_password(pwd, cur_cfg["salt"], cur_cfg["hash"])):
                                     auth_error = "ПК защищён паролем: укажите пароль панели в настройках ПК"
@@ -5612,19 +5840,38 @@ def p2p_bridge_worker(st, host, port):
                                 st["mtime"] = 0
                                 st["sig"] = None
                             elif action == "/api/stream_start":
-                                # Просмотр разрешаем по коду привязки (пароль нужен только
-                                # для ИЗМЕНЕНИЯ правил), иначе поток пропадал у пользователей,
-                                # которые не вводили пароль панели в приложении.
+                                dur = float(data.get("duration") or 25.0)
+                                sbrokers = st.setdefault("stream_brokers", {})
+                                sbrokers[(host, port)] = time.time() + max(5.0, min(180.0, dur))
                                 st["stream_broker"] = (host, port)
                                 stream_touch(
-                                    duration=data.get("duration", 25.0),
+                                    duration=dur,
                                     fps=data.get("fps"),
                                     w=data.get("w"),
                                     h=data.get("h"),
                                     quality=data.get("quality"),
                                     binary=data.get("binary")
                                 )
+                                # Мгновенно отправляем первый кадр, чтобы не ждать следующего тика.
+                                try:
+                                    fr0 = agent_screen_frame(max_age=25.0)
+                                    if fr0:
+                                        f0_data, f0_ctype = _fit_p2p_frame(fr0[0], fr0[1], max_bytes=95_000)
+                                        f0_json = json.dumps({
+                                            "type": "PC_STREAM_FRAME",
+                                            "pairing_code": code,
+                                            "pc_id": pc_id(),
+                                            "ts": int(time.time() * 1000),
+                                            "fmt": f0_ctype,
+                                            "b64": base64.b64encode(f0_data).decode("ascii")
+                                        })
+                                        for r in roots:
+                                            sock.sendall(_mqtt_pub_pkt(f"{r}/pc_stream/{code}", f0_json))
+                                        last_stream_send = time.time()
+                                except Exception:
+                                    pass
                             if action == "/api/stream_stop":
+                                st.setdefault("stream_brokers", {}).clear()
                                 stream_stop()
                             if action == "/api/screenshot_hd":
                                 request_hd_screenshot()
@@ -5635,15 +5882,14 @@ def p2p_bridge_worker(st, host, port):
                             if action in ("/api/chat/send", "/api/chat/config"):
                                 panel_mutate(action, data)
                             if action == "/api/screen":
-                                # Снимок — просмотр, не изменение правил: пароль панели не требуем.
-                                scr_res = panel_screen(force=True)
+                                scr_res = panel_screen(force=True, for_p2p=True)
                                 if scr_res.get("ok"):
                                     scr_json_str = json.dumps({
                                         "type": "PC_SCREEN",
                                         "pairing_code": code,
                                         "pc_id": pc_id(),
                                         "screen_b64": scr_res["screen_b64"],
-                                        "fmt": scr_res.get("fmt", "image/png"),
+                                        "fmt": scr_res.get("fmt", "image/jpeg"),
                                         "ts": scr_res.get("ts", int(time.time() * 1000))
                                     }, ensure_ascii=False)
                                     for r in roots:
@@ -5664,14 +5910,14 @@ def p2p_bridge_worker(st, host, port):
                                 for r in roots:
                                     sock.sendall(_mqtt_pub_pkt(f"{r}/pc_state/{code}", state_json_str, retain=True))
                                 if is_sync:
-                                    scr_now = panel_screen(force=True)
+                                    scr_now = panel_screen(force=True, for_p2p=True)
                                     if scr_now.get("ok"):
                                         scr_json_str = json.dumps({
                                             "type": "PC_SCREEN",
                                             "pairing_code": code,
                                             "pc_id": pc_id(),
                                             "screen_b64": scr_now["screen_b64"],
-                                            "fmt": scr_now.get("fmt", "image/png"),
+                                            "fmt": scr_now.get("fmt", "image/jpeg"),
                                             "ts": scr_now.get("ts", int(time.time() * 1000))
                                         }, ensure_ascii=False)
                                         for r in roots:
@@ -5680,9 +5926,10 @@ def p2p_bridge_worker(st, host, port):
                                 last_pub = time.time()
                                 last_full_pub = time.time() if is_sync else last_full_pub
                 except socket.timeout:
-                    sock.sendall(bytes([0xC0, 0x00]))
+                    if time.time() - st.get(f"ping_{host}", 0.0) >= 15.0:
+                        st[f"ping_{host}"] = time.time()
+                        sock.sendall(bytes([0xC0, 0x00]))
         except Exception:
-            # Мёртвый брокер не должен долбиться каждые 3 секунды — плавный backoff.
             fails += 1
             time.sleep(min(45, 3 * fails))
         finally:
@@ -5694,27 +5941,37 @@ def p2p_bridge_worker(st, host, port):
 
 
 def p2p_stream_loop(st):
-    """Поднимает отправителя живого потока на каждый брокер (кадры уйдут только в тот,
-    через который телефон реально запросил просмотр)."""
+    """Поднимает отправителя живого потока на каждый брокер (кадры уходят во все брокеры,
+    от которых получена активная аренда потока от телефона)."""
     for host, port in P2P_BROKERS:
         threading.Thread(target=p2p_stream_worker, args=(st, host, port), daemon=True).start()
+
+
+def _broker_stream_leased(st, host, port):
+    """Проверяет, активна ли аренда потока для конкретного брокера (без взаимного перетирания)."""
+    if not stream_p2p_active():
+        return False
+    sbrokers = st.get("stream_brokers")
+    if isinstance(sbrokers, dict) and sbrokers:
+        now = time.time()
+        # Если именно этот брокер получал /api/stream_start — шлём в него;
+        # если все записи устарели, но глобальная аренда ещё жива — разрешаем любой брокер.
+        active_any = any(exp > now for exp in sbrokers.values())
+        if active_any:
+            return float(sbrokers.get((host, port), 0.0)) > now
+    return True
 
 
 def p2p_stream_worker(st, host, port):
     """Отдельное P2P-соединение для ЖИВОГО ПОТОКА экрана ПК.
 
     Держим его отдельно от командного канала, чтобы кодирование/отправка кадров
-    (5–10 кадров в секунду) не задерживала команды блокировки и синхронизации.
-    Работает только пока жива аренда потока (stream_p2p_active()).
+    (4–8 кадров в секунду) не задерживала команды блокировки и синхронизации.
+    Работает только пока жива аренда потока (_broker_stream_leased).
     """
-    roots = [P2P_TOPIC_ROOT_V34]  # новые версии приложения слушают v34 — видео не дублируем
+    roots = [P2P_TOPIC_ROOT_V34, P2P_TOPIC_ROOT]
     while True:
-        if not stream_p2p_active():
-            time.sleep(0.5)
-            continue
-        # Если телефон запросил поток через конкретный брокер — второй не дублирует трафик.
-        target = st.get("stream_broker")
-        if target and target != (host, port):
+        if not _broker_stream_leased(st, host, port):
             time.sleep(0.4)
             continue
         cfg = st.get("cfg") or load_config() or {}
@@ -5740,37 +5997,32 @@ def p2p_stream_worker(st, host, port):
                 pass
             seq = 0
             next_frame = time.time()
-            while stream_p2p_active():
+            last_ping = time.time()
+            while _broker_stream_leased(st, host, port):
                 cur_cfg = st.get("cfg") or cfg or {}
                 cur_web = cur_cfg.get("web") or {}
                 if not cur_web.get("enabled", True):
                     break
                 if (str(cur_web.get("pairing_code") or "101-701").strip() or "101-701") != code:
                     break
-                cur_target = st.get("stream_broker")
-                if cur_target and cur_target != (host, port):
-                    break
-                # Держим ровный темп: если сеть не успевает — кадр пропускаем, но НЕ копим
-                # очередь, иначе видео начинает отставать на секунды и «зависает».
                 now = time.time()
+                if now - last_ping >= 15.0:
+                    last_ping = now
+                    sock.sendall(bytes([0xC0, 0x00]))
                 if now < next_frame:
                     time.sleep(min(0.15, next_frame - now))
                     continue
                 params = stream_params()
-                # Кадр берём ТОЛЬКО от агента активной консольной сессии — иначе
-                # SYSTEM-движок (сессия 0) периодически подсовывал чёрный кадр.
                 frame = agent_screen_frame(max_age=5.0)
                 if not frame:
-                    next_frame = time.time() + 0.2
+                    next_frame = time.time() + 0.25
                     continue
-                data, ctype = frame
+                data, ctype = _fit_p2p_frame(frame[0], frame[1], max_bytes=95_000)
                 seq += 1
                 ts = int(time.time() * 1000)
                 if params.get("binary"):
-                    # 4 байта seq + 8 байт timestamp (мс) + JPEG
                     payload_bytes = struct.pack(">IQ", seq, ts) + data
-                    for r in roots:
-                        sock.sendall(_mqtt_pub_pkt_bytes(f"{r}/pc_stream_bin/{code}/{pc_id()}", payload_bytes, retain=False))
+                    sock.sendall(_mqtt_pub_pkt_bytes(f"{P2P_TOPIC_ROOT_V34}/pc_stream_bin/{code}/{pc_id()}", payload_bytes, retain=False))
                 else:
                     payload = json.dumps({
                         "type": "PC_STREAM_FRAME",
@@ -5783,9 +6035,8 @@ def p2p_stream_worker(st, host, port):
                         "fmt": ctype,
                         "b64": base64.b64encode(data).decode("ascii")
                     }, ensure_ascii=False)
-                    for r in roots:
-                        sock.sendall(_mqtt_pub_pkt(f"{r}/pc_stream/{code}", payload, retain=False))
-                _write_stream_flag()  # агент продолжает снимать экран, пока идёт поток
+                    sock.sendall(_mqtt_pub_pkt(f"{P2P_TOPIC_ROOT_V34}/pc_stream/{code}", payload, retain=False))
+                _write_stream_flag()
                 interval = 1.0 / max(1.0, params["fps"])
                 next_frame = max(next_frame + interval, time.time())
         except Exception:
@@ -5853,7 +6104,7 @@ def engine_command():
 
 
 def install_background():
-    """Задачи планировщика (SYSTEM) + автозапуск агента. Возвращает список ошибок."""
+    """Задачи планировщика (SYSTEM + интерактивный агент входа) + автозапуск агента."""
     if not IS_WIN:
         return []
     errs = []
@@ -5867,6 +6118,9 @@ def install_background():
                         "/RU", "SYSTEM", "/RL", "HIGHEST", "/F"] + sched)
         if r.returncode != 0:
             errs.append(name)
+    # Интерактивная задача входа для ВСЕХ пользователей Windows (включая детскую учётку без прав админа).
+    run_hidden(["schtasks", "/Create", "/TN", AGENT_LOGON_TASK, "/TR", cmd + " --agent",
+                "/SC", "ONLOGON", "/RU", "BUILTIN\\Users", "/IT", "/F"])
     try:
         with winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, RUN_KEY, 0,
                                 winreg.KEY_SET_VALUE | winreg.KEY_WOW64_64KEY) as k:
@@ -5875,7 +6129,10 @@ def install_background():
         errs.append(f"автозапуск агента: {ex}")
     run_hidden(["schtasks", "/Run", "/TN", ENGINE_TASKS[0][0]])
     try:
-        subprocess.Popen(cmd + " --agent", creationflags=NO_WINDOW)  # агент в этом сеансе
+        if _process_session_id() != 0:
+            subprocess.Popen(cmd + " --agent", creationflags=NO_WINDOW)  # агент в этом сеансе
+        else:
+            _launch_agent_in_active_console_session()
     except Exception as ex:
         errs.append(f"агент: {ex}")
     return errs
@@ -5887,6 +6144,8 @@ def uninstall_background():
     for name, _ in ENGINE_TASKS:
         run_hidden(["schtasks", "/End", "/TN", name])
         run_hidden(["schtasks", "/Delete", "/TN", name, "/F"])
+    run_hidden(["schtasks", "/End", "/TN", AGENT_LOGON_TASK])
+    run_hidden(["schtasks", "/Delete", "/TN", AGENT_LOGON_TASK, "/F"])
     run_hidden(["schtasks", "/End", "/TN", "HostsBlockerWatchdog"])
     run_hidden(["schtasks", "/Delete", "/TN", "HostsBlockerWatchdog", "/F"])
     run_hidden(["taskkill", "/F", "/T", "/IM", "HostsBlockerEngine.exe"])

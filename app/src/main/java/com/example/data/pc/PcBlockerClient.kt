@@ -735,6 +735,10 @@ object PcBlockerClient {
     sessionCookie = null
     csrfToken = ""
     lastPcContactMs = 0L
+    lastStatePktTsMs = 0L
+    pcClockOffsetMs = 0L
+    lastLanFrameReceivedMs = 0L
+    lastP2pScreenFallbackReqMs = 0L
     syncedPcActivityHashes.clear()
     lastPcActivitySyncMs = 0L
     pcActivityResetAtMs = System.currentTimeMillis() + 3_000L
@@ -930,6 +934,51 @@ object PcBlockerClient {
     return if (raw < 10_000_000_000.0) (raw * 1000.0).toLong() else raw.toLong()
   }
 
+  @Volatile
+  private var lastStatePktTsMs: Long = 0L
+
+  @Volatile
+  private var pcClockOffsetMs: Long = 0L
+
+  @Volatile
+  private var lastLanFrameReceivedMs: Long = 0L
+
+  @Volatile
+  private var lastP2pScreenFallbackReqMs: Long = 0L
+
+  /**
+   * Pro.97: Проверяет свежесть пакета PC_SCREEN с учётом расхождения часов Windows ↔ Android.
+   * Отсекает старые retained-скриншоты выключенного ПК, но не выкидывает свежие кадры
+   * работающего ПК при рассинхронизации часов или 20-секундном интервале mtime в v5.8.
+   */
+  internal fun isPcPacketFresh(
+    pktTsMs: Long,
+    nowMs: Long,
+    clockOffsetMs: Long,
+    pcRecentlyContacted: Boolean,
+    maxAgeMs: Long = 120_000L
+  ): Boolean {
+    if (pktTsMs <= 0L) return pcRecentlyContacted
+    val adjustedAgeMs = kotlin.math.abs((nowMs + clockOffsetMs) - pktTsMs)
+    if (adjustedAgeMs <= maxAgeMs) return true
+    if (pcRecentlyContacted && kotlin.math.abs(nowMs - pktTsMs) <= 300_000L) return true
+    return false
+  }
+
+  /**
+   * Pro.97: Подавляем P2P-запрос потока ТОЛЬКО если по домашнему Wi-Fi реально приходят
+   * свежие MJPEG-кадры (<5 с назад). Зависшая попытка подключения к недоступному 192.168.x.x
+   * после выхода на 4G больше не блокирует запуск P2P-потока.
+   */
+  internal fun shouldSuppressP2pStreamForLan(
+    isLanAuth: Boolean,
+    lanJobActive: Boolean,
+    lastLanFrameMs: Long,
+    nowMs: Long
+  ): Boolean {
+    return isLanAuth && lanJobActive && lastLanFrameMs > 0L && (nowMs - lastLanFrameMs) < 5_000L
+  }
+
   fun ingestP2pStateJson(msg: JSONObject, topic: String = "") {
     // Телефону ребёнка пакеты о ПК не нужны: не тратим его батарею и не пишем чужую историю.
     if (DirectP2pSocketEngine.currentRole == "CHILD") return
@@ -944,9 +993,22 @@ object PcBlockerClient {
     }
     val pktTs = extractPcPacketTimestampMs(msg)
     val now = System.currentTimeMillis()
-    // Пункт 7: Если пакет PC_STATE старше 35 секунд (retained-пакет на брокере при выключенном ПК) —
-    // НЕ помечаем ПК онлайн и НЕ показываем старый снимок экрана!
-    val isLiveNow = pktTs > 0L && kotlin.math.abs(now - pktTs) <= 35_000L
+    val advancingHeartbeat = pktTs > 0L && lastStatePktTsMs > 0L && pktTs > lastStatePktTsMs
+    val directFresh = pktTs > 0L && kotlin.math.abs(now - pktTs) <= 35_000L
+    val calibratedFresh = pktTs > 0L && pcClockOffsetMs != 0L &&
+      kotlin.math.abs((now + pcClockOffsetMs) - pktTs) <= 35_000L
+    val isLiveNow = directFresh || calibratedFresh || advancingHeartbeat
+    if (pktTs > 0L) {
+      if (advancingHeartbeat || directFresh) {
+        val rawSkew = pktTs - now
+        if (kotlin.math.abs(rawSkew) <= 24L * 3600_000L) {
+          pcClockOffsetMs = rawSkew
+        }
+      }
+      if (pktTs > lastStatePktTsMs) {
+        lastStatePktTsMs = pktTs
+      }
+    }
     if (isLiveNow) {
       markPcContact()
     }
@@ -999,8 +1061,8 @@ object PcBlockerClient {
     if (!matchesConfiguredPc(msgCode, msgPcId)) return
     val pktTs = extractPcPacketTimestampMs(msg)
     val now = System.currentTimeMillis()
-    // Пункт 7: Отбрасываем retained-скриншоты выключенного ПК старше 35 секунд!
-    if (pktTs <= 0L || kotlin.math.abs(now - pktTs) > 35_000L) {
+    val pcRecentlyContacted = lastPcContactMs > 0L && (now - lastPcContactMs) <= 35_000L
+    if (!isPcPacketFresh(pktTs, now, pcClockOffsetMs, pcRecentlyContacted, maxAgeMs = 120_000L)) {
       return
     }
     markPcContact()
@@ -1010,7 +1072,7 @@ object PcBlockerClient {
       _state.value = _state.value.copy(
         pairingCode = configuredCode,
         screenBase64 = b64,
-        screenTimestampMs = pktTs,
+        screenTimestampMs = if (pktTs > 0L) pktTs else now,
         screenReceivedAtMs = now,
         isOnline = true,
         transportLabel = computePcTransportLabel(),
@@ -1203,19 +1265,31 @@ object PcBlockerClient {
       }
     }
     streamLeaseJob = scope.launch {
+      var firstTick = true
       while (isActive && streamRequested) {
-        // Даём MJPEG-соединению по Wi-Fi шанс установиться, чтобы не запросить
-        // параллельно ещё и P2P-кадры.
-        if (_state.value.isLanHttpAuthenticated) delay(1_500L)
-        // Если уже идёт MJPEG по домашнему Wi-Fi, P2P-кадры не запрашиваем — иначе ПК
-        // кодировал бы одно и то же видео дважды (лишний CPU, трафик и батарея).
-        val lanStreamRunning = _state.value.isLanHttpAuthenticated && streamMjpegJob?.isActive == true
+        // Если есть LAN-сессия, даём ей короткие 0.8 с только на самом первом тике.
+        if (firstTick && _state.value.isLanHttpAuthenticated) delay(800L)
+        firstTick = false
+        val now = System.currentTimeMillis()
+        val lanStreamRunning = shouldSuppressP2pStreamForLan(
+          isLanAuth = _state.value.isLanHttpAuthenticated,
+          lanJobActive = streamMjpegJob?.isActive == true,
+          lastLanFrameMs = lastLanFrameReceivedMs,
+          nowMs = now
+        )
         if (!lanStreamRunning) {
           sendP2pCommand("/api/stream_start", streamParamsJson(cleanFps, quality).apply {
-            put("duration", 8)
+            put("duration", 25)
           })
+          // Страховка: если живые кадры потока не приходят >5 с (например, старый ПК или фильтр брокера),
+          // дополнительно запрашиваем одиночный снимок /api/screen каждые 6 с.
+          val noRecentStreamFrames = lastFrameArrivalMs == 0L || (now - lastFrameArrivalMs) > 5_000L
+          if (noRecentStreamFrames && (now - lastP2pScreenFallbackReqMs) >= 6_000L) {
+            lastP2pScreenFallbackReqMs = now
+            sendP2pCommand("/api/screen", JSONObject())
+          }
         }
-        delay(5_000L)
+        delay(6_000L)
       }
     }
     startLanMjpegIfPossible()
@@ -1307,10 +1381,25 @@ object PcBlockerClient {
           readMjpegStream(source)
         }
       } catch (e: Exception) {
+        // Вышли из домашнего Wi-Fi на 4G/другую сеть — мгновенно сбрасываем зависший LAN-флаг
+        // и сразу отправляем P2P-запрос потока без ожидания следующего цикла аренды!
+        lastLanFrameReceivedMs = 0L
+        if (_state.value.isLanHttpAuthenticated) {
+          sessionCookie = null
+          _state.value = _state.value.copy(
+            isLanHttpAuthenticated = false,
+            transportLabel = computePcTransportLabel(lanAuth = false)
+          )
+        }
         if (streamRequested) {
           _streamStatus.value = _streamStatus.value.copy(
-            error = "LAN-поток прерван: ${e.message ?: "нет связи"} — переключаемся на P2P"
+            transport = computePcStreamTransportLabel(),
+            error = "Wi-Fi LAN недоступен — переключено на P2P через Интернет"
           )
+          sendP2pCommand("/api/stream_start", streamParamsJson(streamFps, streamQuality).apply {
+            put("duration", 25)
+          })
+          sendP2pCommand("/api/screen", JSONObject())
         }
       } finally {
         if (streamCall === call) streamCall = null
@@ -1337,6 +1426,7 @@ object PcBlockerClient {
           } catch (_: Exception) {
             break
           }
+          lastLanFrameReceivedMs = System.currentTimeMillis()
           publishFrameBytes(bytes, "🟢 Wi-Fi LAN • живой MJPEG")
           contentLength = -1
         }
@@ -1666,7 +1756,17 @@ object PcBlockerClient {
             }
           }
         }
-      } catch (_: Exception) {}
+      } catch (_: Exception) {
+        // При обрыве/таймауте домашнего IP (переход на 4G/другой Wi-Fi) сразу выходим из LAN-режима.
+        lastLanFrameReceivedMs = 0L
+        if (_state.value.isLanHttpAuthenticated) {
+          sessionCookie = null
+          _state.value = _state.value.copy(
+            isLanHttpAuthenticated = false,
+            transportLabel = computePcTransportLabel(lanAuth = false)
+          )
+        }
+      }
       false
     }
 
@@ -2476,14 +2576,20 @@ object PcBlockerClient {
 
     val winArr = msg.optJSONArray("active_windows")
     val windows = mutableListOf<PcActiveWindow>()
-    if (winArr != null && isPacketFromToday) {
+    if (winArr != null && (isPacketFromToday || markContact)) {
       for (i in 0 until winArr.length()) {
         val w = winArr.optJSONObject(i) ?: continue
+        val wUser = w.optString("user", "").trim()
+        val wTitle = w.optString("title", "").trim()
+        val wProc = w.optString("proc", "").trim()
+        // Отсекаем «призрачные» записи сессии 0 (SYSTEM / COMPUTERNAME$ с пустым окном).
+        if (wUser.equals("SYSTEM", ignoreCase = true) || wUser.endsWith("$")) continue
+        if (wTitle.isBlank() && wProc.isBlank()) continue
         windows.add(
           PcActiveWindow(
-            title = w.optString("title", ""),
-            proc = w.optString("proc", ""),
-            user = w.optString("user", ""),
+            title = wTitle,
+            proc = wProc,
+            user = wUser,
             ts = (w.optDouble("ts", 0.0) * 1000).toLong()
           )
         )

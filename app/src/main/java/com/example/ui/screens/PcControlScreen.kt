@@ -1238,6 +1238,10 @@ fun PcControlScreen(
                     "🟢 LIVE ПОТОК ${streamStatus.fps} к/с • ${streamStatus.transport} • нажмите для полного экрана"
                   pcScreenBitmap != null ->
                     "🖥 КАДР ЭКРАНА ПК • нажмите для полного экрана"
+                  pcState.isOnline && pcState.activeWindows.isEmpty() && pcState.pcScriptVersion == "5.8" ->
+                    "⚠️ ПК онлайн (v5.8), но агент сеанса не отвечает — обновите ПК до v5.9"
+                  pcState.isOnline ->
+                    "🖥 ОЖИДАНИЕ КАДРА ЧЕРЕЗ ИНТЕРНЕТ (P2P)…"
                   else -> "🖥 ПОДКЛЮЧЕНИЕ К ЭКРАНУ ПК…"
                 },
                 color = if (pcScreenBitmap != null) EmeraldShieldLight else CyanLight,

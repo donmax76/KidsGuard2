@@ -29,13 +29,13 @@ val versionProps = Properties().apply {
 
 val verMajor = versionProps.getProperty("VERSION_MAJOR", "3").toIntOrNull() ?: 3
 val verMinor = versionProps.getProperty("VERSION_MINOR", "3").toIntOrNull() ?: 3
-val currentPatch = maxOf(35, versionProps.getProperty("VERSION_PATCH", "35").toIntOrNull() ?: 35)
-val currentBuild = maxOf(96, versionProps.getProperty("VERSION_BUILD", "96").toIntOrNull() ?: 96)
-val currentVerCode = maxOf(236, versionProps.getProperty("VERSION_CODE", "236").toIntOrNull() ?: 236)
+val currentPatch = maxOf(36, versionProps.getProperty("VERSION_PATCH", "36").toIntOrNull() ?: 36)
+val currentBuild = maxOf(97, versionProps.getProperty("VERSION_BUILD", "97").toIntOrNull() ?: 97)
+val currentVerCode = maxOf(237, versionProps.getProperty("VERSION_CODE", "237").toIntOrNull() ?: 237)
 val currentVerName = "$verMajor.$verMinor.$currentPatch Pro"
-// Каждый запуск CI получает новый versionCode/versionName, но никогда не ниже текущей версии (Pro.96 / Build 236).
+// Каждый запуск CI получает новый versionCode/versionName, но никогда не ниже текущей версии (Pro.97 / Build 237).
 val ciBuildNumber = maxOf(currentBuild, System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: currentBuild)
-val effectiveVersionCode = maxOf(236, currentVerCode, 140 + ciBuildNumber)
+val effectiveVersionCode = maxOf(237, currentVerCode, 140 + ciBuildNumber)
 val effectiveVersionName = if (ciBuildNumber > 0) "$currentVerName.${ciBuildNumber}" else currentVerName
 
 android {

@@ -1914,6 +1914,7 @@ object DirectP2pSocketEngine {
       val openedFlag = java.util.concurrent.atomic.AtomicBoolean(false)
       var pingJob: kotlinx.coroutines.Job? = null
       var createdWs: WebSocket? = null
+      val wsAssembler = MqttStreamAssembler()
 
       val listener = object : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -1980,14 +1981,16 @@ object DirectP2pSocketEngine {
         }
 
         override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-          handlePublicWssMqttPacket(bytes.toByteArray())
+          handlePublicWssMqttPacket(bytes.toByteArray(), wsAssembler)
         }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+          wsAssembler.reset()
           try { webSocket.close(1000, null) } catch (_: Exception) {}
         }
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+          wsAssembler.reset()
           pingJob?.cancel()
           publicWssSockets.remove(webSocket)
           activeWssBrokerLabels.remove(webSocket)
@@ -2001,6 +2004,7 @@ object DirectP2pSocketEngine {
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+          wsAssembler.reset()
           pingJob?.cancel()
           publicWssSockets.remove(webSocket)
           activeWssBrokerLabels.remove(webSocket)
@@ -2045,17 +2049,83 @@ object DirectP2pSocketEngine {
     }
   }
 
-  private fun handlePublicWssMqttPacket(bytes: ByteArray) {
+  /**
+   * Pro.97: Потоковый сборщик MQTT-пакетов поверх WebSocket.
+   * Публичные брокеры (EMQX:8084, HiveMQ:8884) и Cloudflare часто режут крупные пакеты
+   * кадров экрана (30–150 КБ) на несколько бинарных WebSocket-фреймов. Без буфера склейки
+   * readFully выбрасывал EOFException и молча терял все кадры экрана при рабочих мелких PC_STATE.
+   */
+  internal class MqttStreamAssembler(private val maxBufferBytes: Int = 2 * 1024 * 1024) {
+    private var buf = ByteArray(0)
+
+    @Synchronized
+    fun reset() {
+      buf = ByteArray(0)
+    }
+
+    @Synchronized
+    fun feed(chunk: ByteArray): List<Pair<Int, ByteArray>> {
+      if (chunk.isEmpty()) return emptyList()
+      if (buf.size + chunk.size > maxBufferBytes) {
+        buf = if (chunk.size <= maxBufferBytes) chunk.copyOf() else ByteArray(0)
+      } else if (buf.isEmpty()) {
+        buf = chunk.copyOf()
+      } else {
+        val merged = ByteArray(buf.size + chunk.size)
+        System.arraycopy(buf, 0, merged, 0, buf.size)
+        System.arraycopy(chunk, 0, merged, buf.size, chunk.size)
+        buf = merged
+      }
+
+      val packets = mutableListOf<Pair<Int, ByteArray>>()
+      var offset = 0
+      while (offset + 2 <= buf.size) {
+        val header = buf[offset].toInt() and 0xFF
+        var pos = offset + 1
+        var mult = 1
+        var remLen = 0
+        var lenComplete = false
+        var lenInvalid = false
+        var lenBytes = 0
+        while (pos < buf.size) {
+          val b = buf[pos].toInt() and 0xFF
+          pos++
+          lenBytes++
+          remLen += (b and 0x7F) * mult
+          if ((b and 0x80) == 0) {
+            lenComplete = true
+            break
+          }
+          if (lenBytes >= 4) {
+            lenInvalid = true
+            break
+          }
+          mult *= 128
+        }
+        if (lenInvalid || remLen < 0 || remLen > maxBufferBytes) {
+          buf = ByteArray(0)
+          return packets
+        }
+        if (!lenComplete) break
+        if (pos + remLen > buf.size) break
+        val payload = buf.copyOfRange(pos, pos + remLen)
+        packets.add(header to payload)
+        offset = pos + remLen
+      }
+      buf = if (offset == 0) buf else if (offset >= buf.size) ByteArray(0) else buf.copyOfRange(offset, buf.size)
+      return packets
+    }
+  }
+
+  private fun handlePublicWssMqttPacket(
+    bytes: ByteArray,
+    assembler: MqttStreamAssembler? = null
+  ) {
     try {
       if (bytes.isEmpty()) return
-      val bais = java.io.ByteArrayInputStream(bytes)
-      val inp = DataInputStream(bais)
-      while (bais.available() > 0) {
-        val header = inp.readUnsignedByte()
-        val remLen = readRemainingLength(inp)
-        if (remLen < 0 || remLen > bais.available() + 65536) break
-        val payloadBytes = ByteArray(remLen)
-        inp.readFully(payloadBytes)
+      val packets = assembler?.feed(bytes) ?: MqttStreamAssembler().feed(bytes)
+      for ((header, payloadBytes) in packets) {
+        val remLen = payloadBytes.size
         val packetType = (header and 0xF0) shr 4
         if (packetType == 3 && remLen >= 2) {
           val topicLen = ((payloadBytes[0].toInt() and 0xFF) shl 8) or (payloadBytes[1].toInt() and 0xFF)
@@ -2284,6 +2354,7 @@ object DirectP2pSocketEngine {
       topics.add("$TOPIC_ROOT_LEGACY_PC/pc_screen/$r")
       topics.add("$TOPIC_ROOT_LEGACY_PC/pc_stream/$r")
       topics.add("$TOPIC_ROOT_LEGACY_PC/pc_stream_bin/$r")
+      topics.add("$TOPIC_ROOT_LEGACY_PC/pc_stream_bin/$r/#")
       topics.add("$TOPIC_ROOT_LEGACY_PC/pc_chat/$r")
       topics.add("$TOPIC_ROOT_LEGACY_PC/pc_cmd/$r")
     }
@@ -2640,8 +2711,10 @@ object DirectP2pSocketEngine {
       .url(url)
       .header("Sec-WebSocket-Protocol", "mqtt")
       .build()
+    val vpsAssembler = MqttStreamAssembler()
     val listener = object : WebSocketListener() {
       override fun onOpen(webSocket: WebSocket, response: Response) {
+        vpsAssembler.reset()
         vpsWebSocket = webSocket
         try {
           webSocket.send(ByteString.of(*buildMqttConnectPacket(clientId, vpsRoomCode, vpsPassword)))
@@ -2653,7 +2726,7 @@ object DirectP2pSocketEngine {
       }
 
       override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-        handleVpsMqttPacket(bytes.toByteArray(), url)
+        handleVpsMqttPacket(bytes.toByteArray(), url, vpsAssembler)
       }
 
       override fun onMessage(webSocket: WebSocket, text: String) {
@@ -2664,10 +2737,12 @@ object DirectP2pSocketEngine {
       }
 
       override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+        vpsAssembler.reset()
         webSocket.close(1000, null)
       }
 
       override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+        vpsAssembler.reset()
         vpsConnecting = false
         if (vpsWebSocket === webSocket) {
           val wasConnected = vpsConnected
@@ -2752,17 +2827,16 @@ object DirectP2pSocketEngine {
     vpsHttpClient.newWebSocket(request, listener)
   }
 
-  private fun handleVpsMqttPacket(bytes: ByteArray, activeVpsUrl: String = "") {
+  private fun handleVpsMqttPacket(
+    bytes: ByteArray,
+    activeVpsUrl: String = "",
+    assembler: MqttStreamAssembler? = null
+  ) {
     try {
       if (bytes.isEmpty()) return
-      val bais = java.io.ByteArrayInputStream(bytes)
-      val inp = DataInputStream(bais)
-      while (bais.available() > 0) {
-        val header = inp.readUnsignedByte()
-        val remLen = readRemainingLength(inp)
-        if (remLen < 0 || remLen > bais.available() + 65536) break
-        val payloadBytes = ByteArray(remLen)
-        inp.readFully(payloadBytes)
+      val packets = assembler?.feed(bytes) ?: MqttStreamAssembler().feed(bytes)
+      for ((header, payloadBytes) in packets) {
+        val remLen = payloadBytes.size
         val packetType = (header and 0xF0) shr 4
         when (packetType) {
           2 -> {
