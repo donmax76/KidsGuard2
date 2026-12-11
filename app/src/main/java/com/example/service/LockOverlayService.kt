@@ -160,7 +160,13 @@ class LockOverlayService : Service() {
             }
             val authLocked = com.example.data.cloud.RealtimeCloudRelay.getAuthoritativeLock(childId)?.first
             val persistedLocked = com.example.util.BootPrefs.isDeviceLocked(applicationContext)
-            val effectivelyLocked = authLocked ?: ((child?.isDeviceLocked == true) || persistedLocked)
+            val persistedLockTs = com.example.util.BootPrefs.getDeviceLockUpdatedAtMs(applicationContext)
+            val effectivelyLocked = com.example.util.DeviceTotalLockManager.resolveEffectivePersistedLockState(
+              authLocked = authLocked,
+              bootPrefsLocked = persistedLocked,
+              bootPrefsUpdatedAtMs = persistedLockTs,
+              roomDbLocked = child?.isDeviceLocked == true
+            )
             launch(Dispatchers.Main) {
               if (effectivelyLocked) {
                 showOverlay(

@@ -549,6 +549,7 @@ object RealtimeCloudRelay {
   data class ChildPermissionsTelemetry(
     val a11y: Boolean = true,
     val a11yStuckInSystem: Boolean = false,
+    val waitingForFirstUnlock: Boolean = false,
     val isXiaomi: Boolean = false,
     val gps: Boolean = true,
     val installUpdates: Boolean = true,
@@ -577,6 +578,7 @@ object RealtimeCloudRelay {
     if (permObj == null || childId <= 0L) return
     val a11y = permObj.optBoolean("a11y", true)
     val a11yStuckInSystem = permObj.optBoolean("a11yStuckInSystem", false)
+    val waitingForFirstUnlock = permObj.optBoolean("waitingForFirstUnlock", false)
     val isXiaomi = permObj.optBoolean("isXiaomi", false)
     val gps = permObj.optBoolean("gps", true)
     val installUpdates = permObj.optBoolean("installUpdates", true)
@@ -589,6 +591,7 @@ object RealtimeCloudRelay {
     val telemetry = ChildPermissionsTelemetry(
       a11y = a11y,
       a11yStuckInSystem = a11yStuckInSystem,
+      waitingForFirstUnlock = waitingForFirstUnlock,
       isXiaomi = isXiaomi,
       gps = gps,
       installUpdates = installUpdates,
@@ -722,6 +725,45 @@ object RealtimeCloudRelay {
     }
   }
 
+  /**
+   * Защита от ложных самопроизвольных блокировок:
+   * - Включаем `isDeviceLocked` в фоновый `PARENT_POLICY_SYNC` ТОЛЬКО если на этом телефоне родителя
+   *   есть подтверждённый `authLock` с реальной меткой времени (никогда не штампуем `now` для старого кэша Room!).
+   */
+  internal fun shouldIncludeLockStateInParentPolicySync(authLock: Pair<Boolean, Long>?): Boolean {
+    return authLock != null && authLock.second > 0L
+  }
+
+  /**
+   * Защита ребёнка от старого retained `LOCK_STATE=true` (например, с резервного брокера, который
+   * пропустил UNLOCK) и от повторного применения пакета с тем же/устаревшим timestamp.
+   */
+  internal fun shouldApplyIncomingLockState(
+    incomingLocked: Boolean,
+    incomingTs: Long,
+    localLocked: Boolean,
+    localLockTs: Long,
+    nowMs: Long
+  ): Boolean {
+    if (incomingTs <= 0L) return false
+    // Если локально уже есть история LOCK/UNLOCK:
+    // - Переход false -> true (новая блокировка) принимаем ТОЛЬКО при строго более свежем timestamp!
+    // - Разблокировка (false) или повтор того же статуса допускает >= localLockTs.
+    if (localLockTs > 0L) {
+      return if (incomingLocked && !localLocked) {
+        incomingTs > localLockTs
+      } else {
+        incomingTs >= localLockTs
+      }
+    }
+    // Если локальной истории блокировок нет (свежая установка / очистка данных),
+    // не даём древнему retained LOCK_STATE=true старше 10 минут внезапно заблокировать телефон.
+    if (incomingLocked && (nowMs - incomingTs) > 10L * 60_000L) {
+      return false
+    }
+    return true
+  }
+
   fun ingestAuthoritativeLockJson(msg: JSONObject) {
     val rawCid = msg.optLong("childId", msg.optLong("id", 0L))
     val cid = resolveCanonicalChildId(rawCid, msg.optString("pairingCode", ""))
@@ -732,23 +774,35 @@ object RealtimeCloudRelay {
     // Принимаем retained LOCK_STATE до 7 дней (устойчивость к долгому оффлайну ребёнка и расхождению часов!)
     if (ts > 0L && kotlin.math.abs(now - ts) > 7L * 24L * 3600_000L) return
     val existing = authoritativeLockState[cid]
-    val persistedTs = if (DirectP2pSocketEngine.currentRole == "CHILD") {
+    val isChild = DirectP2pSocketEngine.currentRole == "CHILD"
+    val persistedTs = if (isChild) {
       com.example.util.BootPrefs.getDeviceLockUpdatedAtMs(DirectP2pSocketEngine.appContext)
     } else 0L
+    val persistedLocked = if (isChild) {
+      com.example.util.BootPrefs.isDeviceLocked(DirectP2pSocketEngine.appContext)
+    } else false
     val latestKnownTs = maxOf(existing?.second ?: 0L, persistedTs)
+    val currentLocalLocked = existing?.first ?: persistedLocked
     val inGrace = now < (lockToggleGraceUntilMs[cid] ?: 0L)
     if (inGrace && existing != null && locked != existing.first && ts <= existing.second + 2_000L) {
       return
     }
-    if (existing == null || ts >= latestKnownTs) {
+    if (shouldApplyIncomingLockState(locked, ts, currentLocalLocked, latestKnownTs, now)) {
       setLocalAuthoritativeLock(cid, locked, ts)
-      if (DirectP2pSocketEngine.currentRole == "CHILD") {
+      if (isChild) {
         com.example.util.BootPrefs.saveDeviceLockState(
           DirectP2pSocketEngine.appContext,
           locked,
           updatedAtMs = ts
         )
       }
+    } else if (isChild && locked && !currentLocalLocked) {
+      com.example.util.DeviceControlDebugger.logEvent(
+        "УСТАРЕВШИЙ_ЗАМОК_ОТБРОШЕН",
+        "Отброшен старый LOCK_STATE=true (ts=$ts <= localTs=$latestKnownTs, age=${(now - ts) / 1000}с)",
+        "INTERCEPTED",
+        "P2P"
+      )
     }
   }
 
@@ -1693,7 +1747,14 @@ object RealtimeCloudRelay {
         if (ctx != null) {
           if (DirectP2pSocketEngine.currentRole == "CHILD") {
             val localLockTs = com.example.util.BootPrefs.getDeviceLockUpdatedAtMs(ctx)
-            val shouldApplyPolicyLock = policyLocked != null && policyLockTs >= localLockTs
+            val localLockedNow = com.example.util.BootPrefs.isDeviceLocked(ctx)
+            val shouldApplyPolicyLock = policyLocked != null && shouldApplyIncomingLockState(
+              incomingLocked = policyLocked,
+              incomingTs = policyLockTs,
+              localLocked = localLockedNow,
+              localLockTs = localLockTs,
+              nowMs = now
+            )
             com.example.util.BootPrefs.applyAuthoritativeParentPolicy(
               context = ctx,
               blockedPackages = blockedSet,
@@ -2112,7 +2173,14 @@ object RealtimeCloudRelay {
    * Публикуется в т.ч. с retain=true в выделенный топик TOPIC_DATA/pong_$targetId,
    * чтобы родитель сразу при входе видел, что телефон ребёнка ОНЛАЙН и находится в режиме ожидания («Экран выключен / Телефон не используется»).
    */
+  internal fun shouldAllowPublishChildPongForRole(role: String): Boolean {
+    return role.trim().equals("CHILD", ignoreCase = true)
+  }
+
   suspend fun publishChildPong(childId: Long) {
+    if (!shouldAllowPublishChildPongForRole(DirectP2pSocketEngine.currentRole)) {
+      return
+    }
     val rawId = if (childId > 0L) childId else 1L
     val authCode = resolveAuthoritativePairingCode(rawId)
     val targetId = resolveCanonicalChildId(rawId, authCode)
@@ -2889,8 +2957,7 @@ object RealtimeCloudRelay {
     val cachedProfile = getCachedChild(targetId)
     val now = System.currentTimeMillis()
     val authLock = getAuthoritativeLock(targetId)
-    val resolvedLocked = authLock?.first ?: (cachedProfile?.isDeviceLocked == true)
-    val resolvedLockTs = authLock?.second?.takeIf { it > 0L } ?: now
+    val includeLockInPolicy = shouldIncludeLockStateInParentPolicySync(authLock)
     val policyJson = JSONObject().apply {
       put("type", "PARENT_POLICY_SYNC")
       put("childId", targetId)
@@ -2901,8 +2968,10 @@ object RealtimeCloudRelay {
       }
       put("blockedPackages", blockedArr)
       put("appLimits", limitsObj)
-      put("isDeviceLocked", resolvedLocked)
-      put("lockUpdatedAtMs", resolvedLockTs)
+      if (includeLockInPolicy && authLock != null) {
+        put("isDeviceLocked", authLock.first)
+        put("lockUpdatedAtMs", authLock.second)
+      }
       put("protectSettings", com.example.util.BootPrefs.isProtectSettingsEnabled(ctx))
       put("allowLocalPinUnlock", com.example.util.BootPrefs.isAllowLocalPinUnlock(ctx))
       put("a11yTamperShield", com.example.util.BootPrefs.isA11yTamperShieldEnabled(ctx))

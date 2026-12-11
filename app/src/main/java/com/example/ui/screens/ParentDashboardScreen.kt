@@ -234,14 +234,47 @@ fun ParentDashboardScreen(
 
     // REAL-TIME TAMPER & LOCK HEALTH WARNING BANNER
     if (hasChildren && currentChild != null && activeChildPerms != null) {
-      val lockBypassSuspected = isLocked && childIsOnline && !activeChildPerms.actualLockActive
-      val missingCriticalPerms = buildList {
-        if (!activeChildPerms.a11y) add("Спец. возможности (Accessibility)")
-        if (!activeChildPerms.overlay) add("Поверх всех окон")
-        if (!activeChildPerms.deviceAdmin) add("Администратор устройства")
-        if (!activeChildPerms.usageStats) add("Статистика приложений")
+      val waitingForUnlockAfterReboot = activeChildPerms.waitingForFirstUnlock
+      val lockBypassSuspected = !waitingForUnlockAfterReboot && isLocked && childIsOnline && !activeChildPerms.actualLockActive
+      val missingCriticalPerms = if (waitingForUnlockAfterReboot) {
+        emptyList()
+      } else {
+        buildList {
+          if (!activeChildPerms.a11y) add("Спец. возможности (Accessibility)")
+          if (!activeChildPerms.overlay) add("Поверх всех окон")
+          if (!activeChildPerms.deviceAdmin) add("Администратор устройства")
+          if (!activeChildPerms.usageStats) add("Статистика приложений")
+        }
       }
-      if (lockBypassSuspected || missingCriticalPerms.isNotEmpty()) {
+      if (waitingForUnlockAfterReboot) {
+        item {
+          Card(
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = Color(0xFF102235)),
+            border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF38BDF8).copy(alpha = 0.45f)),
+            modifier = Modifier.fillMaxWidth()
+          ) {
+            Row(
+              modifier = Modifier.padding(14.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+              Icon(
+                imageVector = Icons.Default.Lock,
+                contentDescription = null,
+                tint = Color(0xFF38BDF8),
+                modifier = Modifier.size(20.dp)
+              )
+              Text(
+                text = "Телефон ребёнка перезагружен и ждёт первой разблокировки экрана. Все разрешения в норме — службы защиты запустятся автоматически после ввода пароля экрана.",
+                color = Color(0xFFDCEEFF),
+                fontSize = 12.sp,
+                lineHeight = 16.sp
+              )
+            }
+          }
+        }
+      } else if (lockBypassSuspected || missingCriticalPerms.isNotEmpty()) {
         item {
           Card(
             shape = RoundedCornerShape(18.dp),

@@ -129,20 +129,29 @@ object ScreenShotManager {
   }
 
   fun isLiveStreamEnabled(context: Context): Boolean {
-    return try {
-      val prefsVal = context.applicationContext
-        .getSharedPreferences(PREFS_LIVE_STREAM, Context.MODE_PRIVATE)
-        .getBoolean(KEY_LIVE_STREAM_ENABLED, false)
-      val fileVal = java.io.File(context.applicationContext.filesDir, "live_stream_enabled.flag").exists()
-      val bootVal = BootPrefs.isLiveStreamGranted(context)
-      val enabled = prefsVal || fileVal || bootVal
-      if (enabled && !bootVal) {
-        BootPrefs.setLiveStreamGranted(context, true)
-      }
-      enabled
+    val bootVal = try {
+      BootPrefs.isLiveStreamGranted(context)
     } catch (_: Exception) {
       false
     }
+    if (bootVal) return true
+    val prefsVal = try {
+      context.applicationContext
+        .getSharedPreferences(PREFS_LIVE_STREAM, Context.MODE_PRIVATE)
+        .getBoolean(KEY_LIVE_STREAM_ENABLED, false)
+    } catch (_: Exception) {
+      false
+    }
+    val fileVal = try {
+      java.io.File(context.applicationContext.filesDir, "live_stream_enabled.flag").exists()
+    } catch (_: Exception) {
+      false
+    }
+    val enabled = prefsVal || fileVal
+    if (enabled) {
+      BootPrefs.setLiveStreamGranted(context, true)
+    }
+    return enabled
   }
 
   fun setLiveStreamEnabled(context: Context, enabled: Boolean) {

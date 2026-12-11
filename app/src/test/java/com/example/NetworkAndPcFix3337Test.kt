@@ -358,4 +358,203 @@ class NetworkAndPcFix3337Test {
     val err = PcSelfUpdateStatus(active = false, stage = "error", error = "Нет сети")
     assertTrue(PcBlockerClient.formatSelfUpdateSummary(err, "6.0").contains("Нет сети"))
   }
+
+  @Test
+  fun lanTcpServerOnlyStartsOnChildRoleNeverOnParent() {
+    assertTrue(DirectP2pSocketEngine.shouldStartChildTcpServerForRole("CHILD"))
+    assertTrue(DirectP2pSocketEngine.shouldStartChildTcpServerForRole(" child "))
+    assertFalse(DirectP2pSocketEngine.shouldStartChildTcpServerForRole("PARENT"))
+    assertFalse(DirectP2pSocketEngine.shouldStartChildTcpServerForRole(""))
+  }
+
+  @Test
+  fun lanPeerVerificationAcceptsMatchingChildAndRejectsParentOrWrongCode() {
+    assertTrue(
+      DirectP2pSocketEngine.isLanPeerVerifiedAsTargetChild(
+        role = "CHILD",
+        incomingPairingCode = "122-394",
+        expectedPairingCode = "122-394"
+      )
+    )
+    assertTrue(
+      DirectP2pSocketEngine.isLanPeerVerifiedAsTargetChild(
+        role = "CHILD",
+        incomingPairingCode = "122394",
+        expectedPairingCode = "122-394"
+      )
+    )
+    // Второй телефон родителя на порту 49152 ОБЯЗАН быть отклонён
+    assertFalse(
+      DirectP2pSocketEngine.isLanPeerVerifiedAsTargetChild(
+        role = "PARENT",
+        incomingPairingCode = "122-394",
+        expectedPairingCode = "122-394"
+      )
+    )
+    // Другой ребёнок с другим кодом пары тоже отклоняется
+    assertFalse(
+      DirectP2pSocketEngine.isLanPeerVerifiedAsTargetChild(
+        role = "CHILD",
+        incomingPairingCode = "999-888",
+        expectedPairingCode = "122-394"
+      )
+    )
+    // Пустой ответ (устаревший Pro 6 родитель без LAN_HELLO_ACK) отклоняется
+    assertFalse(
+      DirectP2pSocketEngine.isLanPeerVerifiedAsTargetChild(
+        role = "",
+        incomingPairingCode = "",
+        expectedPairingCode = "122-394"
+      )
+    )
+  }
+
+  @Test
+  fun childLanHelloAckContainsRoleChildAndPairingCode() {
+    val ack = DirectP2pSocketEngine.buildChildLanHelloAckJson(
+      childId = 1L,
+      pairingCode = "122-394",
+      nowMs = 1_796_990_000_000L
+    )
+    assertTrue(ack.contains("\"type\":\"LAN_HELLO_ACK\""))
+    assertTrue(ack.contains("\"role\":\"CHILD\""))
+    assertTrue(ack.contains("\"pairingCode\":\"122-394\""))
+  }
+
+  @Test
+  fun staleChildWanLeaseIsReclaimedOnlyWhenNoLiveSocketExists() {
+    val now = 1_796_990_000_000L
+    // Зависший lease без живых сокетов спустя 25с освобождается
+    assertTrue(
+      DirectP2pSocketEngine.shouldReclaimStaleChildWanLease(
+        currentLeaseOwner = "tcp_emqx_1883",
+        leaseAcquiredMs = now - 25_000L,
+        nowMs = now,
+        activeChildWanCount = 0
+      )
+    )
+    // Если живой WAN-сокет подключён — lease НЕ трогаем
+    assertFalse(
+      DirectP2pSocketEngine.shouldReclaimStaleChildWanLease(
+        currentLeaseOwner = "tcp_emqx_1883",
+        leaseAcquiredMs = now - 60_000L,
+        nowMs = now,
+        activeChildWanCount = 1
+      )
+    )
+    // Свежий lease (< 20с) во время нормального handshake не сбрасываем
+    assertFalse(
+      DirectP2pSocketEngine.shouldReclaimStaleChildWanLease(
+        currentLeaseOwner = "tcp_emqx_1883",
+        leaseAcquiredMs = now - 5_000L,
+        nowMs = now,
+        activeChildWanCount = 0
+      )
+    )
+  }
+
+  @Test
+  fun parentRoleCanNeverPublishChildPong() {
+    assertTrue(RealtimeCloudRelay.shouldAllowPublishChildPongForRole("CHILD"))
+    assertFalse(RealtimeCloudRelay.shouldAllowPublishChildPongForRole("PARENT"))
+    assertFalse(RealtimeCloudRelay.shouldAllowPublishChildPongForRole(""))
+  }
+
+  @Test
+  fun directBootAndPostUnlockGracePreventFalseA11yRedWarningAfterReboot() {
+    // До первой разблокировки после перезагрузки (Direct Boot): Android ещё не запустил AccessibilityService,
+    // но в Settings.Secure он включён -> не должно быть красной тревоги и a11yStuckInSystem == false!
+    val directBoot = com.example.util.DeviceSecurityPermissionHelper.resolveA11yPermissionStatus(
+      a11yLive = false,
+      a11ySettingInSecure = true,
+      isUserUnlocked = false,
+      msSinceFirstUnlock = -1L
+    )
+    assertEquals(true to false, directBoot)
+
+    // В первые 45с после разблокировки экрана даём системе привязать службу без ложной тревоги
+    val postUnlockGrace = com.example.util.DeviceSecurityPermissionHelper.resolveA11yPermissionStatus(
+      a11yLive = false,
+      a11ySettingInSecure = true,
+      isUserUnlocked = true,
+      msSinceFirstUnlock = 15_000L
+    )
+    assertEquals(true to false, postUnlockGrace)
+
+    // После 45с с момента разблокировки честный сбой службы (MIUI отвязал) репортится
+    val realMiuiDrop = com.example.util.DeviceSecurityPermissionHelper.resolveA11yPermissionStatus(
+      a11yLive = false,
+      a11ySettingInSecure = true,
+      isUserUnlocked = true,
+      msSinceFirstUnlock = 50_000L
+    )
+    assertEquals(false to true, realMiuiDrop)
+  }
+
+  @Test
+  fun spontaneousLockGuardsBlockUnverifiedPolicySyncStaleRetainedLockAndStaleRoomDb() {
+    // 1. Второй телефон родителя без подтверждённого authLock НИКОГДА не отправляет isDeviceLocked в PARENT_POLICY_SYNC
+    assertFalse(RealtimeCloudRelay.shouldIncludeLockStateInParentPolicySync(null))
+    assertFalse(RealtimeCloudRelay.shouldIncludeLockStateInParentPolicySync(true to 0L))
+    assertTrue(RealtimeCloudRelay.shouldIncludeLockStateInParentPolicySync(true to 1_796_990_000_000L))
+
+    // 2. Старый retained LOCK_STATE=true не может повторно заблокировать уже разблокированный телефон
+    val now = 1_796_990_000_000L
+    assertFalse(
+      RealtimeCloudRelay.shouldApplyIncomingLockState(
+        incomingLocked = true,
+        incomingTs = now - 5_000L,
+        localLocked = false,
+        localLockTs = now - 1_000L,
+        nowMs = now
+      )
+    )
+    assertFalse(
+      RealtimeCloudRelay.shouldApplyIncomingLockState(
+        incomingLocked = true,
+        incomingTs = now - 1_000L,
+        localLocked = false,
+        localLockTs = now - 1_000L,
+        nowMs = now
+      )
+    )
+    // Свежая команда LOCK от родителя (строго новее localLockTs) принимается
+    assertTrue(
+      RealtimeCloudRelay.shouldApplyIncomingLockState(
+        incomingLocked = true,
+        incomingTs = now,
+        localLocked = false,
+        localLockTs = now - 1_000L,
+        nowMs = now
+      )
+    )
+    // Древний retained LOCK_STATE=true (>10 мин) при отсутствии локальной истории отклоняется
+    assertFalse(
+      RealtimeCloudRelay.shouldApplyIncomingLockState(
+        incomingLocked = true,
+        incomingTs = now - 30L * 60_000L,
+        localLocked = false,
+        localLockTs = 0L,
+        nowMs = now
+      )
+    )
+
+    // 3. Снятая блокировка в BootPrefs (с timestamp > 0) сильнее устаревшего roomDbLocked=true
+    assertFalse(
+      com.example.util.DeviceTotalLockManager.resolveEffectivePersistedLockState(
+        authLocked = null,
+        bootPrefsLocked = false,
+        bootPrefsUpdatedAtMs = now - 10_000L,
+        roomDbLocked = true
+      )
+    )
+    assertTrue(
+      com.example.util.DeviceTotalLockManager.resolveEffectivePersistedLockState(
+        authLocked = null,
+        bootPrefsLocked = true,
+        bootPrefsUpdatedAtMs = now - 10_000L,
+        roomDbLocked = false
+      )
+    )
+  }
 }

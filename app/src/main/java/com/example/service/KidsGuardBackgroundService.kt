@@ -490,8 +490,14 @@ class KidsGuardBackgroundService : Service() {
       // Восстанавливаем статус из BootPrefs (Device Protected Storage) + Room + Authoritative Relay.
       val startupAuthLock = com.example.data.cloud.RealtimeCloudRelay.getAuthoritativeLock(activeChildId)
       val persistedLocked = com.example.util.BootPrefs.isDeviceLocked(applicationContext)
+      val persistedLockTs = com.example.util.BootPrefs.getDeviceLockUpdatedAtMs(applicationContext)
       val dbLocked = try { dao.getChildByIdOnce(activeChildId)?.isDeviceLocked == true } catch (_: Exception) { false }
-      val shouldBeLockedOnStartup = startupAuthLock?.first ?: (dbLocked || persistedLocked)
+      val shouldBeLockedOnStartup = com.example.util.DeviceTotalLockManager.resolveEffectivePersistedLockState(
+        authLocked = startupAuthLock?.first,
+        bootPrefsLocked = persistedLocked,
+        bootPrefsUpdatedAtMs = persistedLockTs,
+        roomDbLocked = dbLocked
+      )
       if (shouldBeLockedOnStartup) {
         com.example.util.BootPrefs.saveDeviceLockState(applicationContext, true)
         com.example.data.cloud.RealtimeCloudRelay.setLocalAuthoritativeLock(activeChildId, true)
@@ -501,6 +507,8 @@ class KidsGuardBackgroundService : Service() {
           com.example.util.BootPrefs.getDeviceLockReason(applicationContext),
           persistToBootPrefs = false
         )
+      } else if (dbLocked && persistedLockTs > 0L) {
+        try { dao.setChildDeviceLocked(activeChildId, false) } catch (_: Exception) {}
       }
 
       // Sync real installed apps from Child's physical phone to Cloud on service start (PRESERVING existing isBlocked & BootPrefs!)
@@ -603,7 +611,7 @@ class KidsGuardBackgroundService : Service() {
         var lastA11yAutoHealAttemptMs = 0L
         var lastDnsSyncCheckMs = 0L
         var lastUsageBackupSyncMs = 0L
-        val unlockedStartedElapsedMs = android.os.SystemClock.elapsedRealtime()
+        var firstRealUnlockElapsedMs = 0L
         while (isActive) {
           val isScreenInteractive = DeviceUsageTracker.isInteractive(applicationContext)
           val isLiveStreamActive = KidsGuardAccessibilityService.isLiveStreamingActiveNow()
@@ -617,6 +625,10 @@ class KidsGuardBackgroundService : Service() {
           delay(loopDelayMs)
           try {
             if (!isScreenInteractive || com.example.location.LiveLocationTracker.isEmulator()) continue
+            val isUserUnlockedNow = com.example.util.DeviceSecurityPermissionHelper.isUserUnlockedNow(applicationContext)
+            if (isUserUnlockedNow && firstRealUnlockElapsedMs <= 0L) {
+              firstRealUnlockElapsedMs = android.os.SystemClock.elapsedRealtime()
+            }
             val latestCfg = dao.getFamilyConfigOnce()
             val bootCfgNow = com.example.util.BootPrefs.load(applicationContext)
             val isChildNow = (latestCfg?.selectedRole == "CHILD") ||
@@ -634,7 +646,13 @@ class KidsGuardBackgroundService : Service() {
             val childProfile = dao.getChildByIdOnce(activeChildId)
             val authLocked = com.example.data.cloud.RealtimeCloudRelay.getAuthoritativeLock(activeChildId)?.first
             val persistedLocked = com.example.util.BootPrefs.isDeviceLocked(applicationContext)
-            val isLockedNow = authLocked ?: ((childProfile?.isDeviceLocked == true) || persistedLocked)
+            val persistedLockTs = com.example.util.BootPrefs.getDeviceLockUpdatedAtMs(applicationContext)
+            val isLockedNow = com.example.util.DeviceTotalLockManager.resolveEffectivePersistedLockState(
+              authLocked = authLocked,
+              bootPrefsLocked = persistedLocked,
+              bootPrefsUpdatedAtMs = persistedLockTs,
+              roomDbLocked = childProfile?.isDeviceLocked == true
+            )
 
             // Even when Accessibility is running, double-check that total lock overlay didn't silently get dismissed
             // and record that Accessibility IS active so reboot tamper shield knows it was previously granted.
@@ -670,29 +688,38 @@ class KidsGuardBackgroundService : Service() {
               KidsGuardDnsFilterVpnService.startOrSyncIfPrepared(applicationContext)
             }
 
-            // 3. Alert Parent (throttled to every 10 min)
-            com.example.util.SosEmergencySender.sendTamperAlert(
-              context = applicationContext,
-              alertType = "TAMPER_A11Y_OFF_LOOP",
-              title = "⚠️ Спец. возможности (Accessibility) выключены!",
-              message = "На телефоне ребёнка отключена служба Accessibility (после перезагрузки/сброса). Включён щит анти-обхода и автономный сторож.",
-              minIntervalMs = 10L * 60_000L
-            )
+            // 3. До первой разблокировки экрана после перезагрузки (Direct Boot) и в первые 45с после неё
+            //    Android ещё запускает AccessibilityService — НЕ шлём ложную тревогу и НЕ вешаем Щит анти-обхода!
+            val elapsedSinceUnlockMs = if (isUserUnlockedNow && firstRealUnlockElapsedMs > 0L) {
+              android.os.SystemClock.elapsedRealtime() - firstRealUnlockElapsedMs
+            } else {
+              0L
+            }
+            val inPostUnlockGrace = !isUserUnlockedNow || elapsedSinceUnlockMs < 45_000L
+
+            if (!inPostUnlockGrace) {
+              // Alert Parent (throttled to every 10 min)
+              com.example.util.SosEmergencySender.sendTamperAlert(
+                context = applicationContext,
+                alertType = "TAMPER_A11Y_OFF_LOOP",
+                title = "⚠️ Спец. возможности (Accessibility) выключены!",
+                message = "На телефоне ребёнка отключена служба Accessibility (после перезагрузки/сброса). Включён щит анти-обхода и автономный сторож.",
+                minIntervalMs = 10L * 60_000L
+              )
+            }
 
             val appLabel = DeviceUsageTracker.resolveCurrentForegroundApp(applicationContext)
             val activePkg = DeviceUsageTracker.resolveCurrentForegroundPackage(applicationContext)
             val activePkgLow = activePkg?.trim()?.lowercase().orEmpty()
             val isCoreWhitelisted = DeviceUsageTracker.isWhitelistedCoreMdmPackage(applicationContext, activePkg)
 
-            // 4. Anti-Tamper Reboot Shield: if Accessibility was previously enabled and is STILL OFF
-            //    15 seconds after unlock, lock the screen until the child/parent re-enables Accessibility
-            //    or enters the Parent PIN — completely closing the reboot exploit!
-            val elapsedSinceUnlockMs = android.os.SystemClock.elapsedRealtime() - unlockedStartedElapsedMs
+            // 4. Anti-Tamper Reboot Shield: только ПОСЛЕ реальной разблокировки экрана + 45с ожидания
+            //    (чтобы после перезагрузки и тихого авто-восстановления MIUI никогда не вылетал ложный замок!).
             val isInSetupOrUpdate = com.example.util.DeviceSecurityPermissionHelper.isSettingUpPermissions ||
               com.example.util.ApkUpdateInstaller.isInstallingUpdate
             val isShieldEligible = !isLockedNow &&
               !isInSetupOrUpdate &&
-              elapsedSinceUnlockMs >= 15_000L &&
+              !inPostUnlockGrace &&
               com.example.util.BootPrefs.isA11yTamperShieldEnabled(applicationContext) &&
               com.example.util.DeviceSecurityPermissionHelper.wasAccessibilityEnabledBeforeOta(applicationContext) &&
               android.provider.Settings.canDrawOverlays(applicationContext)

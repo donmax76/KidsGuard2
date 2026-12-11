@@ -96,13 +96,56 @@ object DeviceSecurityPermissionHelper {
   }
 
   private val processStartedAtMs: Long = System.currentTimeMillis()
+  @Volatile
+  private var firstUserUnlockedAtMs: Long = 0L
+
+  fun isUserUnlockedNow(context: Context): Boolean {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+      try {
+        val um = context.applicationContext.getSystemService(Context.USER_SERVICE) as? android.os.UserManager
+        um?.isUserUnlocked != false
+      } catch (_: Exception) {
+        true
+      }
+    } else {
+      true
+    }
+  }
+
+  fun markAndGetMsSinceFirstUnlock(context: Context, nowMs: Long = System.currentTimeMillis()): Long {
+    if (!isUserUnlockedNow(context)) return -1L
+    if (firstUserUnlockedAtMs <= 0L) {
+      firstUserUnlockedAtMs = nowMs
+    }
+    return (nowMs - firstUserUnlockedAtMs).coerceAtLeast(0L)
+  }
+
+  internal fun resolveA11yPermissionStatus(
+    a11yLive: Boolean,
+    a11ySettingInSecure: Boolean,
+    isUserUnlocked: Boolean,
+    msSinceFirstUnlock: Long,
+    postUnlockGraceMs: Long = 45_000L
+  ): Pair<Boolean, Boolean> {
+    if (a11yLive) return true to false
+    // В Direct Boot (после перезагрузки до первого ввода пароля экрана) Android физически
+    // ещё не запускает AccessibilityService, даже если тумблер включён в Settings.Secure!
+    if (!isUserUnlocked) {
+      return a11ySettingInSecure to false
+    }
+    if (a11ySettingInSecure && msSinceFirstUnlock in 0L until postUnlockGraceMs) {
+      return true to false
+    }
+    return false to a11ySettingInSecure
+  }
 
   fun isAccessibilityServiceDeadOrUnbound(context: Context): Boolean {
     if (com.example.service.KidsGuardAccessibilityService.instance != null) return false
+    if (!isUserUnlockedNow(context)) return false
     return isAccessibilityServiceInSecureSettings(context)
   }
 
-  private fun isAccessibilityServiceInSecureSettings(context: Context): Boolean {
+  internal fun isAccessibilityServiceInSecureSettings(context: Context): Boolean {
     return try {
       val expectedServiceName = "${context.packageName}/com.example.service.KidsGuardAccessibilityService"
       val expectedShortName = "${context.packageName}/.service.KidsGuardAccessibilityService"
@@ -119,16 +162,22 @@ object DeviceSecurityPermissionHelper {
   }
 
   fun collectChildPermissionsStatusJson(context: Context): org.json.JSONObject {
+    val nowMs = System.currentTimeMillis()
+    val userUnlocked = isUserUnlockedNow(context)
+    val msSinceUnlock = markAndGetMsSinceFirstUnlock(context, nowMs)
     val a11yLive = com.example.service.KidsGuardAccessibilityService.instance != null
     val a11ySetting = isAccessibilityServiceInSecureSettings(context)
-    // Честная проверка: если прошло >15с с момента старта процесса, а MIUI отвязала Accessibility (instance == null),
-    // сообщаем родителю a11y=false, чтобы не показывать ложную зелёную галочку при сбое службы!
-    val withinStartupGrace = (System.currentTimeMillis() - processStartedAtMs) < 15_000L
-    val a11y = a11yLive || (a11ySetting && withinStartupGrace)
-    val a11yStuckInSystem = a11ySetting && !a11yLive
+    val (a11y, a11yStuckInSystem) = resolveA11yPermissionStatus(
+      a11yLive = a11yLive,
+      a11ySettingInSecure = a11ySetting,
+      isUserUnlocked = userUnlocked,
+      msSinceFirstUnlock = msSinceUnlock
+    )
     val gps = hasLocationPermission(context)
     val installUpdates = isAutoUpdatePermissionActive(context)
-    val liveStream = ScreenShotManager.isLiveStreamEnabled(context) || ScreenShotManager.isLiveCaptureReady()
+    val liveStream = ScreenShotManager.isLiveStreamEnabled(context) ||
+      ScreenShotManager.isLiveCaptureReady() ||
+      (!userUnlocked && a11ySetting)
     val usageStats = hasUsageStatsPermission(context)
     val overlay = isOverlayPermissionGranted(context)
     val deviceAdmin = isDeviceAdminActive(context)
@@ -140,6 +189,7 @@ object DeviceSecurityPermissionHelper {
     return org.json.JSONObject().apply {
       put("a11y", a11y)
       put("a11yStuckInSystem", a11yStuckInSystem)
+      put("waitingForFirstUnlock", !userUnlocked)
       put("isXiaomi", isXiaomiDevice())
       put("gps", gps)
       put("installUpdates", installUpdates)
@@ -150,7 +200,7 @@ object DeviceSecurityPermissionHelper {
       put("batteryOpt", batteryOpt)
       put("grantedCount", grantedCount)
       put("totalCount", 8)
-      put("updatedAtMs", System.currentTimeMillis())
+      put("updatedAtMs", nowMs)
     }
   }
 

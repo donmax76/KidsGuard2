@@ -362,10 +362,16 @@ class BootCompletedReceiver : BroadcastReceiver() {
             Log.e(TAG, "Cloud sync after update error: ${e.message}")
           }
 
-          // 5. Re-enforce lock if device was locked prior to reboot/update (check BOTH Room DB and Device Protected BootPrefs!)
+          // 5. Re-enforce lock if device was locked prior to reboot/update (BootPrefs timestamp takes precedence over stale Room DB!)
           val child = dao.getChildByIdOnce(childId)
           val persistedLocked = com.example.util.BootPrefs.isDeviceLocked(appContext)
-          val shouldBeLocked = (child?.isDeviceLocked == true) || persistedLocked
+          val persistedLockTs = com.example.util.BootPrefs.getDeviceLockUpdatedAtMs(appContext)
+          val shouldBeLocked = com.example.util.DeviceTotalLockManager.resolveEffectivePersistedLockState(
+            authLocked = com.example.data.cloud.RealtimeCloudRelay.getAuthoritativeLock(childId)?.first,
+            bootPrefsLocked = persistedLocked,
+            bootPrefsUpdatedAtMs = persistedLockTs,
+            roomDbLocked = child?.isDeviceLocked == true
+          )
           if (shouldBeLocked) {
             Log.w(TAG, "Child device was locked prior to reboot/update (db=${child?.isDeviceLocked}, bootPrefs=$persistedLocked)! Enforcing lock immediately.")
             com.example.util.BootPrefs.saveDeviceLockState(appContext, true)
@@ -376,6 +382,8 @@ class BootCompletedReceiver : BroadcastReceiver() {
               appContext,
               com.example.util.BootPrefs.getDeviceLockReason(appContext)
             )
+          } else if (child?.isDeviceLocked == true && persistedLockTs > 0L) {
+            dao.setChildDeviceLocked(childId, false)
           }
 
           // 6. Second-pass Accessibility watchdog, persisted JobScheduler & immediate screen capture so parent gets image right away

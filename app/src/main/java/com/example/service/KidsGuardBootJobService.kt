@@ -59,7 +59,9 @@ class KidsGuardBootJobService : JobService() {
         DirectP2pSocketEngine.appContext = appContext
         DirectP2pSocketEngine.setAllowMobileData(boot.allowMobileData)
         DirectP2pSocketEngine.startEngine("CHILD", childId)
-        DirectP2pSocketEngine.ensureConnectedAndWake(forceHardReset = isNetReturnWake)
+        DirectP2pSocketEngine.ensureConnectedAndWake(
+          forceHardReset = isNetReturnWake && !DirectP2pSocketEngine.hasHealthyLiveWan()
+        )
 
         // 3. Пытаемся поднять Foreground-службу (если система/MIUI разрешает — она продолжит держать сокеты 24/7)
         val fgsStarted = KidsGuardBackgroundService.start(appContext, childId, enableProjectionFgs = false)

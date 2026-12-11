@@ -21,6 +21,25 @@ object DeviceTotalLockManager {
   @Volatile
   var activeLockActivityCloser: (() -> Unit)? = null
 
+  /**
+   * Авторитетное вычисление локального статуса блокировки ребёнка:
+   * 1. Если в текущей сессии получена живая команда/статус (`authLocked != null`) — она главная.
+   * 2. Если `BootPrefs` (Device Protected Storage) содержит timestamp последнего LOCK/UNLOCK
+   *    (`bootPrefsUpdatedAtMs > 0L`), доверяем ИМЕННО `bootPrefsLocked` — устаревшее поле
+   *    `isDeviceLocked = true` в Room SQLite больше НИКОГДА не сможет самопроизвольно
+   *    «воскресить» снятую блокировку после перезагрузки или PIN-разблокировки!
+   */
+  internal fun resolveEffectivePersistedLockState(
+    authLocked: Boolean?,
+    bootPrefsLocked: Boolean,
+    bootPrefsUpdatedAtMs: Long,
+    roomDbLocked: Boolean
+  ): Boolean {
+    if (authLocked != null) return authLocked
+    if (bootPrefsUpdatedAtMs > 0L) return bootPrefsLocked
+    return bootPrefsLocked || roomDbLocked
+  }
+
   fun enforceTotalLock(
     context: Context,
     reason: String = "Экран заблокирован родительским контролем KidsGuard",
@@ -48,6 +67,12 @@ object DeviceTotalLockManager {
         if (persistToBootPrefs) {
           BootPrefs.saveDeviceLockState(appContext, true, reason)
         }
+        DeviceControlDebugger.logEvent(
+          "ЗАМОК_ВКЛЮЧЁН",
+          "Применена блокировка экрана (persist=$persistToBootPrefs): ${reason.replace("\n", " ").take(90)}",
+          "BLOCKED",
+          "CHILD"
+        )
         launch(Dispatchers.Main) {
           val canDraw = Settings.canDrawOverlays(appContext)
           val a11yService = KidsGuardAccessibilityService.instance
@@ -88,9 +113,29 @@ object DeviceTotalLockManager {
 
   fun releaseTotalLock(context: Context, persistToBootPrefs: Boolean = true) {
     val appContext = context.applicationContext
+    val unlockNowMs = System.currentTimeMillis()
     isCurrentlyLocked = false
     if (persistToBootPrefs) {
-      BootPrefs.saveDeviceLockState(appContext, false)
+      BootPrefs.saveDeviceLockState(appContext, false, updatedAtMs = unlockNowMs)
+    }
+    CoroutineScope(Dispatchers.IO).launch {
+      try {
+        val bootCfg = BootPrefs.load(appContext)
+        val cid = bootCfg.childId.takeIf { it > 0L } ?: 1L
+        com.example.data.cloud.RealtimeCloudRelay.setLocalAuthoritativeLock(cid, false, unlockNowMs)
+        if (DeviceSecurityPermissionHelper.isUserUnlockedNow(appContext)) {
+          try {
+            val dao = KidsGuardDatabase.getDatabase(appContext).kidsGuardDao()
+            for (c in dao.getAllChildrenOnce()) {
+              dao.setChildDeviceLocked(c.id, false)
+            }
+            dao.setChildDeviceLocked(cid, false)
+          } catch (_: Exception) {}
+        }
+        if (persistToBootPrefs) {
+          com.example.data.cloud.RealtimeCloudRelay.publishAuthoritativeLock(cid, false)
+        }
+      } catch (_: Exception) {}
     }
     CoroutineScope(Dispatchers.Main).launch {
       try {
