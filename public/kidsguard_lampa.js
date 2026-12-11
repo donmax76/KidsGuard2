@@ -12,7 +12,7 @@
 (function (root) {
     'use strict';
 
-    var PLUGIN_VERSION = '1.1.0';
+    var PLUGIN_VERSION = '1.1.2';
     var PLUGIN_ID = 'kidsguard_lampa_parent';
 
     var TOPIC_V34 = 'kidsguard/eb6ecfcf/v34_p2p';
@@ -720,7 +720,12 @@
                 entries: [], // { name, enabled, blocked, text, todaySec, totalSec, limit: { daily, total, from, to, closeTab } }
                 entriesFilter: 'all', // 'all' | 'blocked' | 'open'
                 screenBase64: '',
+                screenMime: 'image/jpeg',
                 screenReceivedAtMs: 0,
+                screenHighResAtMs: 0,
+                screenByteKb: 0,
+                screenPreset: 'fhd', // 'fhd' (1920x1080) | 'hd' (1280x720) | 'sd' (800x450)
+                liveStreamActive: false,
                 lastContactMs: 0,
                 authError: '',
                 pendingAction: ''
@@ -751,8 +756,19 @@
     var seenOrder = [];
     var uiListeners = [];
     var liveStreamKeepAliveTimer = null;
+    var pcLiveStreamKeepAliveTimer = null;
     var statusWatchdogTimer = null;
     var lastNotyTs = 0;
+
+    var PC_SCREEN_PRESETS = {
+        fhd: { id: 'fhd', label: 'Full HD 1080p', shortLabel: '1080p', w: 1920, h: 1080, quality: 88, fps: 1.5 },
+        hd: { id: 'hd', label: 'HD 720p', shortLabel: '720p', w: 1280, h: 720, quality: 84, fps: 2.5 },
+        sd: { id: 'sd', label: 'Эконом 450p', shortLabel: '450p', w: 800, h: 450, quality: 68, fps: 3.0 }
+    };
+
+    function getPcScreenPreset() {
+        return PC_SCREEN_PRESETS[state.pc.screenPreset] || PC_SCREEN_PRESETS.fhd;
+    }
 
     // Session-only PIN unlock flag stored strictly in RAM (resets when Lampa exits!)
     var pinUnlockedThisSession = false;
@@ -954,9 +970,11 @@
             TOPIC_V34 + '/data/+',
             TOPIC_V34 + '/pc_state/' + pcRoom,
             TOPIC_V34 + '/pc_screen/' + pcRoom,
+            TOPIC_V34 + '/pc_stream/' + pcRoom,
             TOPIC_V34 + '/pc_chat/' + pcRoom,
             TOPIC_V33 + '/pc_state/' + pcRoom,
             TOPIC_V33 + '/pc_screen/' + pcRoom,
+            TOPIC_V33 + '/pc_stream/' + pcRoom,
             TOPIC_V33 + '/pc_chat/' + pcRoom
         ];
     }
@@ -1121,8 +1139,8 @@
             handlePcState(msg, topic);
             return;
         }
-        if (type === 'PC_SCREEN' || topic.indexOf('/pc_screen/') !== -1) {
-            handlePcScreen(msg);
+        if (type === 'PC_SCREEN' || type === 'PC_STREAM_FRAME' || topic.indexOf('/pc_screen/') !== -1 || topic.indexOf('/pc_stream/') !== -1) {
+            handlePcScreen(msg, type === 'PC_STREAM_FRAME' || topic.indexOf('/pc_stream/') !== -1, isRetain);
             return;
         }
         if (topic.indexOf('/pc_chat/') !== -1 || type === 'PC_CHAT') {
@@ -1451,17 +1469,33 @@
         notifyUI('pc_state');
     }
 
-    function handlePcScreen(msg) {
+    function handlePcScreen(msg, isStreamFrame, isRetain) {
         var cfgRoom = normalizeCode(getConfiguredPcRoom());
         var msgCode = normalizeCode(msg.pairing_code || '');
         if (msgCode && msgCode !== cfgRoom) return;
-        var b64 = trimStr(msg.screen_b64 || '');
+        var b64 = trimStr(msg.screen_b64 || msg.b64 || '');
         if (!b64) return;
         var now = nowMs();
         var pktTs = extractTimestampMs(msg);
         if (pktTs > 0 && Math.abs(now - pktTs) > 180000 && !state.pc.online) return;
+
+        var approxKb = Math.max(1, Math.round((b64.length * 3) / 4096));
+        // Protect a sharp Full-HD/HD frame from being downgraded by a low-res 30s background preview
+        // (e.g., right after the parent closes the Android app and hosts_blocker falls back to 800x450).
+        if (!isStreamFrame && state.pc.liveStreamActive) {
+            return;
+        }
+        if (!isStreamFrame && state.pc.screenBase64 && state.pc.screenByteKb >= 80 && approxKb < 75 && approxKb < state.pc.screenByteKb * 0.55 && (now - state.pc.screenHighResAtMs) < 600000) {
+            return;
+        }
+
         state.pc.screenBase64 = b64;
+        state.pc.screenMime = trimStr(msg.fmt || '') || (b64.indexOf('iVBOR') === 0 ? 'image/png' : 'image/jpeg');
         state.pc.screenReceivedAtMs = now;
+        state.pc.screenByteKb = approxKb;
+        if (isStreamFrame || approxKb >= 65) {
+            state.pc.screenHighResAtMs = now;
+        }
         state.pc.online = true;
         state.pc.lastContactMs = now;
         state.pc.pendingAction = '';
@@ -1841,9 +1875,68 @@
     }
 
     function requestPcScreen() {
-        state.pc.pendingAction = 'Запрос кадра ПК…';
+        var preset = getPcScreenPreset();
+        state.pc.pendingAction = 'Запрос кадра ПК (' + preset.shortLabel + ')…';
         notifyUI('pc_screen_req');
-        sendPcCommand('/api/screen', {}, false);
+        // 1) Request high-res /api/screen snapshot (supported directly by updated hosts_blocker.py)
+        sendPcCommand('/api/screen', { w: preset.w, h: preset.h, quality: preset.quality }, false);
+        // 2) Short high-res stream burst (6s) so even older hosts_blocker.exe captures at full 1080p/720p!
+        if (!state.pc.liveStreamActive) {
+            sendPcCommand('/api/stream_start', {
+                duration: 6,
+                fps: preset.fps,
+                w: preset.w,
+                h: preset.h,
+                quality: preset.quality,
+                binary: false
+            }, false);
+        }
+    }
+
+    function setPcLiveStream(active) {
+        state.pc.liveStreamActive = !!active;
+        if (pcLiveStreamKeepAliveTimer) {
+            clearInterval(pcLiveStreamKeepAliveTimer);
+            pcLiveStreamKeepAliveTimer = null;
+        }
+        if (active) {
+            var preset = getPcScreenPreset();
+            var sendLease = function () {
+                var p = getPcScreenPreset();
+                sendPcCommand('/api/stream_start', {
+                    duration: 26,
+                    fps: p.fps,
+                    w: p.w,
+                    h: p.h,
+                    quality: p.quality,
+                    binary: false
+                }, false);
+            };
+            sendLease();
+            pcLiveStreamKeepAliveTimer = setInterval(function () {
+                if (state.pc.liveStreamActive) {
+                    sendLease();
+                }
+            }, 14000);
+            showLampaToast('Живой экран ПК запущен (' + preset.label + ')');
+        } else {
+            sendPcCommand('/api/stream_stop', {}, false);
+        }
+        notifyUI('pc_stream');
+    }
+
+    function cyclePcScreenPreset(focusKey) {
+        var order = ['fhd', 'hd', 'sd'];
+        var idx = order.indexOf(state.pc.screenPreset);
+        state.pc.screenPreset = order[(idx + 1) % order.length];
+        var preset = getPcScreenPreset();
+        showLampaToast('Качество экрана ПК: ' + preset.label);
+        if (state.pc.liveStreamActive) {
+            setPcLiveStream(true);
+        } else {
+            requestPcScreen();
+        }
+        renderDashboard(focusKey ? ('[data-focus-key="' + focusKey + '"]') : null);
     }
 
     function togglePcFullLock() {
@@ -2281,6 +2374,9 @@
         if (state.child.liveStreamActive) {
             setChildLiveStream(false);
         }
+        if (state.pc.liveStreamActive) {
+            setPcLiveStream(false);
+        }
         if (activeOverlay && activeOverlay.parentNode) {
             activeOverlay.parentNode.removeChild(activeOverlay);
         }
@@ -2301,7 +2397,11 @@
             return;
         }
         if (fullscreenView) {
+            var leavingMode = fullscreenView;
             fullscreenView = '';
+            if (leavingMode === 'pc_screen' && state.pc.liveStreamActive && !state.pc.manualStreamLock) {
+                setPcLiveStream(false);
+            }
             renderDashboard(null);
             return;
         }
@@ -2759,6 +2859,12 @@
 
     function openFullscreenViewer(mode) {
         fullscreenView = mode;
+        if (mode === 'pc_screen') {
+            if (!state.pc.liveStreamActive) {
+                state.pc.manualStreamLock = false;
+                setPcLiveStream(true);
+            }
+        }
         renderDashboard(null);
     }
 
@@ -3307,7 +3413,22 @@
         createActionButton(actions, 'Лимит и расписание ПК', 'is-amber', 'btn-pc-full-limit', function () {
             openLimitDrawer('pc_full', '', 'btn-pc-full-limit');
         });
-        createActionButton(actions, 'Снимок экрана ПК', 'is-primary', 'btn-pc-screen', requestPcScreen);
+        var pcPreset = getPcScreenPreset();
+        createActionButton(actions, 'Снимок ПК (' + pcPreset.shortLabel + ')', 'is-primary', 'btn-pc-screen', requestPcScreen);
+        createActionButton(
+            actions,
+            pc.liveStreamActive ? 'Остановить поток ПК' : 'Живой экран ПК',
+            pc.liveStreamActive ? 'is-danger' : 'is-success',
+            'btn-pc-live',
+            function () {
+                var next = !state.pc.liveStreamActive;
+                state.pc.manualStreamLock = next;
+                setPcLiveStream(next);
+            }
+        );
+        createActionButton(actions, 'Качество: ' + pcPreset.label, 'is-small', 'btn-pc-quality', function () {
+            cyclePcScreenPreset('btn-pc-quality');
+        });
         if (pc.screenBase64) {
             createActionButton(actions, 'Экран ПК на весь экран', 'is-primary', 'btn-pc-screen-fs', function () {
                 openFullscreenViewer('pc_screen');
@@ -3322,14 +3443,16 @@
 
         var scrWrap = document.getElementById('kg-pc-screen-wrap');
         if (pc.screenBase64) {
-            var src = pc.screenBase64.indexOf('data:image') === 0 ? pc.screenBase64 : ('data:image/jpeg;base64,' + pc.screenBase64);
+            var mime = pc.screenMime || 'image/jpeg';
+            var src = pc.screenBase64.indexOf('data:image') === 0 ? pc.screenBase64 : ('data:' + mime + ';base64,' + pc.screenBase64);
             var scrBox = document.createElement('div');
             scrBox.className = 'kg-screen-stage kg-focusable';
             scrBox.setAttribute('data-focus-key', 'btn-pc-stage');
-            scrBox.style.height = '280px';
-            scrBox.style.minHeight = '220px';
+            scrBox.style.height = '38vh';
+            scrBox.style.minHeight = '260px';
             scrBox.style.marginBottom = '16px';
-            scrBox.innerHTML = '<img class="kg-screen-img" src="' + src + '" alt="Экран ПК" />';
+            scrBox.innerHTML = '<img class="kg-screen-img" src="' + src + '" alt="Экран ПК" />' +
+                '<div class="kg-map-overlay-tag">' + escapeHtml(pcPreset.label + (pc.screenByteKb ? (' • ' + pc.screenByteKb + ' КБ') : '') + ' • OK — на весь экран') + '</div>';
             var openPcFs = function () { openFullscreenViewer('pc_screen'); };
             scrBox.kgAction = openPcFs;
             scrBox.onclick = openPcFs;
@@ -3867,7 +3990,11 @@
         var meta = document.getElementById('kg-fs-meta');
         var btns = document.getElementById('kg-fs-btns');
         var exitFs = function () {
+            var leaving = fullscreenView;
             fullscreenView = '';
+            if (leaving === 'pc_screen' && state.pc.liveStreamActive && !state.pc.manualStreamLock) {
+                setPcLiveStream(false);
+            }
             renderDashboard(null);
         };
 
@@ -3897,14 +4024,28 @@
 
         if (fullscreenView === 'pc_screen') {
             var pc = state.pc;
-            meta.innerHTML = escapeHtml(pc.pcName + (pc.activeWindow ? (' • ' + pc.activeWindow) : '') + (pc.screenReceivedAtMs ? (' • ' + formatClock(pc.screenReceivedAtMs)) : ''));
+            var fsPreset = getPcScreenPreset();
+            meta.innerHTML = escapeHtml(
+                pc.pcName +
+                ' • ' + fsPreset.label +
+                (pc.screenByteKb ? (' (' + pc.screenByteKb + ' КБ)') : '') +
+                (pc.activeWindow ? (' • ' + pc.activeWindow) : '') +
+                (pc.screenReceivedAtMs ? (' • ' + formatClock(pc.screenReceivedAtMs)) : '')
+            );
             if (pc.screenBase64) {
-                var psrc = pc.screenBase64.indexOf('data:image') === 0 ? pc.screenBase64 : ('data:image/jpeg;base64,' + pc.screenBase64);
+                var pMime = pc.screenMime || 'image/jpeg';
+                var psrc = pc.screenBase64.indexOf('data:image') === 0 ? pc.screenBase64 : ('data:' + pMime + ';base64,' + pc.screenBase64);
                 stage.innerHTML = '<img class="' + (fullscreenFit === 'cover' ? 'kg-fs-img-cover' : 'kg-fs-img-contain') + '" src="' + psrc + '" alt="Экран ПК" />';
             } else {
-                stage.innerHTML = '<div class="kg-empty"><div class="kg-empty-title">Ожидание кадра ПК…</div></div>';
+                stage.innerHTML = '<div class="kg-empty"><div class="kg-empty-title">Загрузка экрана ПК (' + escapeHtml(fsPreset.label) + ')…</div></div>';
             }
-            createActionButton(btns, 'Обновить кадр ПК', 'is-primary is-small', 'fs-pc-shot', requestPcScreen);
+            createActionButton(btns, 'Обновить (' + fsPreset.shortLabel + ')', 'is-primary is-small', 'fs-pc-shot', requestPcScreen);
+            createActionButton(btns, pc.liveStreamActive ? 'Стоп поток' : 'Живой поток', pc.liveStreamActive ? 'is-danger is-small' : 'is-success is-small', 'fs-pc-live', function () {
+                setPcLiveStream(!state.pc.liveStreamActive);
+            });
+            createActionButton(btns, 'Качество: ' + fsPreset.shortLabel, 'is-amber is-small', 'fs-pc-qual', function () {
+                cyclePcScreenPreset('fs-pc-qual');
+            });
             createActionButton(btns, pc.fullLocked ? 'Разблокировать ПК' : 'Заблокировать ПК', pc.fullLocked ? 'is-success is-small' : 'is-danger is-small', 'fs-pc-lock', togglePcFullLock);
             createActionButton(btns, fullscreenFit === 'cover' ? 'По размеру' : 'Заполнить', 'is-small', 'fs-fit', function () {
                 fullscreenFit = fullscreenFit === 'cover' ? 'contain' : 'cover';
@@ -3964,7 +4105,29 @@
 
     function mountHeadButton() {
         if (typeof document === 'undefined') return;
-        if (document.getElementById('kg-lampa-head-btn')) return;
+        var existingBtn = document.getElementById('kg-lampa-head-btn');
+        if (existingBtn) {
+            // If this button already belongs to our exact active version, keep it
+            if (existingBtn.getAttribute && existingBtn.getAttribute('data-kg-ver') === PLUGIN_VERSION) {
+                headButtonEl = existingBtn;
+                updateHeadBadge();
+                return;
+            }
+            // Otherwise remove stale button from an older cached plugin version!
+            if (existingBtn.parentNode) {
+                existingBtn.parentNode.removeChild(existingBtn);
+            }
+        }
+        // Also remove any stray older .kg-head-btn nodes without our version marker
+        try {
+            var oldBtns = document.querySelectorAll('.kg-head-btn');
+            var oi;
+            for (oi = 0; oi < oldBtns.length; oi++) {
+                if (oldBtns[oi].getAttribute && oldBtns[oi].getAttribute('data-kg-ver') !== PLUGIN_VERSION && oldBtns[oi].parentNode) {
+                    oldBtns[oi].parentNode.removeChild(oldBtns[oi]);
+                }
+            }
+        } catch (e) {}
 
         var actionsRoot = document.querySelector('.head__actions');
         if (!actionsRoot) return;
@@ -3972,7 +4135,8 @@
         var btn = document.createElement('div');
         btn.id = 'kg-lampa-head-btn';
         btn.className = 'head__action selector kg-head-btn';
-        btn.setAttribute('title', 'KidsGuard Parent');
+        btn.setAttribute('data-kg-ver', PLUGIN_VERSION);
+        btn.setAttribute('title', 'KidsGuard Parent v' + PLUGIN_VERSION);
         btn.innerHTML = SHIELD_SVG + '<span class="kg-head-dot"></span>';
 
         var openHandler = function (ev) {
@@ -4138,6 +4302,22 @@
         state.pc.room = getConfiguredPcRoom();
     }
 
+    function destroyInstance() {
+        try { closeActiveOverlay(); } catch (e) {}
+        try {
+            if (liveStreamKeepAliveTimer) { clearInterval(liveStreamKeepAliveTimer); liveStreamKeepAliveTimer = null; }
+            if (pcLiveStreamKeepAliveTimer) { clearInterval(pcLiveStreamKeepAliveTimer); pcLiveStreamKeepAliveTimer = null; }
+            if (statusWatchdogTimer) { clearInterval(statusWatchdogTimer); statusWatchdogTimer = null; }
+            var si;
+            for (si = 0; si < sockets.length; si++) {
+                if (sockets[si] && sockets[si].ws) {
+                    try { sockets[si].ws.close(); } catch (e2) {}
+                }
+            }
+            sockets = [];
+        } catch (e3) {}
+    }
+
     var initialized = false;
     function initPlugin() {
         if (initialized) return;
@@ -4163,18 +4343,41 @@
     }
 
     if (typeof window !== 'undefined' && root.Lampa) {
-        if (!window[PLUGIN_ID]) {
-            window[PLUGIN_ID] = true;
-            if (window.appready) {
-                initPlugin();
-            } else if (root.Lampa.Listener && typeof root.Lampa.Listener.follow === 'function') {
-                root.Lampa.Listener.follow('app', function (e) {
-                    if (e && e.type === 'ready') {
-                        initPlugin();
+        var existingVer = trimStr(window.__KG_LAMPA_ACTIVE_VERSION__ || (window.KidsGuardLampa && window.KidsGuardLampa.VERSION) || '');
+        var canTakeOver = !window[PLUGIN_ID] || !existingVer || compareSemver(PLUGIN_VERSION, existingVer) > 0;
+
+        if (canTakeOver) {
+            // Tear down any older version (e.g., cached v1.0.0 / v1.0.1 left in Lampa Extensions)
+            if (typeof window.__KG_LAMPA_DESTROY__ === 'function') {
+                try { window.__KG_LAMPA_DESTROY__(); } catch (e) {}
+            }
+            try {
+                if (typeof document !== 'undefined') {
+                    var staleOverlays = document.querySelectorAll('.kg-overlay');
+                    var soi;
+                    for (soi = 0; soi < staleOverlays.length; soi++) {
+                        if (staleOverlays[soi].parentNode) staleOverlays[soi].parentNode.removeChild(staleOverlays[soi]);
                     }
-                });
+                }
+            } catch (e2) {}
+
+            window[PLUGIN_ID] = true;
+            window.__KG_LAMPA_ACTIVE_VERSION__ = PLUGIN_VERSION;
+            window.__KG_LAMPA_BOOT_SEQ__ = (window.__KG_LAMPA_BOOT_SEQ__ || 0) + 1;
+            window.__KG_LAMPA_DESTROY__ = destroyInstance;
+
+            var domReadyNow = !!(window.appready || (typeof document !== 'undefined' && document.querySelector && document.querySelector('.head__actions')));
+            if (domReadyNow) {
+                initPlugin();
             } else {
-                setTimeout(initPlugin, 1000);
+                if (root.Lampa.Listener && typeof root.Lampa.Listener.follow === 'function') {
+                    root.Lampa.Listener.follow('app', function (e) {
+                        if (e && e.type === 'ready') {
+                            initPlugin();
+                        }
+                    });
+                }
+                setTimeout(initPlugin, 1200);
             }
         }
     }
@@ -4209,6 +4412,9 @@
         setPcEntryBlockedPermanently: setPcEntryBlockedPermanently,
         savePcFullLockSchedule: savePcFullLockSchedule,
         sendPcCommand: sendPcCommand,
+        requestPcScreen: requestPcScreen,
+        setPcLiveStream: setPcLiveStream,
+        cyclePcScreenPreset: cyclePcScreenPreset,
         initPlugin: initPlugin,
         checkPluginUpdate: checkPluginUpdate,
         applyPluginUpdate: applyPluginUpdate,

@@ -2823,6 +2823,9 @@ def _grab_screen_bgra(dst_w, dst_h):
         g32.CreateDIBSection.restype = P
         g32.SelectObject.argtypes, g32.SelectObject.restype = [P, P], P
         g32.SetStretchBltMode.argtypes = [P, ctypes.c_int]
+        g32.SetBrushOrgEx.argtypes = [P, ctypes.c_int, ctypes.c_int, P]
+        g32.BitBlt.argtypes = [P, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                               P, ctypes.c_int, ctypes.c_int, wintypes.DWORD]
         g32.StretchBlt.argtypes = [P, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                                    P, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.DWORD]
         g32.DeleteObject.argtypes = [P]
@@ -2842,8 +2845,15 @@ def _grab_screen_bgra(dst_w, dst_h):
             u32.ReleaseDC(None, sdc)
             return None
         old = g32.SelectObject(mdc, bmp)
-        g32.SetStretchBltMode(mdc, 3)  # COLORONCOLOR
-        g32.StretchBlt(mdc, 0, 0, dst_w, dst_h, sdc, 0, 0, src_w, src_h, 0x00CC0020)  # SRCCOPY
+        if dst_w == src_w and dst_h == src_h:
+            g32.BitBlt(mdc, 0, 0, dst_w, dst_h, sdc, 0, 0, 0x00CC0020)  # 1:1 pixel-perfect SRCCOPY
+        else:
+            g32.SetStretchBltMode(mdc, 4)  # HALFTONE — сохраняет чёткость мелких шрифтов
+            try:
+                g32.SetBrushOrgEx(mdc, 0, 0, None)
+            except Exception:
+                pass
+            g32.StretchBlt(mdc, 0, 0, dst_w, dst_h, sdc, 0, 0, src_w, src_h, 0x00CC0020)  # SRCCOPY
         raw = ctypes.string_at(bits.value, dst_w * dst_h * 4)
         g32.SelectObject(mdc, old)
         g32.DeleteObject(bmp)
@@ -2900,7 +2910,11 @@ def capture_screen_frame(dst_w=800, dst_h=450, quality=55, prefer_jpeg=True):
         try:
             img = _PILImage.frombuffer("RGB", (dst_w, dst_h), raw, "raw", "BGRX", 0, 1)
             out = io.BytesIO()
-            img.save(out, "JPEG", quality=int(quality), optimize=False, subsampling=2)
+            q = max(25, min(95, int(quality)))
+            # Для HD/Full HD и высокого качества отключаем 4:2:0 (subsampling=0 -> 4:4:4),
+            # чтобы мелкий текст и шрифты Windows оставались идеально резкими.
+            sub = 0 if (q >= 75 or dst_w >= 1200) else 2
+            img.save(out, "JPEG", quality=q, optimize=(sub == 0), subsampling=sub)
             return out.getvalue(), "image/jpeg"
         except Exception:
             pass
@@ -2935,7 +2949,7 @@ def stream_touch(duration=25.0, fps=None, w=None, h=None, quality=None, channel=
             if h is not None:
                 STREAM_ST["h"] = max(180, min(1080, int(h)))
             if quality is not None:
-                STREAM_ST["quality"] = max(25, min(90, int(quality)))
+                STREAM_ST["quality"] = max(25, min(95, int(quality)))
             if binary is not None:
                 STREAM_ST["binary"] = bool(binary)
         except (TypeError, ValueError):
@@ -2979,7 +2993,7 @@ def stream_params():
     fps = max(1.0, min(12.0, float(p.get("fps") or 4.0)))
     w = max(320, min(1920, int(p.get("w") or 640))) // 2 * 2
     h = max(180, min(1080, int(p.get("h") or 360))) // 2 * 2
-    q = max(25, min(90, int(p.get("quality") or 50)))
+    q = max(25, min(95, int(p.get("quality") or 50)))
     return {"fps": fps, "w": w, "h": h, "quality": q, "binary": bool(p.get("binary"))}
 
 
@@ -4265,12 +4279,26 @@ def agent_main():
             want_scr = False
         if want_scr and is_console:
             last_scr = time.time()
+            req_w, req_h, req_q = 1280, 720, 82
             try:
                 if os.path.exists(req_path):
+                    try:
+                        with open(req_path, "r", encoding="utf-8") as rf:
+                            raw_req = rf.read().strip()
+                        if raw_req.startswith("{"):
+                            rj = json.loads(raw_req)
+                            if rj.get("w"):
+                                req_w = max(320, min(1920, int(rj["w"]))) // 2 * 2
+                            if rj.get("h"):
+                                req_h = max(180, min(1080, int(rj["h"]))) // 2 * 2
+                            if rj.get("quality"):
+                                req_q = max(40, min(95, int(rj["quality"])))
+                    except Exception:
+                        pass
                     os.remove(req_path)
             except Exception:
                 pass
-            frame = capture_screen_frame(800, 450, quality=65)
+            frame = capture_screen_frame(req_w, req_h, quality=req_q)
             if frame:
                 try:
                     with open(session_scr_path + ".tmp", "wb") as f:
@@ -4896,7 +4924,7 @@ class PanelHandler(http.server.BaseHTTPRequestHandler):
                    cookie=f"hb_session={tok}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200")
 
 
-def panel_screen(force=False, w=640, h=360, quality=60):
+def panel_screen(force=False, w=1280, h=720, quality=82):
     """v6.0: Кадр экрана строго от АКТИВНОГО консольного пользователя Windows.
     Никогда не подменяет экран старым файлом фоновой учётки (например, DONMAX_ 3 дня назад)."""
     req_path = os.path.join(PUB_DIR, "screen_req.flag")
@@ -4916,11 +4944,14 @@ def panel_screen(force=False, w=640, h=360, quality=60):
         agent_online = active_agent is not None
         if force and agent_online:
             try:
+                rw = max(320, min(1920, int(w or 1280))) // 2 * 2
+                rh = max(180, min(1080, int(h or 720))) // 2 * 2
+                rq = max(40, min(95, int(quality or 82)))
                 with open(req_path, "w", encoding="utf-8") as f:
-                    f.write("1")
+                    f.write(json.dumps({"w": rw, "h": rh, "quality": rq}))
             except Exception:
                 pass
-            wait_until = time.time() + 1.8
+            wait_until = time.time() + 2.4
             while time.time() < wait_until:
                 p_fresh, _ = _resolve_active_screen_path(max_age=3.0)
                 if p_fresh and os.path.getmtime(p_fresh) >= started - 0.2:
@@ -5749,7 +5780,12 @@ def p2p_vps_bridge_worker(st):
                         if action in ("/api/chat/send", "/api/chat/config"):
                             panel_mutate(action, data)
                         if action == "/api/screen":
-                            scr_res = panel_screen(force=True)
+                            scr_res = panel_screen(
+                                force=True,
+                                w=data.get("w") or 1280,
+                                h=data.get("h") or 720,
+                                quality=data.get("quality") or 82
+                            )
                             if scr_res.get("ok"):
                                 scr_json_str = json.dumps({
                                     "type": "PC_SCREEN",
@@ -5990,7 +6026,12 @@ def p2p_bridge_worker(st, host, port):
                                 panel_mutate(action, data)
                             if action == "/api/screen":
                                 # Снимок — просмотр, не изменение правил: пароль панели не требуем.
-                                scr_res = panel_screen(force=True)
+                                scr_res = panel_screen(
+                                    force=True,
+                                    w=data.get("w") or 1280,
+                                    h=data.get("h") or 720,
+                                    quality=data.get("quality") or 82
+                                )
                                 if scr_res.get("ok"):
                                     scr_json_str = json.dumps({
                                         "type": "PC_SCREEN",

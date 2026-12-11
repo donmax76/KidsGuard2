@@ -20,7 +20,7 @@
     }
     root.__KG_LAMPA_LOADER_STARTED__ = true;
 
-    var LOADER_VERSION = '1.0.0';
+    var LOADER_VERSION = '1.0.1';
     var REPO = 'donmax76/KidsGuard2';
     var BRANCH = 'main';
     var PLUGIN_FILE = 'kidsguard_lampa.js';
@@ -260,9 +260,10 @@
             script.type = 'text/javascript';
             script.charset = 'utf-8';
             script.async = false;
+            var prevToken = root.__KG_LAMPA_BOOT_SEQ__ || 0;
             script.src = url;
             script.onload = function () {
-                var ready = !!(root.KidsGuardLampa || root.kidsguard_lampa_parent);
+                var ready = !!((root.__KG_LAMPA_BOOT_SEQ__ && root.__KG_LAMPA_BOOT_SEQ__ !== prevToken) || root.KidsGuardLampa || root.kidsguard_lampa_parent);
                 finish(ready);
             };
             script.onerror = function () {
@@ -406,15 +407,23 @@
 
     root.KidsGuardLampaLoader = loaderApi;
 
-    // If the main plugin is already loaded directly, do not double-inject
-    if (root.KidsGuardLampa || root.kidsguard_lampa_parent) {
-        loadedMeta.version = (root.KidsGuardLampa && root.KidsGuardLampa.VERSION) || '';
-        loadedMeta.source = 'already_loaded';
-        loadedMeta.loadedAtMs = nowMs();
-        return;
-    }
-
+    // Always resolve latest release/SHA and load (even if an older cached plugin ran earlier,
+    // v1.1.1+ will cleanly take over and replace the older button/styles/overlay).
     resolveLatestMeta(function (meta) {
+        var existingVer = (root.KidsGuardLampa && root.KidsGuardLampa.VERSION) ? String(root.KidsGuardLampa.VERSION) : '';
+        var existingSha = trimStr(getStore(KEY_LAST_SHA, ''));
+        var remoteVer = trimStr((meta && meta.version) || '');
+        var remoteSha = (meta && isValidSha(meta.sha)) ? trimStr(meta.sha) : '';
+
+        // Skip only if the exact same (or newer) build is already active
+        if (existingVer && remoteVer && compareVersions(existingVer, remoteVer) >= 0 && (!remoteSha || existingSha.toLowerCase() === remoteSha.toLowerCase()) && root.__KG_LAMPA_BOOT_SEQ__) {
+            loadedMeta.version = existingVer;
+            loadedMeta.sha = existingSha;
+            loadedMeta.source = 'already_latest';
+            loadedMeta.loadedAtMs = nowMs();
+            return;
+        }
+
         var urls = buildCandidateUrls(meta, localBase);
         loadCandidatesSequentially(urls, 0, meta);
     });
