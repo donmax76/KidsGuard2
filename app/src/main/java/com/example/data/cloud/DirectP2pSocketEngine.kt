@@ -3820,16 +3820,8 @@ object DirectP2pSocketEngine {
             val cid = RealtimeCloudRelay.resolveCanonicalChildId(rawCid, pktPairingCode)
             val locked = msg.optBoolean("isDeviceLocked", false)
             val ts = msg.optLong("timestamp", msg.optLong("ts", now))
-            val existingAuth = RealtimeCloudRelay.getAuthoritativeLock(cid)
-            val persistedTs = if (currentRole == "CHILD") {
-              com.example.util.BootPrefs.getDeviceLockUpdatedAtMs(appContext)
-            } else 0L
-            val latestKnownTs = maxOf(existingAuth?.second ?: 0L, persistedTs)
-            // Принимаем LOCK_STATE до 7 дней (чтобы блокировка гарантированно доходила после оффлайна/перезагрузки и при сдвиге часов!)
-            val isFreshAndNewer = (ts <= 0L || kotlin.math.abs(now - ts) <= 7L * 24L * 3600_000L) &&
-              (existingAuth == null || ts >= latestKnownTs)
-            RealtimeCloudRelay.ingestAuthoritativeLockJson(msg)
-            if (cid > 0L && isFreshAndNewer && currentRole == "CHILD") {
+            val accepted = RealtimeCloudRelay.ingestAuthoritativeLockJson(msg)
+            if (cid > 0L && accepted && currentRole == "CHILD") {
               val localBound = thisDeviceBoundChildId.takeIf { it > 0L } ?: cid
               com.example.util.BootPrefs.saveDeviceLockState(appContext, locked, updatedAtMs = if (ts > 0L) ts else now)
               _incomingCommandsFlow.tryEmit(Triple(localBound, if (locked) "LOCK" else "UNLOCK", ""))

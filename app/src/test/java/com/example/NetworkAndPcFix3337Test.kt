@@ -557,4 +557,92 @@ class NetworkAndPcFix3337Test {
       )
     )
   }
+
+  @Test
+  fun parentLockButtonReconcilesFromLiveChildPongAndScrubsPoisonedBroker() {
+    val tLock1 = 1_796_992_082_816L
+    val tUnlock2 = 1_796_992_140_413L
+
+    // Родитель 1 заблокировал в 16:28:02, Родитель 2 разблокировал в 16:28:58 ->
+    // живой CHILD_PONG от ребёнка (locked=false, ts=16:28:58) ОБЯЗАН обновить кнопку у Родителя 1!
+    assertTrue(
+      RealtimeCloudRelay.shouldReconcileParentLockFromChildPong(
+        isParentRole = true,
+        isLivePong = true,
+        inLocalToggleGrace = false,
+        childReportedLocked = false,
+        childLockUpdatedAtMs = tUnlock2,
+        parentCurrentLocked = true,
+        parentAuthLockTs = tLock1
+      )
+    )
+
+    // Если Родитель 1 только что нажал Блок (активно 20с grace-окно) -> не сбрасываем кнопку
+    assertFalse(
+      RealtimeCloudRelay.shouldReconcileParentLockFromChildPong(
+        isParentRole = true,
+        isLivePong = true,
+        inLocalToggleGrace = true,
+        childReportedLocked = false,
+        childLockUpdatedAtMs = tUnlock2,
+        parentCurrentLocked = true,
+        parentAuthLockTs = tLock1
+      )
+    )
+
+    // Неживой retained CHILD_PONG (live=false) не должен менять статус у родителя
+    assertFalse(
+      RealtimeCloudRelay.shouldReconcileParentLockFromChildPong(
+        isParentRole = true,
+        isLivePong = false,
+        inLocalToggleGrace = false,
+        childReportedLocked = false,
+        childLockUpdatedAtMs = tUnlock2,
+        parentCurrentLocked = true,
+        parentAuthLockTs = tLock1
+      )
+    )
+
+    // Если у Родителя 1 статус был только из старого кэша (parentAuthLockTs == 0) -> синхронизируемся сразу
+    assertTrue(
+      RealtimeCloudRelay.shouldReconcileParentLockFromChildPong(
+        isParentRole = true,
+        isLivePong = true,
+        inLocalToggleGrace = false,
+        childReportedLocked = false,
+        childLockUpdatedAtMs = 0L,
+        parentCurrentLocked = true,
+        parentAuthLockTs = 0L
+      )
+    )
+
+    // Ребёнок автоматически чистит отравленный брокер при старом LOCK_STATE=true (не чаще раза в 10с)
+    assertTrue(
+      RealtimeCloudRelay.shouldScrubPoisonedBrokerLock(
+        isChildRole = true,
+        incomingLocked = true,
+        currentLocalLocked = false,
+        lastScrubMs = 0L,
+        nowMs = tUnlock2 + 20_000L
+      )
+    )
+    assertFalse(
+      RealtimeCloudRelay.shouldScrubPoisonedBrokerLock(
+        isChildRole = true,
+        incomingLocked = true,
+        currentLocalLocked = false,
+        lastScrubMs = tUnlock2 + 15_000L,
+        nowMs = tUnlock2 + 20_000L
+      )
+    )
+    assertFalse(
+      RealtimeCloudRelay.shouldScrubPoisonedBrokerLock(
+        isChildRole = false,
+        incomingLocked = true,
+        currentLocalLocked = false,
+        lastScrubMs = 0L,
+        nowMs = tUnlock2 + 20_000L
+      )
+    )
+  }
 }

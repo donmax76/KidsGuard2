@@ -267,7 +267,13 @@ class ParentalControlRepository(private val context: Context) {
         val startupLocked = if (isChildDevice) {
           val authLock = com.example.data.cloud.RealtimeCloudRelay.getAuthoritativeLock(child.id)
           val persistedLock = com.example.util.BootPrefs.isDeviceLocked(context)
-          val resolved = authLock?.first ?: (child.isDeviceLocked || persistedLock)
+          val persistedLockTs = com.example.util.BootPrefs.getDeviceLockUpdatedAtMs(context)
+          val resolved = com.example.util.DeviceTotalLockManager.resolveEffectivePersistedLockState(
+            authLocked = authLock?.first,
+            bootPrefsLocked = persistedLock,
+            bootPrefsUpdatedAtMs = persistedLockTs,
+            roomDbLocked = child.isDeviceLocked
+          )
           if (resolved) {
             com.example.data.cloud.RealtimeCloudRelay.setLocalAuthoritativeLock(child.id, true)
             com.example.util.BootPrefs.saveDeviceLockState(context, true)
