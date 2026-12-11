@@ -10,7 +10,7 @@
 (function (root) {
     'use strict';
 
-    var PLUGIN_VERSION = '1.0.0';
+    var PLUGIN_VERSION = '1.0.1';
     var PLUGIN_ID = 'kidsguard_lampa_parent';
 
     var TOPIC_V34 = 'kidsguard/eb6ecfcf/v34_p2p';
@@ -423,8 +423,9 @@
         }
 
         var ws;
+        var useSub = this.useSubprotocol !== false;
         try {
-            ws = new WebSocket(this.url, 'mqtt');
+            ws = useSub ? new WebSocket(this.url, 'mqtt') : new WebSocket(this.url);
         } catch (e1) {
             try {
                 ws = new WebSocket(this.url);
@@ -468,6 +469,10 @@
             var wasConnected = self.connected;
             self.connected = false;
             self.clearTimers();
+            if (!wasConnected) {
+                // Alternate subprotocol mode on failed handshake for older Smart TV WebViews
+                self.useSubprotocol = !useSub;
+            }
             if (wasConnected && self.handlers.onStatus) {
                 self.handlers.onStatus(self.id, false);
             }
@@ -1500,7 +1505,7 @@
             '.kg-head-dot.is-online { background: #16A34A; }' +
             '.kg-head-dot.is-alert { background: #DC2626; }' +
 
-            '.kg-overlay { position: fixed; top: 0; left: 0; right: 0; bottom: 0; z-index: 9999; background: rgba(6, 10, 18, 0.90); display: flex; align-items: center; justify-content: center; padding: 2.2%; box-sizing: border-box; font-family: inherit; color: #F1F5F9; }' +
+            '.kg-overlay { position: fixed; top: 0; left: 0; right: 0; bottom: 0; z-index: 45; background: rgba(6, 10, 18, 0.92); display: flex; align-items: center; justify-content: center; padding: 2.2%; box-sizing: border-box; font-family: inherit; color: #F1F5F9; }' +
             '.kg-panel { width: 100%; max-width: 1120px; height: 90%; max-height: 760px; background: #0F172A; border: 1px solid rgba(255,255,255,0.12); border-radius: 14px; display: flex; flex-direction: column; overflow: hidden; box-sizing: border-box; }' +
 
             '.kg-topbar { display: flex; align-items: center; justify-content: space-between; padding: 18px 24px; border-bottom: 1px solid rgba(255,255,255,0.10); background: #111C33; }' +
@@ -1593,12 +1598,19 @@
     var pinBuffer = '';
     var pinError = false;
     var headButtonEl = null;
+    var lastOpenTriggerMs = 0;
+    var modalOpenedAtMs = 0;
+    var lastActionAtMs = 0;
+    var isInputOpen = false;
+    var inputWatchTimer = null;
 
     function getCurrentLampaController() {
         try {
             if (root.Lampa && root.Lampa.Controller && root.Lampa.Controller.enabled) {
                 var cur = root.Lampa.Controller.enabled();
-                if (cur && cur.name) return cur.name;
+                if (cur && cur.name && cur.name !== 'kidsguard_pin' && cur.name !== 'kidsguard_panel') {
+                    return cur.name;
+                }
             }
         } catch (e) {}
         return 'content';
@@ -1607,12 +1619,25 @@
     function restoreLampaController() {
         try {
             if (root.Lampa && root.Lampa.Controller) {
-                root.Lampa.Controller.toggle(prevControllerName || 'content');
+                var target = prevControllerName;
+                if (!target || target === 'kidsguard_pin' || target === 'kidsguard_panel' || target === 'input') {
+                    target = 'content';
+                }
+                root.Lampa.Controller.toggle(target);
             }
         } catch (e) {}
     }
 
+    function clearInputWatcher() {
+        if (inputWatchTimer) {
+            clearInterval(inputWatchTimer);
+            inputWatchTimer = null;
+        }
+        isInputOpen = false;
+    }
+
     function closeActiveOverlay() {
+        clearInputWatcher();
         if (state.child.liveStreamActive) {
             setChildLiveStream(false);
         }
@@ -1623,7 +1648,7 @@
         activeModalMode = '';
         focusItems = [];
         focusIndex = 0;
-        removePinKeyListener();
+        removeGlobalKeyListener();
         restoreLampaController();
     }
 
@@ -1724,34 +1749,54 @@
     }
 
     function triggerFocusedElement() {
+        var now = nowMs();
+        if (now - lastActionAtMs < 180) return;
+        lastActionAtMs = now;
         var el = focusItems[focusIndex];
         if (el && typeof el.kgAction === 'function') {
             el.kgAction();
         }
     }
 
-    // Physical remote number keys support for PIN screen
-    function onPinKeyDown(e) {
-        if (activeModalMode !== 'pin') return;
+    // Physical remote number keys + safe Back/Escape fallback so user is never trapped
+    function onGlobalKeyDown(e) {
+        if (!activeOverlay || isInputOpen) return;
         var code = e.keyCode || e.which;
-        if (code >= 48 && code <= 57) {
-            handlePinDigit(String(code - 48));
-        } else if (code >= 96 && code <= 105) {
-            handlePinDigit(String(code - 96));
-        } else if (code === 8) {
-            handlePinBackspace();
+        if (activeModalMode === 'pin') {
+            if (code >= 48 && code <= 57) {
+                handlePinDigit(String(code - 48));
+                return;
+            } else if (code >= 96 && code <= 105) {
+                handlePinDigit(String(code - 96));
+                return;
+            } else if (code === 8) {
+                handlePinBackspace();
+                return;
+            }
+        }
+        // Fallback escape for Escape (27), Tizen Return (10009), WebOS Back (461)
+        if ((code === 27 || code === 10009 || code === 461) && (nowMs() - modalOpenedAtMs > 350)) {
+            try {
+                var curCtrl = root.Lampa && root.Lampa.Controller && root.Lampa.Controller.enabled ? root.Lampa.Controller.enabled() : null;
+                if (!curCtrl || (curCtrl.name !== 'kidsguard_pin' && curCtrl.name !== 'kidsguard_panel')) {
+                    closeActiveOverlay();
+                }
+            } catch (err) {
+                closeActiveOverlay();
+            }
         }
     }
 
-    function addPinKeyListener() {
+    function addGlobalKeyListener() {
         if (typeof window !== 'undefined' && window.addEventListener) {
-            window.addEventListener('keydown', onPinKeyDown, false);
+            window.removeEventListener('keydown', onGlobalKeyDown, false);
+            window.addEventListener('keydown', onGlobalKeyDown, false);
         }
     }
 
-    function removePinKeyListener() {
+    function removeGlobalKeyListener() {
         if (typeof window !== 'undefined' && window.removeEventListener) {
-            window.removeEventListener('keydown', onPinKeyDown, false);
+            window.removeEventListener('keydown', onGlobalKeyDown, false);
         }
     }
 
@@ -1764,7 +1809,6 @@
         renderPinScreen();
         if (pinBuffer.length >= expected.length) {
             if (pinBuffer === expected) {
-                removePinKeyListener();
                 openDashboardPanel();
             } else {
                 pinError = true;
@@ -1783,11 +1827,14 @@
     }
 
     function openEntryFlow() {
-        if (activeOverlay) {
-            closeActiveOverlay();
+        var now = nowMs();
+        // Never toggle-close on duplicate hover:enter + click from Lampa.Head
+        if (activeOverlay || (now - lastOpenTriggerMs < 500)) {
             return;
         }
+        lastOpenTriggerMs = now;
         prevControllerName = getCurrentLampaController();
+        hydrateStateFromStorage();
         var pin = getConfiguredTvPin();
         if (pin && pin.length > 0) {
             openPinScreen();
@@ -1796,8 +1843,21 @@
         }
     }
 
+    function activateControllerDeferred(name) {
+        if (!root.Lampa || !root.Lampa.Controller) return;
+        setTimeout(function () {
+            if ((name === 'kidsguard_pin' && activeModalMode === 'pin') ||
+                (name === 'kidsguard_panel' && activeModalMode === 'panel' && !isInputOpen)) {
+                try {
+                    root.Lampa.Controller.toggle(name);
+                } catch (e) {}
+            }
+        }, 50);
+    }
+
     function openPinScreen() {
         activeModalMode = 'pin';
+        modalOpenedAtMs = nowMs();
         pinBuffer = '';
         pinError = false;
         if (!activeOverlay) {
@@ -1805,8 +1865,9 @@
             activeOverlay.className = 'kg-overlay';
             document.body.appendChild(activeOverlay);
         }
+        activeOverlay.style.display = 'flex';
         renderPinScreen();
-        addPinKeyListener();
+        addGlobalKeyListener();
 
         if (root.Lampa && root.Lampa.Controller) {
             root.Lampa.Controller.add('kidsguard_pin', {
@@ -1815,10 +1876,17 @@
                 down: function () { moveFocusSpatial('down'); },
                 left: function () { moveFocusSpatial('left'); },
                 right: function () { moveFocusSpatial('right'); },
-                enter: function () { triggerFocusedElement(); },
-                back: function () { closeActiveOverlay(); }
+                enter: function () {
+                    if (nowMs() - modalOpenedAtMs < 250) return;
+                    triggerFocusedElement();
+                },
+                back: function () {
+                    if (nowMs() - modalOpenedAtMs < 350) return;
+                    closeActiveOverlay();
+                }
             });
             root.Lampa.Controller.toggle('kidsguard_pin');
+            activateControllerDeferred('kidsguard_pin');
         }
     }
 
@@ -1853,7 +1921,13 @@
                     else handlePinDigit(label);
                 };
                 btn.kgAction = act;
-                btn.onclick = act;
+                btn.onclick = function (ev) {
+                    if (ev && ev.stopPropagation) ev.stopPropagation();
+                    var now = nowMs();
+                    if (now - lastActionAtMs < 180) return;
+                    lastActionAtMs = now;
+                    act();
+                };
                 grid.appendChild(btn);
             })(keys[i]);
         }
@@ -1869,7 +1943,9 @@
 
     function openDashboardPanel() {
         activeModalMode = 'panel';
+        modalOpenedAtMs = nowMs();
         state.unreadAlerts = 0;
+        hydrateStateFromStorage();
         updateHeadBadge();
 
         if (!activeOverlay) {
@@ -1877,6 +1953,8 @@
             activeOverlay.className = 'kg-overlay';
             document.body.appendChild(activeOverlay);
         }
+        activeOverlay.style.display = 'flex';
+        addGlobalKeyListener();
 
         if (normalizeCode(getConfiguredChildCode())) {
             wakeAndRefreshChild();
@@ -1892,29 +1970,98 @@
                 down: function () { moveFocusSpatial('down'); },
                 left: function () { moveFocusSpatial('left'); },
                 right: function () { moveFocusSpatial('right'); },
-                enter: function () { triggerFocusedElement(); },
-                back: function () { closeActiveOverlay(); }
+                enter: function () {
+                    if (nowMs() - modalOpenedAtMs < 250) return;
+                    triggerFocusedElement();
+                },
+                back: function () {
+                    if (nowMs() - modalOpenedAtMs < 350) return;
+                    closeActiveOverlay();
+                }
             });
             root.Lampa.Controller.toggle('kidsguard_panel');
+            activateControllerDeferred('kidsguard_panel');
         }
     }
 
     function openLampaInput(title, currentValue, onDone) {
-        if (root.Lampa && root.Lampa.Input && typeof root.Lampa.Input.edit === 'function') {
-            root.Lampa.Input.edit({
+        if (!root.Lampa || !root.Lampa.Input || typeof root.Lampa.Input.edit !== 'function') {
+            showLampaToast('Введите значение в Настройки → KidsGuard');
+            return;
+        }
+        if (isInputOpen) return;
+
+        isInputOpen = true;
+        var cancelledByBack = false;
+        var finished = false;
+
+        // Hide our overlay while Lampa's native keyboard is open so it is never covered or trapped
+        if (activeOverlay) {
+            activeOverlay.style.display = 'none';
+        }
+
+        function restoreAfterInput(shouldSubmit, valueStr) {
+            if (finished) return;
+            finished = true;
+            clearInputWatcher();
+
+            if (activeOverlay && activeModalMode === 'panel') {
+                activeOverlay.style.display = 'flex';
+            }
+            // Wait 80ms so Lampa's input.js back() finishes toggling settings_component, then reclaim panel focus
+            setTimeout(function () {
+                if (activeModalMode === 'panel' && root.Lampa && root.Lampa.Controller) {
+                    try {
+                        root.Lampa.Controller.toggle('kidsguard_panel');
+                    } catch (e) {}
+                }
+            }, 80);
+
+            if (shouldSubmit && typeof onDone === 'function') {
+                onDone(trimStr(valueStr));
+            }
+        }
+
+        var kb = null;
+        try {
+            kb = root.Lampa.Input.edit({
                 title: title,
                 value: currentValue || '',
                 free: true,
                 nosave: true
             }, function (newVal) {
-                if (activeModalMode === 'panel' && root.Lampa && root.Lampa.Controller) {
-                    root.Lampa.Controller.toggle('kidsguard_panel');
-                }
-                if (typeof onDone === 'function') onDone(trimStr(newVal));
+                setTimeout(function () {
+                    restoreAfterInput(!cancelledByBack, newVal);
+                }, 10);
             });
-        } else {
-            showLampaToast('Введите значение в Настройки → KidsGuard');
+        } catch (err) {
+            restoreAfterInput(false, '');
+            return;
         }
+
+        // Lampa calls Input.edit callback on BOTH Enter and Back; detect Back so user exits cleanly without sending
+        if (kb && kb.listener && typeof kb.listener.follow === 'function') {
+            try {
+                kb.listener.follow('back', function () {
+                    cancelledByBack = true;
+                });
+            } catch (e2) {}
+        }
+
+        // Safety watcher: if Lampa keyboard closes via system back without firing callback, restore panel automatically
+        inputWatchTimer = setInterval(function () {
+            if (!isInputOpen) {
+                clearInputWatcher();
+                return;
+            }
+            if (typeof document !== 'undefined') {
+                var bodyCls = document.body ? (document.body.className || '') : '';
+                var hasInputDom = !!document.querySelector('.settings-input');
+                if (bodyCls.indexOf('keyboard-input--visible') === -1 && !hasInputDom) {
+                    restoreAfterInput(false, '');
+                }
+            }
+        }, 300);
     }
 
     function openKidsGuardSettings() {
@@ -2361,14 +2508,16 @@
         btn.setAttribute('title', 'KidsGuard Parent');
         btn.innerHTML = SHIELD_SVG + '<span class="kg-head-dot"></span>';
 
-        var openHandler = function () {
+        var openHandler = function (ev) {
+            if (ev && ev.stopPropagation) ev.stopPropagation();
             openEntryFlow();
         };
 
-        // Lampa uses jQuery-style 'hover:enter' on head__action elements + click for mouse/web
+        // Lampa Head converts clicks/taps/OK into 'hover:enter' on .selector elements;
+        // binding BOTH hover:enter and click caused double-trigger flash-close!
         if (root.$ && typeof root.$ === 'function') {
             try {
-                root.$(btn).on('hover:enter', openHandler).on('click', openHandler);
+                root.$(btn).on('hover:enter', openHandler);
             } catch (e) {
                 btn.onclick = openHandler;
             }
@@ -2507,11 +2656,25 @@
         } catch (e) {}
     }
 
+    function hydrateStateFromStorage() {
+        var cachedId = parseInt(getStorage(STORAGE_KEYS.CHILD_ID_CACHE, '0'), 10);
+        if (!isNaN(cachedId) && cachedId > 0) {
+            state.child.id = cachedId;
+        }
+        var cachedName = trimStr(getStorage(STORAGE_KEYS.CHILD_NAME_CACHE, ''));
+        if (cachedName) {
+            state.child.name = cachedName;
+        }
+        state.child.pairingCode = formatPairingCode(getConfiguredChildCode());
+        state.pc.room = getConfiguredPcRoom();
+    }
+
     var initialized = false;
     function initPlugin() {
         if (initialized) return;
         initialized = true;
 
+        hydrateStateFromStorage();
         injectStyles();
         registerPluginManifest();
         registerLampaSettings();
@@ -2523,7 +2686,7 @@
 
         uiListeners.push(function () {
             updateHeadBadge();
-            if (activeModalMode === 'panel') {
+            if (activeModalMode === 'panel' && !isInputOpen) {
                 renderDashboard(null);
             }
         });
