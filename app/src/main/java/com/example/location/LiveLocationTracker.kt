@@ -193,9 +193,10 @@ class LiveLocationTracker(
         return GpsDiagClassification("NO_BG_PERMISSION", "Нужно разрешение GPS «Разрешить всегда»")
       }
       val provLabel = when (provider.lowercase()) {
-        "gps" -> "Спутники"
-        "network" -> "Wi-Fi/Сеть"
-        "fused" -> "Fused"
+        "gps" -> "Спутники GPS"
+        "network" -> "Мобильная сеть / Wi-Fi"
+        "fused" -> "GPS / Мобильная сеть"
+        "passive" -> "Мобильная сеть (кэш)"
         else -> if (provider.isNotBlank()) provider else "GPS"
       }
       val accText = if (accuracyMeters > 0) "±${accuracyMeters}м" else ""
@@ -374,6 +375,47 @@ class LiveLocationTracker(
           }
         }
 
+        // Параллельный запрос по вышкам сотовой связи / Wi-Fi (BALANCED), когда спутники GPS
+        // недоступны в помещении или в метро — отвечает за 1–3 секунды.
+        val balancedNetworkJob = launch(Dispatchers.IO) {
+          val fused = try {
+            LocationServices.getFusedLocationProviderClient(context.applicationContext)
+          } catch (_: Exception) { null } ?: return@launch
+          val netFix = withTimeoutOrNull(effectiveTimeout) {
+            suspendCancellableCoroutine<Location?> { cont ->
+              val cts = CancellationTokenSource()
+              cont.invokeOnCancellation { cts.cancel() }
+              try {
+                val req = CurrentLocationRequest.Builder()
+                  .setPriority(Priority.PRIORITY_BALANCED_POWER_ACCURACY)
+                  .setMaxUpdateAgeMillis(60_000L)
+                  .setDurationMillis(effectiveTimeout)
+                  .build()
+                fused.getCurrentLocation(req, cts.token)
+                  .addOnSuccessListener { loc ->
+                    if (cont.isActive) {
+                      if (loc != null && !isEmulatorSyntheticUsLocation(loc.latitude, loc.longitude) &&
+                          loc.latitude != 0.0 && loc.longitude != 0.0) {
+                        if (loc.provider.isNullOrBlank()) loc.provider = "network"
+                        cont.resume(loc)
+                      } else {
+                        cont.resume(null)
+                      }
+                    }
+                  }
+                  .addOnFailureListener {
+                    if (cont.isActive) cont.resume(null)
+                  }
+              } catch (_: Exception) {
+                if (cont.isActive) cont.resume(null)
+              }
+            }
+          }
+          if (netFix != null) {
+            candidates.add(netFix)
+          }
+        }
+
         val nativeJob = launch(Dispatchers.IO) {
           val nativeFix = requestNativeLocationManagerFix(context, effectiveTimeout)
           if (nativeFix != null) {
@@ -381,10 +423,10 @@ class LiveLocationTracker(
           }
         }
 
-        // Ждём оба провайдера с общим ограничением, но если первый дал точный фикс (<=40 м),
-        // даём второму не более 1.5 с, чтобы родитель не ждал лишние секунды.
+        // Ждём все провайдеры с общим ограничением, но если первый дал точный фикс (<=45 м),
+        // даём остальным не более 0.9 с, чтобы родитель не ждал лишние секунды.
         val deadline = System.currentTimeMillis() + effectiveTimeout
-        while ((fusedJob.isActive || nativeJob.isActive) && System.currentTimeMillis() < deadline) {
+        while ((fusedJob.isActive || balancedNetworkJob.isActive || nativeJob.isActive) && System.currentTimeMillis() < deadline) {
           val snap = synchronized(candidates) { candidates.toList() }
           if (snap.any { it.accuracy in 0.1f..45f }) {
             kotlinx.coroutines.delay(900L)
@@ -396,6 +438,7 @@ class LiveLocationTracker(
           kotlinx.coroutines.delay(250L)
         }
         fusedJob.cancel()
+        balancedNetworkJob.cancel()
         nativeJob.cancel()
       }
 
@@ -853,42 +896,42 @@ class LiveLocationTracker(
           }
         } catch (_: Exception) {}
 
-        // 2. Hardware LocationManager fallback
-        if (!anyActive) {
-          val fallbackProviders = if (parentViewing) {
-            providers
-          } else {
-            listOf(LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER)
-          }
-          for (provider in fallbackProviders) {
-            try {
-              if (lm.allProviders.contains(provider)) {
-                val isSatelliteGps = provider == LocationManager.GPS_PROVIDER
-                val intervalMs = when {
-                  parentViewing && isSatelliteGps -> 15_000L
-                  parentViewing -> 20_000L
-                  else -> 150_000L
-                }
-                val minDistanceM = if (parentViewing) 15f else 80f
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                  val quality = if (isSatelliteGps) {
-                    android.location.LocationRequest.QUALITY_HIGH_ACCURACY
-                  } else {
-                    android.location.LocationRequest.QUALITY_BALANCED_POWER_ACCURACY
-                  }
-                  val req = android.location.LocationRequest.Builder(intervalMs)
-                    .setQuality(quality)
-                    .setMinUpdateDistanceMeters(minDistanceM)
-                    .setMinUpdateIntervalMillis(10_000L)
-                    .build()
-                  lm.requestLocationUpdates(provider, req, context.mainExecutor, listener)
-                } else {
-                  lm.requestLocationUpdates(provider, intervalMs, minDistanceM, listener, Looper.getMainLooper())
-                }
-                anyActive = true
+        // 2. Hardware LocationManager (всегда держим NETWORK_PROVIDER для определения по вышкам
+        // мобильной связи / Wi-Fi внутри помещений, если спутники GPS недоступны!)
+        val fallbackProviders = when {
+          !anyActive && parentViewing -> providers
+          !anyActive -> listOf(LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER)
+          parentViewing || !hasInitialFix -> listOf(LocationManager.NETWORK_PROVIDER)
+          else -> emptyList()
+        }
+        for (provider in fallbackProviders) {
+          try {
+            if (lm.allProviders.contains(provider)) {
+              val isSatelliteGps = provider == LocationManager.GPS_PROVIDER
+              val intervalMs = when {
+                parentViewing && isSatelliteGps -> 15_000L
+                parentViewing -> 20_000L
+                else -> 150_000L
               }
-            } catch (_: Exception) {}
-          }
+              val minDistanceM = if (parentViewing) 15f else 80f
+              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val quality = if (isSatelliteGps) {
+                  android.location.LocationRequest.QUALITY_HIGH_ACCURACY
+                } else {
+                  android.location.LocationRequest.QUALITY_BALANCED_POWER_ACCURACY
+                }
+                val req = android.location.LocationRequest.Builder(intervalMs)
+                  .setQuality(quality)
+                  .setMinUpdateDistanceMeters(minDistanceM)
+                  .setMinUpdateIntervalMillis(10_000L)
+                  .build()
+                lm.requestLocationUpdates(provider, req, context.mainExecutor, listener)
+              } else {
+                lm.requestLocationUpdates(provider, intervalMs, minDistanceM, listener, Looper.getMainLooper())
+              }
+              anyActive = true
+            }
+          } catch (_: Exception) {}
         }
 
         _locationState.value = _locationState.value.copy(

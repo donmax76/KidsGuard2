@@ -64,8 +64,8 @@ except ImportError:
 IS_WIN = os.name == "nt"
 
 # Версия скрипта: по ней приложение/панель понимают, что на ПК действительно новый файл.
-SCRIPT_VERSION = "6.0"
-SCRIPT_BUILD = "2026-12-09"
+SCRIPT_VERSION = "6.1"
+SCRIPT_BUILD = "2026-12-11"
 if IS_WIN:
     import winreg
 
@@ -902,7 +902,7 @@ class App(tk.Tk):
         global SCALE
         SCALE = max(1.0, self.winfo_fpixels("1i") / 96.0)
         self.tk.call("tk", "scaling", SCALE * 96 / 72)
-        self.title("Hosts Blocker")
+        self.title(f"Hosts Blocker v{SCRIPT_VERSION} ({SCRIPT_BUILD})")
         self.geometry(f"{S(720)}x{S(680)}")
         self.minsize(S(640), S(480))
         self.configure(bg=BG)
@@ -1013,7 +1013,8 @@ class App(tk.Tk):
             else:
                 messagebox.showerror("Ошибка", "Неверный пароль.")
 
-        self.password_form("Hosts Blocker", "Введите пароль для входа",
+        self.password_form(f"Hosts Blocker v{SCRIPT_VERSION}",
+                           f"Введите пароль для входа • сборка {SCRIPT_BUILD}",
                            ["Пароль"], "Войти", submit)
 
     # --- главный экран ---
@@ -1025,6 +1026,8 @@ class App(tk.Tk):
         tk.Label(head, image=self.img("app", S(40)), bg=BG).pack(side="left", padx=(0, S(10)))
         tk.Label(head, text="Блокировка", bg=BG, fg=TEXT,
                  font=("Segoe UI", 17, "bold")).pack(side="left")
+        tk.Label(head, text=f"v{SCRIPT_VERSION}", bg="#1e3a5f", fg="#38bdf8",
+                 font=("Segoe UI", 9, "bold"), padx=S(6), pady=S(2)).pack(side="left", padx=(S(8), 0))
         self.button(head, "🔑 Пароль", self.change_password,
                     bg=CARD, fg=TEXT).pack(side="right", padx=(S(8), 0))
         self.button(head, "⚙ Служба", self.service_menu,
@@ -3252,6 +3255,7 @@ def _spawn_agent_in_session(session_id):
                 SecurityImpersonation, TokenPrimary, ctypes.byref(primary_tok)
             ):
                 return False
+            _unblock_file_zone_identifier(os.path.join(BIN_DIR, "HostsBlockerEngine.exe"))
             has_env = bool(userenv.CreateEnvironmentBlock(ctypes.byref(env_block), primary_tok, False))
             si = STARTUPINFOW()
             si.cb = ctypes.sizeof(STARTUPINFOW)
@@ -4580,6 +4584,12 @@ def engine_main():
         run_hidden(["schtasks", "/Delete", "/TN", "HostsBlockerWatchdog", "/F"])
     except Exception:
         pass
+    # v6.1: При каждом старте службы SYSTEM снимаем Zone.Identifier, удаляем старый HKLM\Run
+    # (источник окна «Неизвестный издатель») и гарантируем права доступа для всех пользователей Windows!
+    try:
+        _harden_engine_trust_and_remove_legacy_run()
+    except Exception:
+        pass
     ensure_pub_dir()
     st = {"t": time.time(), "cfg": None, "mtime": 0, "u": load_usage(), "sig": None,
           "kws": None, "dirty": False, "saved": time.time(), "full_prev": None}
@@ -4810,7 +4820,7 @@ class PanelHandler(http.server.BaseHTTPRequestHandler):
                          "/api/full_lock", "/api/fulllock_schedule", "/api/add", "/api/delete",
                          "/api/close_tab", "/api/block_tab", "/api/kill_proc",
                          "/api/screenshot_hd", "/api/record_start", "/api/record_stop",
-                         "/api/chat/send", "/api/chat/config"):
+                         "/api/chat/send", "/api/chat/config", "/api/self_update"):
             return self._send(200, panel_mutate(self.path, data))
         self._send(404, {"ok": False})
 
@@ -5047,12 +5057,18 @@ def panel_state(csrf, full=True):
         "last_screenshot": screenshot_status(),
         "chat_tray_enabled": pc_chat_tray_enabled(cfg),
         "chat_messages": pc_chat_load_messages(limit=35),
+        "self_update": self_update_status(),
         "ts": int(time.time() * 1000)
     }
 
 
 def panel_mutate(path, data):
     name = str(data.get("name", "")).strip()
+    if path == "/api/self_update":
+        mode = str(data.get("mode", "auto") or "auto").strip().lower()
+        exe_url = str(data.get("exe_url", "") or "").strip()
+        py_url = str(data.get("py_url", "") or "").strip()
+        return start_pc_self_update(mode=mode, exe_url=exe_url, py_url=py_url)
     if path == "/api/chat/send":
         txt = str(data.get("text", "")).strip()
         if not txt:
@@ -5934,7 +5950,7 @@ def p2p_bridge_worker(st, host, port):
                             auth_error = ""
                             if action in ("/api/toggle", "/api/limit", "/api/reset", "/api/fulllock",
                                           "/api/full_lock", "/api/fulllock_schedule", "/api/add", "/api/delete",
-                                          "/api/close_tab", "/api/block_tab", "/api/kill_proc"):
+                                          "/api/close_tab", "/api/block_tab", "/api/kill_proc", "/api/self_update"):
                                 if _is_duplicate_pc_cmd(cmd_id_in):
                                     continue
                                 # Если на ПК задан пароль панели — команда ОБЯЗАНА его содержать.
@@ -5994,7 +6010,7 @@ def p2p_bridge_worker(st, host, port):
                                           "/api/close_tab", "/api/block_tab", "/api/kill_proc", "/api/sync",
                                           "/api/stream_start", "/api/screen", "/api/screenshot_hd",
                                           "/api/record_start", "/api/record_stop",
-                                          "/api/chat/send", "/api/chat/config"):
+                                          "/api/chat/send", "/api/chat/config", "/api/self_update"):
                                 is_sync = action == "/api/sync"
                                 state_payload = panel_state("p2p", full=is_sync)
                                 state_payload["type"] = "PC_STATE"
@@ -6167,9 +6183,333 @@ def udp_discovery_loop(st):
             time.sleep(5)
 
 
+# ---------- 4-уровневая защита от окна «Открыть файл — предупреждение безопасности» и удалённое самообновление ПК (v6.1) ----------
+DEFAULT_PC_EXE_UPDATE_URL = "https://github.com/donmax76/KidsGuard2/releases/latest/download/hosts_blocker.exe"
+DEFAULT_PC_PY_UPDATE_URL = "https://raw.githubusercontent.com/donmax76/KidsGuard2/main/hosts_blocker.py"
+
+SELF_UPDATE_LOCK = threading.Lock()
+SELF_UPDATE_STATE = {
+    "active": False,
+    "stage": "idle",
+    "message": "",
+    "target_version": "",
+    "error": "",
+    "ts": 0
+}
+
+
+def _set_self_update_state(active, stage, message="", target_version="", error=""):
+    with SELF_UPDATE_LOCK:
+        SELF_UPDATE_STATE["active"] = bool(active)
+        SELF_UPDATE_STATE["stage"] = str(stage)
+        SELF_UPDATE_STATE["message"] = str(message)
+        if target_version:
+            SELF_UPDATE_STATE["target_version"] = str(target_version)
+        SELF_UPDATE_STATE["error"] = str(error)
+        SELF_UPDATE_STATE["ts"] = int(time.time() * 1000)
+
+
+def self_update_status():
+    with SELF_UPDATE_LOCK:
+        return dict(SELF_UPDATE_STATE)
+
+
+def _unblock_file_zone_identifier(path):
+    """Удаляет скрытый NTFS-поток :Zone.Identifier (Mark of the Web), из-за которого Windows
+    показывает окно «Открыть файл — предупреждение системы безопасности / Неизвестный издатель»."""
+    if not path or not os.path.exists(path):
+        return False
+    ads_path = str(path) + ":Zone.Identifier"
+    removed = False
+    try:
+        if os.path.exists(ads_path):
+            os.remove(ads_path)
+            removed = True
+    except Exception:
+        pass
+    if IS_WIN:
+        try:
+            k32 = ctypes.windll.kernel32
+            if k32.DeleteFileW(ads_path):
+                removed = True
+        except Exception:
+            pass
+    return removed
+
+
+def _copy_file_without_ads(src, dst):
+    """Побайтовое копирование файла в новый дескриптор — гарантированно НЕ переносит NTFS Alternate Data Streams
+    (включая :Zone.Identifier), в отличие от shutil.copy2 / Windows Explorer."""
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    tmp_dst = dst + ".clean.tmp"
+    with open(src, "rb") as fin, open(tmp_dst, "wb") as fout:
+        while True:
+            chunk = fin.read(256 * 1024)
+            if not chunk:
+                break
+            fout.write(chunk)
+    os.replace(tmp_dst, dst)
+    _unblock_file_zone_identifier(dst)
+
+
+def _sign_local_authenticode(exe_path):
+    """v6.1: Создаёт (один раз) локальный доверенный сертификат KidsGuard Local Guard в хранилище
+    этого ПК (LocalMachine\\Root + TrustedPublisher) и подписывает HostsBlockerEngine.exe,
+    чтобы Windows НИКОГДА не показывала «Неизвестный издатель» ни в одной учётной записи."""
+    if not IS_WIN or not exe_path or not str(exe_path).lower().endswith(".exe") or not os.path.exists(exe_path):
+        return False
+    ps_script = (
+        "$ErrorActionPreference='SilentlyContinue';"
+        "$p='" + str(exe_path).replace("'", "''") + "';"
+        "Unblock-File -Path $p;"
+        "$sig=Get-AuthenticodeSignature -FilePath $p;"
+        "if($sig -and $sig.Status -eq 'Valid'){exit 0};"
+        "$cert=Get-ChildItem Cert:\\LocalMachine\\My | Where-Object {$_.Subject -eq 'CN=KidsGuard Local Guard' -and $_.HasPrivateKey} | Select-Object -First 1;"
+        "if(-not $cert){"
+        "  $cert=New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=KidsGuard Local Guard' -CertStoreLocation 'Cert:\\LocalMachine\\My' -NotAfter (Get-Date).AddYears(10);"
+        "};"
+        "if($cert){"
+        "  $cer=Join-Path $env:TEMP 'kidsguard_local_guard.cer';"
+        "  Export-Certificate -Cert $cert -FilePath $cer -Force | Out-Null;"
+        "  Import-Certificate -FilePath $cer -CertStoreLocation 'Cert:\\LocalMachine\\Root' | Out-Null;"
+        "  Import-Certificate -FilePath $cer -CertStoreLocation 'Cert:\\LocalMachine\\TrustedPublisher' | Out-Null;"
+        "  Remove-Item $cer -Force;"
+        "  Set-AuthenticodeSignature -FilePath $p -Certificate $cert | Out-Null;"
+        "}"
+    )
+    try:
+        r = run_hidden(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script], timeout=25)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def _remove_legacy_hklm_run_agent():
+    """Удаляет устаревшую запись HKLM\\...\\Run\\HostsBlockerAgent, которая запускалась через Explorer
+    ShellExecute/Attachment Manager и вызывала всплывающее окно «Предупреждение системы безопасности»."""
+    if not IS_WIN:
+        return
+    for view_flag in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, RUN_KEY, 0,
+                                winreg.KEY_SET_VALUE | view_flag) as k:
+                winreg.DeleteValue(k, RUN_NAME)
+        except Exception:
+            pass
+
+
+def _harden_engine_trust_and_remove_legacy_run():
+    if not IS_WIN:
+        return
+    os.environ["SEE_MASK_NOZONECHECKS"] = "1"
+    _remove_legacy_hklm_run_agent()
+    exe_dst = os.path.join(BIN_DIR, "HostsBlockerEngine.exe")
+    _unblock_file_zone_identifier(exe_dst)
+    if getattr(sys, "frozen", False):
+        _unblock_file_zone_identifier(sys.executable)
+    if os.path.isdir(BIN_DIR):
+        run_hidden(["icacls", BIN_DIR, "/inheritance:r", "/grant:r",
+                    "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F",
+                    "*S-1-5-32-545:(OI)(CI)RX", "*S-1-5-11:(OI)(CI)RX"])
+    if os.path.exists(exe_dst):
+        _sign_local_authenticode(exe_dst)
+
+
+def _find_local_python_for_build():
+    """Ищет установленный Python с модулем PyInstaller на Windows ПК для локальной пересборки .exe."""
+    candidates = []
+    if not getattr(sys, "frozen", False) and sys.executable:
+        candidates.append(sys.executable)
+    for name in ("python", "python3", "py"):
+        p = shutil.which(name)
+        if p:
+            candidates.append(p)
+    if IS_WIN:
+        import glob
+        for pat in (
+            r"C:\Program Files\Python*\python.exe",
+            r"C:\Python*\python.exe",
+            r"C:\Users\*\AppData\Local\Programs\Python\Python*\python.exe",
+        ):
+            candidates.extend(glob.glob(pat))
+    seen = set()
+    for py in candidates:
+        norm = os.path.normcase(os.path.abspath(py))
+        if norm in seen or not os.path.exists(py):
+            continue
+        seen.add(norm)
+        try:
+            r = run_hidden([py, "-c", "import PyInstaller; print('OK')"], timeout=10)
+            if r.returncode == 0 and "OK" in (r.stdout or ""):
+                return py
+        except Exception:
+            pass
+    return None
+
+
+def _extract_script_version_from_bytes(raw_bytes):
+    try:
+        txt = raw_bytes[:12000].decode("utf-8", "ignore")
+        m = re.search(r'SCRIPT_VERSION\s*=\s*["\']([^"\']+)["\']', txt)
+        return m.group(1).strip() if m else ""
+    except Exception:
+        return ""
+
+
+def _download_url_bytes(url, timeout=45):
+    req = urllib.request.Request(url, headers={"User-Agent": f"HostsBlocker/{SCRIPT_VERSION}"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        if getattr(resp, "status", 200) not in (200, 206):
+            raise RuntimeError(f"HTTP {getattr(resp, 'status', 0)}")
+        return resp.read()
+
+
+def _schedule_atomic_engine_swap_and_restart(new_binary_path, is_exe=True):
+    """Запускает независимый cmd-скрипт, который останавливает старый движок, атомарно подменяет
+    HostsBlockerEngine.exe (или hosts_blocker.py), снимает :Zone.Identifier и запускает службу заново."""
+    if not IS_WIN:
+        return False
+    target_path = os.path.join(BIN_DIR, "HostsBlockerEngine.exe" if is_exe else "hosts_blocker.py")
+    swap_cmd = os.path.join(BIN_DIR, "_apply_update.cmd")
+    script_lines = [
+        "@echo off",
+        "set SEE_MASK_NOZONECHECKS=1",
+        "timeout /t 2 /nobreak >nul",
+        'taskkill /F /T /IM HostsBlockerEngine.exe >nul 2>&1',
+        "timeout /t 1 /nobreak >nul",
+        f'move /Y "{new_binary_path}" "{target_path}" >nul 2>&1',
+        f'powershell -NoProfile -ExecutionPolicy Bypass -Command "Unblock-File -Path \'{target_path}\'" >nul 2>&1',
+        f'icacls "{BIN_DIR}" /inheritance:r /grant:r *S-1-5-32-544:(OI)(CI)F *S-1-5-18:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX *S-1-5-11:(OI)(CI)RX >nul 2>&1',
+        'schtasks /Run /TN HostsBlockerEngine >nul 2>&1',
+        'del "%~f0" >nul 2>&1'
+    ]
+    with open(swap_cmd, "w", encoding="cp866", errors="ignore") as f:
+        f.write("\r\n".join(script_lines) + "\r\n")
+    env = dict(os.environ, SEE_MASK_NOZONECHECKS="1")
+    subprocess.Popen(["cmd.exe", "/c", swap_cmd], creationflags=NO_WINDOW | 0x00000008, env=env)
+    return True
+
+
+def _run_pc_self_update_worker(mode="auto", exe_url="", py_url=""):
+    try:
+        os.makedirs(BIN_DIR, exist_ok=True)
+        eff_exe_url = exe_url or DEFAULT_PC_EXE_UPDATE_URL
+        eff_py_url = py_url or DEFAULT_PC_PY_UPDATE_URL
+        is_frozen = getattr(sys, "frozen", False)
+        staged_exe = os.path.join(BIN_DIR, "HostsBlockerEngine_new.exe")
+        staged_py = os.path.join(BIN_DIR, "hosts_blocker_new.py")
+
+        # Узнаём целевую версию из актуального hosts_blocker.py
+        _set_self_update_state(True, "checking", "Проверка новой версии на GitHub…")
+        target_ver = ""
+        py_bytes = None
+        try:
+            py_bytes = _download_url_bytes(eff_py_url, timeout=20)
+            target_ver = _extract_script_version_from_bytes(py_bytes)
+        except Exception:
+            pass
+
+        # 1. Если запущен .exe и разрешён автовыбор или готовый exe — пробуем скачать готовый hosts_blocker.exe
+        built_exe_ready = False
+        if is_frozen and mode in ("auto", "exe"):
+            _set_self_update_state(True, "downloading_exe",
+                                   f"Скачивание готового .exe ({target_ver or 'latest'}) с GitHub…",
+                                   target_version=target_ver)
+            try:
+                exe_bytes = _download_url_bytes(eff_exe_url, timeout=90)
+                if len(exe_bytes) > 1_000_000 and exe_bytes[:2] == b"MZ":
+                    with open(staged_exe, "wb") as f:
+                        f.write(exe_bytes)
+                    _unblock_file_zone_identifier(staged_exe)
+                    built_exe_ready = True
+            except Exception as ex:
+                log_error(f"self_update exe download notice: {ex}")
+
+        # 2. Если готовый .exe недоступен (или выбран режим local_build) — локальная сборка .exe через Python+PyInstaller
+        if is_frozen and not built_exe_ready and mode in ("auto", "local_build"):
+            _set_self_update_state(True, "local_build",
+                                   f"Локальная пересборка .exe (v{target_ver or 'new'}) на ПК через PyInstaller…",
+                                   target_version=target_ver)
+            if not py_bytes:
+                py_bytes = _download_url_bytes(eff_py_url, timeout=30)
+                target_ver = _extract_script_version_from_bytes(py_bytes)
+            if not py_bytes or b"SCRIPT_VERSION" not in py_bytes[:15000]:
+                raise RuntimeError("Не удалось скачать корректный hosts_blocker.py")
+            with open(staged_py, "wb") as f:
+                f.write(py_bytes)
+            py_bin = _find_local_python_for_build()
+            if not py_bin:
+                raise RuntimeError("Готовый .exe недоступен на GitHub, а локальный Python + PyInstaller не найдены на ПК")
+            build_dir = os.path.join(BIN_DIR, "_pyi_build")
+            shutil.rmtree(build_dir, ignore_errors=True)
+            os.makedirs(build_dir, exist_ok=True)
+            r = run_hidden([
+                py_bin, "-m", "PyInstaller",
+                "--onefile", "--noconsole", "--uac-admin",
+                "--name", "HostsBlockerEngine",
+                "--distpath", build_dir,
+                "--workpath", os.path.join(build_dir, "work"),
+                "--specpath", build_dir,
+                staged_py
+            ], timeout=300)
+            built_path = os.path.join(build_dir, "HostsBlockerEngine.exe")
+            if r.returncode != 0 or not os.path.exists(built_path):
+                raise RuntimeError("Ошибка сборки PyInstaller на ПК")
+            _copy_file_without_ads(built_path, staged_exe)
+            shutil.rmtree(build_dir, ignore_errors=True)
+            built_exe_ready = True
+
+        # 3. Если служба работает из .py-скрипта (не frozen) — просто обновляем hosts_blocker.py
+        if not is_frozen:
+            if not py_bytes:
+                py_bytes = _download_url_bytes(eff_py_url, timeout=30)
+                target_ver = _extract_script_version_from_bytes(py_bytes)
+            if not py_bytes or b"SCRIPT_VERSION" not in py_bytes[:15000]:
+                raise RuntimeError("Не удалось скачать корректный hosts_blocker.py")
+            with open(staged_py, "wb") as f:
+                f.write(py_bytes)
+            _set_self_update_state(True, "restarting",
+                                   f"Применение v{target_ver or 'new'} и перезапуск службы ПК…",
+                                   target_version=target_ver)
+            _schedule_atomic_engine_swap_and_restart(staged_py, is_exe=False)
+            return
+
+        if not built_exe_ready or not os.path.exists(staged_exe):
+            raise RuntimeError("Не удалось подготовить новый файл HostsBlockerEngine.exe")
+
+        _set_self_update_state(True, "signing",
+                               f"Снятие блокировки зоны и локальная подпись v{target_ver or 'new'}…",
+                               target_version=target_ver)
+        _unblock_file_zone_identifier(staged_exe)
+        _sign_local_authenticode(staged_exe)
+        _remove_legacy_hklm_run_agent()
+
+        _set_self_update_state(True, "restarting",
+                               f"Замена .exe и перезапуск службы ПК (v{target_ver or 'new'})…",
+                               target_version=target_ver)
+        _schedule_atomic_engine_swap_and_restart(staged_exe, is_exe=True)
+    except Exception as ex:
+        log_error(f"self_update error: {ex}")
+        _set_self_update_state(False, "error", f"Ошибка обновления ПК: {ex}", error=str(ex))
+
+
+def start_pc_self_update(mode="auto", exe_url="", py_url=""):
+    with SELF_UPDATE_LOCK:
+        if SELF_UPDATE_STATE.get("active"):
+            return {"ok": True, "already_running": True, "self_update": dict(SELF_UPDATE_STATE)}
+    _set_self_update_state(True, "starting", "Запуск удалённого обновления ПК…")
+    threading.Thread(
+        target=_run_pc_self_update_worker,
+        args=(mode, exe_url, py_url),
+        daemon=True
+    ).start()
+    return {"ok": True, "self_update": self_update_status()}
+
+
 # ---------- установка фоновой работы ----------
 def engine_command():
-    """Копирует программу в защищённую папку и возвращает команду запуска."""
+    """Копирует программу в защищённую папку без NTFS Zone.Identifier, подписывает локально
+    и возвращает команду запуска."""
     os.makedirs(BIN_DIR, exist_ok=True)
     if getattr(sys, "frozen", False):
         src, dst = sys.executable, os.path.join(BIN_DIR, "HostsBlockerEngine.exe")
@@ -6184,43 +6524,44 @@ def engine_command():
     # держат сокет/конфиг и Watchdog плодит новые.
     run_hidden(["taskkill", "/F", "/T", "/IM", "HostsBlockerEngine.exe"])
     try:
-        shutil.copy2(src, dst)
+        _unblock_file_zone_identifier(src)
+        _copy_file_without_ads(src, dst)
+        if dst.lower().endswith(".exe"):
+            _sign_local_authenticode(dst)
     except Exception as ex:
         log_error(f"copy engine: {ex}")
-    # SYSTEM и администраторы — полный доступ, обычные пользователи — только чтение
+    # SYSTEM и администраторы — полный доступ, все пользователи (Users + Authenticated Users) — чтение и запуск
     run_hidden(["icacls", BIN_DIR, "/inheritance:r", "/grant:r",
                 "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F",
-                "*S-1-5-32-545:(OI)(CI)RX"])
+                "*S-1-5-32-545:(OI)(CI)RX", "*S-1-5-11:(OI)(CI)RX"])
     return cmd
 
 
 def install_background():
-    """Задачи планировщика (SYSTEM) + автозапуск агента. Возвращает список ошибок."""
+    """Задачи планировщика (SYSTEM) + запуск агента во всех сессиях без окна предупреждения Windows."""
     if not IS_WIN:
         return []
     errs = []
     cmd = engine_command()
     ensure_pub_dir()
-    # Убираем устаревшую задачу Watchdog — её роль теперь выполняет сам движок.
+    # Убираем устаревшую задачу Watchdog и старый ключ HKLM\Run (который вызывал окно
+    # «Открыть файл — предупреждение системы безопасности» через Explorer ShellExecute!).
     run_hidden(["schtasks", "/End", "/TN", "HostsBlockerWatchdog"])
     run_hidden(["schtasks", "/Delete", "/TN", "HostsBlockerWatchdog", "/F"])
+    _remove_legacy_hklm_run_agent()
     for name, sched in ENGINE_TASKS:
         r = run_hidden(["schtasks", "/Create", "/TN", name, "/TR", cmd + " --engine",
                         "/RU", "SYSTEM", "/RL", "HIGHEST", "/F"] + sched)
         if r.returncode != 0:
             errs.append(name)
-    try:
-        with winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, RUN_KEY, 0,
-                                winreg.KEY_SET_VALUE | winreg.KEY_WOW64_64KEY) as k:
-            winreg.SetValueEx(k, RUN_NAME, 0, winreg.REG_SZ, cmd + " --agent")
-    except Exception as ex:
-        errs.append(f"автозапуск агента: {ex}")
-    # v6.0: Дополнительная страховка автозапуска агента при входе ЛЮБОГО пользователя Windows
+    # v6.1: Автозапуск агента при входе ЛЮБОГО пользователя Windows через Планировщик (обходит Explorer ShellExecute)
+    # + прямой запуск из службы SYSTEM через CreateProcessAsUserW в активном сеансе!
     run_hidden(["schtasks", "/Create", "/TN", "HostsBlockerAgentLogon", "/TR", cmd + " --agent",
-                "/SC", "ONLOGON", "/RU", "BUILTIN\\Users", "/F"])
+                "/SC", "ONLOGON", "/RU", "BUILTIN\\Users", "/RL", "LIMITED", "/F"])
     run_hidden(["schtasks", "/Run", "/TN", ENGINE_TASKS[0][0]])
     try:
-        subprocess.Popen(cmd + " --agent", creationflags=NO_WINDOW)  # агент в этом сеансе
+        env = dict(os.environ, SEE_MASK_NOZONECHECKS="1")
+        subprocess.Popen(cmd + " --agent", creationflags=NO_WINDOW, env=env)  # агент в этом сеансе
     except Exception as ex:
         errs.append(f"агент: {ex}")
     try:

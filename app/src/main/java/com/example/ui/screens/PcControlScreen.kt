@@ -616,8 +616,9 @@ fun PcControlScreen(
                 )
               }
               Column {
+                val pcVersionTag = if (pcState.pcScriptVersion.isNotBlank()) " • v${pcState.pcScriptVersion}" else ""
                 Text(
-                  text = "💻 ${pcState.pcName}",
+                  text = "💻 ${pcState.pcName}$pcVersionTag",
                   color = Color.White,
                   fontSize = 16.sp,
                   fontWeight = FontWeight.ExtraBold,
@@ -709,21 +710,93 @@ fun PcControlScreen(
           }
 
           Spacer(modifier = Modifier.height(8.dp))
-          OutlinedButton(
-            onClick = { com.example.util.ApkUpdateInstaller.saveAndShareBundledHostsBlocker(context) },
-            border = BorderStroke(1.dp, EmeraldShieldLight.copy(alpha = 0.6f)),
-            shape = RoundedCornerShape(10.dp),
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-            modifier = Modifier.fillMaxWidth().testTag("pc_export_hosts_blocker_button")
+          val selfUpd = pcState.selfUpdate
+          val selfUpdSummary = PcBlockerClient.formatSelfUpdateSummary(selfUpd, pcState.pcScriptVersion)
+          if (selfUpdSummary.isNotBlank() && (selfUpd.active || selfUpd.stage in listOf("restarting", "done", "error"))) {
+            val bannerColor = when {
+              selfUpd.stage == "error" || selfUpd.error.isNotBlank() -> RoseContainer.copy(alpha = 0.55f)
+              selfUpd.stage == "done" || selfUpd.stage == "restarting" -> EmeraldContainer.copy(alpha = 0.55f)
+              else -> CyanContainer.copy(alpha = 0.55f)
+            }
+            val bannerBorder = when {
+              selfUpd.stage == "error" || selfUpd.error.isNotBlank() -> RoseLock
+              selfUpd.stage == "done" || selfUpd.stage == "restarting" -> EmeraldShieldLight
+              else -> CyanLight
+            }
+            Box(
+              modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(bannerColor)
+                .border(1.dp, bannerBorder.copy(alpha = 0.7f), RoundedCornerShape(10.dp))
+                .padding(horizontal = 10.dp, vertical = 8.dp)
+                .testTag("pc_self_update_banner")
+            ) {
+              Text(
+                text = selfUpdSummary,
+                color = Color.White,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                lineHeight = 16.sp
+              )
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+          }
+
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
           ) {
-            Icon(Icons.Default.Computer, contentDescription = null, tint = EmeraldShieldLight, modifier = Modifier.size(16.dp))
-            Spacer(modifier = Modifier.width(6.dp))
-            Text(
-              text = "📥 Скачать / Отправить hosts_blocker.py на ПК (бессрочно)",
-              color = EmeraldShieldLight,
-              fontWeight = FontWeight.Bold,
-              fontSize = 12.sp
-            )
+            Button(
+              onClick = {
+                if (!PcBlockerClient.hasSavedPassword() && !pcState.isLanHttpAuthenticated) {
+                  showConnectionSetup = true
+                }
+                PcBlockerClient.triggerRemotePcSelfUpdate(mode = "auto")
+              },
+              enabled = !selfUpd.active,
+              colors = ButtonDefaults.buttonColors(
+                containerColor = CyanLight,
+                contentColor = Color.Black,
+                disabledContainerColor = Slate800,
+                disabledContentColor = Slate400
+              ),
+              shape = RoundedCornerShape(10.dp),
+              contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+              modifier = Modifier
+                .weight(1f)
+                .testTag("pc_remote_self_update_button")
+            ) {
+              Icon(Icons.Default.RestartAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text(
+                text = if (selfUpd.active) "⏳ Обновление ПК…" else "⬆️ Обновить ПК (.exe)",
+                fontWeight = FontWeight.Bold,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+              )
+            }
+            OutlinedButton(
+              onClick = { com.example.util.ApkUpdateInstaller.saveAndShareBundledHostsBlocker(context) },
+              border = BorderStroke(1.dp, EmeraldShieldLight.copy(alpha = 0.6f)),
+              shape = RoundedCornerShape(10.dp),
+              contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+              modifier = Modifier
+                .weight(1f)
+                .testTag("pc_export_hosts_blocker_button")
+            ) {
+              Icon(Icons.Default.Computer, contentDescription = null, tint = EmeraldShieldLight, modifier = Modifier.size(16.dp))
+              Spacer(modifier = Modifier.width(5.dp))
+              Text(
+                text = "📥 Файл .py на ПК",
+                color = EmeraldShieldLight,
+                fontWeight = FontWeight.Bold,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+              )
+            }
           }
 
           AnimatedVisibility(visible = showConnectionSetup) {

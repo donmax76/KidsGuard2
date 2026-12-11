@@ -3,6 +3,9 @@ package com.example
 import com.example.data.cloud.DirectP2pSocketEngine
 import com.example.data.cloud.RealtimeCloudRelay
 import com.example.data.pc.PcBlockerClient
+import com.example.data.pc.PcSelfUpdateStatus
+import com.example.location.LiveLocationTracker
+import com.example.location.SystemLocationController
 import com.example.util.ApkUpdateInstaller
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -306,5 +309,53 @@ class NetworkAndPcFix3337Test {
         expectedPairingCode = "122-394"
       )
     )
+  }
+
+  @Test
+  fun systemLocationConfirmAndQuickSettingsMatchersHandleXiaomiHyperOsLabels() {
+    assertTrue(SystemLocationController.matchesLocationConfirmButton("Согласиться"))
+    assertTrue(SystemLocationController.matchesLocationConfirmButton("Включить"))
+    assertTrue(SystemLocationController.matchesLocationConfirmButton("ОК"))
+    assertTrue(SystemLocationController.matchesLocationConfirmButton("Turn on"))
+    assertFalse(SystemLocationController.matchesLocationConfirmButton("Отмена"))
+    assertFalse(SystemLocationController.matchesLocationConfirmButton("Cancel"))
+    assertFalse(SystemLocationController.matchesLocationConfirmButton("Выключить"))
+
+    assertTrue(SystemLocationController.matchesQuickSettingsLocationTile("Геолокация"))
+    assertTrue(SystemLocationController.matchesQuickSettingsLocationTile("Местоположение", "выключено"))
+    assertTrue(SystemLocationController.matchesQuickSettingsLocationTile("Location"))
+    assertTrue(SystemLocationController.matchesQuickSettingsLocationTile("GPS"))
+    assertFalse(SystemLocationController.matchesQuickSettingsLocationTile("Wi-Fi"))
+    assertFalse(SystemLocationController.matchesQuickSettingsLocationTile("Bluetooth"))
+  }
+
+  @Test
+  fun networkLocationFallbackReportsMobileNetworkWifiLabelWhenSatellitesUnavailable() {
+    val diag = LiveLocationTracker.classifyGpsDiagStatus(
+      gpsEnabledByParent = true,
+      hasFineOrCoarsePermission = true,
+      hasBackgroundPermission = true,
+      isSystemLocationEnabled = true,
+      isBatteryUnrestricted = true,
+      isNetworkAllowed = true,
+      lastFixAgeSec = 8,
+      provider = "network",
+      accuracyMeters = 42,
+      lastAttemptTimedOut = false
+    )
+    assertEquals("OK", diag.code)
+    assertTrue("Expected mobile network/Wi-Fi label, got: ${diag.label}", diag.label.contains("Мобильная сеть / Wi-Fi"))
+  }
+
+  @Test
+  fun pcSelfUpdateSummaryFormatsActiveRestartingDoneAndErrorStates() {
+    val active = PcSelfUpdateStatus(active = true, stage = "building", message = "Сборка .exe…", targetVersion = "6.1")
+    assertEquals("Сборка .exe…", PcBlockerClient.formatSelfUpdateSummary(active, "6.0"))
+
+    val done = PcSelfUpdateStatus(active = false, stage = "done", message = "", targetVersion = "6.1")
+    assertTrue(PcBlockerClient.formatSelfUpdateSummary(done, "6.1").contains("6.1"))
+
+    val err = PcSelfUpdateStatus(active = false, stage = "error", error = "Нет сети")
+    assertTrue(PcBlockerClient.formatSelfUpdateSummary(err, "6.0").contains("Нет сети"))
   }
 }

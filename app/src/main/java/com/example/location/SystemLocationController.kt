@@ -118,6 +118,34 @@ object SystemLocationController {
     return currentChecked != desiredEnabled
   }
 
+  /**
+   * Распознаёт кнопки подтверждения в системных диалогах Xiaomi HyperOS / MIUI / Android
+   * после нажатия тумблера геолокации («Согласиться», «Включить», «Принять», «Разрешить», «ОК»).
+   */
+  fun matchesLocationConfirmButton(textLower: String, contentDescLower: String = ""): Boolean {
+    val combined = "$textLower $contentDescLower".trim().lowercase()
+    if (combined.isBlank()) return false
+    val rejectWords = listOf("отмена", "отклон", "нет", "cancel", "deny", "decline", "запрет", "выключ")
+    if (rejectWords.any { combined.contains(it) }) return false
+    val confirmLabels = listOf(
+      "согласиться", "согласен", "принять", "включить", "разрешить", "ок", "да",
+      "agree", "accept", "turn on", "allow", "ok", "yes", "enable"
+    )
+    return confirmLabels.any { combined == it || combined.startsWith("$it ") || combined.endsWith(" $it") }
+  }
+
+  /**
+   * Распознаёт плитку геолокации в шторке быстрых настроек (Quick Settings) на Xiaomi / Samsung / AOSP.
+   */
+  fun matchesQuickSettingsLocationTile(textLower: String, contentDescLower: String = ""): Boolean {
+    val combined = "$textLower $contentDescLower".trim().lowercase()
+    if (combined.isBlank()) return false
+    val excluded = listOf("wi-fi", "wifi", "bluetooth", "фонар", "torch", "автопов", "звук", "режим пол", "мобильн", "интернет")
+    if (excluded.any { combined.contains(it) }) return false
+    val labels = listOf("геолокация", "местоположение", "локация", "gps", "location")
+    return labels.any { combined == it || combined.contains(it) }
+  }
+
   fun queueDesiredState(desiredEnabled: Boolean, context: Context? = null) {
     pendingDesiredLocationState = desiredEnabled
     if (context != null) {
@@ -220,8 +248,21 @@ object SystemLocationController {
       } else {
         Settings.Secure.LOCATION_MODE_OFF
       }
-      val ok = Settings.Secure.putInt(context.contentResolver, Settings.Secure.LOCATION_MODE, mode)
-      ok && (isSystemLocationEnabled(context) == desiredEnabled)
+      val okMode = Settings.Secure.putInt(context.contentResolver, Settings.Secure.LOCATION_MODE, mode)
+      if (okMode && isSystemLocationEnabled(context) == desiredEnabled) {
+        return true
+      }
+      // Резервный системный ключ для MIUI / HyperOS / Android ROMs
+      try {
+        if (desiredEnabled) {
+          Settings.Secure.putString(context.contentResolver, Settings.Secure.LOCATION_PROVIDERS_ALLOWED, "+gps")
+          Settings.Secure.putString(context.contentResolver, Settings.Secure.LOCATION_PROVIDERS_ALLOWED, "+network")
+        } else {
+          Settings.Secure.putString(context.contentResolver, Settings.Secure.LOCATION_PROVIDERS_ALLOWED, "-gps")
+          Settings.Secure.putString(context.contentResolver, Settings.Secure.LOCATION_PROVIDERS_ALLOWED, "-network")
+        }
+      } catch (_: Exception) {}
+      isSystemLocationEnabled(context) == desiredEnabled
     } catch (e: Exception) {
       Log.w(TAG, "WRITE_SECURE_SETTINGS LOCATION_MODE error: ${e.message}")
       false

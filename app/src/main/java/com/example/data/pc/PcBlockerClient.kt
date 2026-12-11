@@ -119,12 +119,21 @@ data class PcChatMessage(
   val timestampMs: Long = System.currentTimeMillis()
 )
 
+data class PcSelfUpdateStatus(
+  val active: Boolean = false,
+  val stage: String = "idle",
+  val message: String = "",
+  val targetVersion: String = "",
+  val error: String = "",
+  val ts: Long = 0L
+)
+
 data class PcConnectionState(
   val isOnline: Boolean = false,
   val isLanHttpAuthenticated: Boolean = false,
   val transportLabel: String = "Ожидание связи с ПК (P2P / Wi-Fi)...",
   val pcName: String = "Windows ПК ребёнка",
-  /** Версия ПК-агента (hosts_blocker.py): 5.5+ умеет HD-кадр и REC HD, 5.6+ умеет чат и трей-иконку. */
+  /** Версия ПК-агента (hosts_blocker.py): 5.5+ умеет HD-кадр и REC HD, 5.6+ умеет чат и трей-иконку, 6.1+ умеет удалённое самообновление. */
   val pcScriptVersion: String = "",
   val lanIp: String = "",
   val port: Int = 8765,
@@ -170,6 +179,8 @@ data class PcConnectionState(
   val pendingEntryNames: Set<String> = emptySet(),
   /** Обратный отсчёт (сек) при 10-секундном перезапуске входа Windows для активации агента v5.8. */
   val sessionRestartCountdownSec: Int = 0,
+  /** Статус удалённого самообновления ПК (.exe с GitHub или локальная сборка PyInstaller, v6.1+). */
+  val selfUpdate: PcSelfUpdateStatus = PcSelfUpdateStatus(),
   val statusMessage: String? = null
 )
 
@@ -746,6 +757,7 @@ object PcBlockerClient {
       pcRecordingFrames = 0,
       lastScreenshotPath = "",
       lastScreenshotAtMs = 0L,
+      selfUpdate = PcSelfUpdateStatus(),
       statusMessage = reason
     )
     sessionCookie = null
@@ -2444,6 +2456,82 @@ object PcBlockerClient {
     }
   }
 
+  /**
+   * Форматирует понятный статус удалённого обновления ПК (v6.1+) для интерфейса родителя.
+   */
+  fun formatSelfUpdateSummary(status: PcSelfUpdateStatus, currentVersion: String = ""): String {
+    val msg = status.message.trim()
+    val err = status.error.trim()
+    val verSuffix = status.targetVersion.trim().takeIf { it.isNotBlank() }?.let { " (v$it)" } ?: ""
+    return when {
+      status.stage.equals("error", ignoreCase = true) || err.isNotBlank() ->
+        "⚠️ Ошибка обновления ПК: ${err.ifBlank { msg.ifBlank { "не удалось обновить" } }}"
+      status.stage.equals("restarting", ignoreCase = true) ->
+        msg.ifBlank { "🔄 ПК перезапускается с новой версией$verSuffix…" }
+      status.stage.equals("done", ignoreCase = true) ->
+        msg.ifBlank {
+          val v = status.targetVersion.ifBlank { currentVersion }
+          if (v.isNotBlank()) "✅ ПК обновлён до v$v" else "✅ ПК обновлён"
+        }
+      status.active ->
+        msg.ifBlank { "⏳ Обновление ПК$verSuffix…" }
+      else -> msg
+    }
+  }
+
+  /**
+   * v3.3.37 Pro 6: Удалённое обновление программы на ПК по кнопке с телефона родителя.
+   * Достаточно одного пароля ПК, сохранённого в настройках телефона (без доп. подтверждений).
+   * mode = "auto": ПК сам выбирает готовый .exe из GitHub Releases или локальную сборку через Python/PyInstaller,
+   * снимает Mark-of-the-Web, подписывает локальным сертификатом и перезапускает службу и агент.
+   */
+  fun triggerRemotePcSelfUpdate(mode: String = "auto") {
+    loadPersistedPcIdentity()
+    val cur = _state.value
+    if (pcPassword.isBlank() && !cur.isLanHttpAuthenticated) {
+      _state.value = cur.copy(
+        authErrorMessage = "Укажите пароль программы ПК в настройках (⚙) — его достаточно для всех команд и обновления ПК",
+        statusMessage = "🔑 Сначала укажите пароль ПК в настройках подключения"
+      )
+      return
+    }
+    val safeMode = when (mode.trim().lowercase()) {
+      "github_exe", "local_build", "auto" -> mode.trim().lowercase()
+      else -> "auto"
+    }
+    val nowSec = System.currentTimeMillis() / 1000L
+    _state.value = cur.copy(
+      authErrorMessage = null,
+      selfUpdate = PcSelfUpdateStatus(
+        active = true,
+        stage = "starting",
+        message = "⏳ Команда обновления отправлена на ПК (GitHub .exe / сборка Python)…",
+        targetVersion = cur.selfUpdate.targetVersion,
+        error = "",
+        ts = nowSec
+      ),
+      statusMessage = "⬆️ Запущено удалённое обновление ПК…"
+    )
+    val data = JSONObject().apply {
+      put("mode", safeMode)
+    }
+    dispatchCommand(
+      action = "/api/self_update",
+      data = data,
+      singleChannelOnly = true,
+      preferSingleChannelP2p = true
+    )
+    scope.launch(Dispatchers.IO) {
+      val pollDelays = listOf(3_000L, 5_000L, 7_000L, 10_000L, 15_000L, 20_000L)
+      for (waitMs in pollDelays) {
+        delay(waitMs)
+        val st = _state.value.selfUpdate
+        if (!st.active && st.stage != "starting" && st.stage != "restarting") break
+        requestSync()
+      }
+    }
+  }
+
   fun saveFullPcLockSchedule(childAccount: String, daily: Int, total: Int, from: String, to: String) {
     val cleanAcct = childAccount.trim()
     val curFl = _state.value.fullLock
@@ -2662,6 +2750,33 @@ object PcBlockerClient {
     val shotObj = msg.optJSONObject("last_screenshot")
     val shotPath = shotObj?.optString("path", "").orEmpty()
     val shotTs = shotObj?.optLong("ts", 0L) ?: 0L
+    val updObj = msg.optJSONObject("self_update")
+    val parsedSelfUpdate = if (updObj != null) {
+      val stActive = updObj.optBoolean("active", false)
+      val stStage = updObj.optString("stage", "idle").trim().ifBlank { "idle" }
+      val stMsg = updObj.optString("message", "").trim()
+      val stTarget = updObj.optString("target_version", "").trim()
+      val stErr = updObj.optString("error", "").trim()
+      val stTs = updObj.optLong("ts", 0L)
+      // Если локально только что отправили starting (< 12 с), не затираем его пустым idle до старта воркера
+      val keepOptimisticStarting = !stActive && stStage == "idle" &&
+        current.selfUpdate.active && current.selfUpdate.stage == "starting" &&
+        (System.currentTimeMillis() / 1000L - current.selfUpdate.ts) < 12L
+      if (keepOptimisticStarting) {
+        current.selfUpdate
+      } else {
+        PcSelfUpdateStatus(
+          active = stActive,
+          stage = stStage,
+          message = stMsg,
+          targetVersion = stTarget,
+          error = stErr,
+          ts = stTs
+        )
+      }
+    } else {
+      current.selfUpdate
+    }
 
     val entriesArr = msg.optJSONArray("entries")
     val parsedEntries = mutableListOf<PcEntry>()
@@ -3007,6 +3122,7 @@ object PcBlockerClient {
       chatTrayEnabled = resolvedChatTray,
       chatMessages = mergePcChatLists(current.chatMessages, incomingChatList),
       pendingEntryNames = currentPendingEntryNames(),
+      selfUpdate = parsedSelfUpdate,
       lastSyncMs = System.currentTimeMillis()
     )
   }

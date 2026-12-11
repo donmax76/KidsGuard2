@@ -3718,7 +3718,8 @@ class KidsGuardAccessibilityService : AccessibilityService() {
   /**
    * Автоматическое переключение системного тумблера Location (Геолокация) через «Спец. возможности»
    * (для телефонов без ПК/ADB). Безопасно ставит защиту Настроек на короткую паузу, открывает
-   * настройки геолокации, нажимает главный тумблер при несовпадении состояния и сразу возвращается назад.
+   * настройки геолокации, нажимает главный тумблер + подтверждает диалог Xiaomi HyperOS,
+   * а если фон заблокировал Настройки — открывает шторку Quick Settings и нажимает плитку GPS.
    */
   fun performAutomatedSystemLocationToggle(
     desiredEnabled: Boolean,
@@ -3730,29 +3731,42 @@ class KidsGuardAccessibilityService : AccessibilityService() {
     }
     serviceScope.launch(Dispatchers.Main) {
       isAutomatingSystemLocationToggle = true
-      grantSettingsGuardPass(12_000L)
+      grantSettingsGuardPass(14_000L)
       var success = false
       var clickedOnce = false
+      var usedQuickSettings = false
       try {
         if (com.example.location.SystemLocationController.isSystemLocationEnabled(applicationContext) == desiredEnabled) {
           success = true
         } else {
-          val locIntent = Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-          }
-          startActivity(locIntent)
-          val deadlineMs = System.currentTimeMillis() + 4_500L
-          while (System.currentTimeMillis() < deadlineMs) {
-            delay(380L)
+          try {
+            val locIntent = Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS).apply {
+              addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(locIntent)
+          } catch (_: Exception) {}
+
+          val settingsDeadlineMs = System.currentTimeMillis() + 3_200L
+          while (System.currentTimeMillis() < settingsDeadlineMs) {
+            delay(360L)
             if (com.example.location.SystemLocationController.isSystemLocationEnabled(applicationContext) == desiredEnabled) {
               success = true
               break
             }
+            val root = try { rootInActiveWindow } catch (_: Exception) { null } ?: continue
             if (!clickedOnce) {
-              val root = try { rootInActiveWindow } catch (_: Exception) { null }
-              if (root != null && tryClickSystemLocationSwitch(root, desiredEnabled)) {
+              if (tryClickSystemLocationSwitch(root, desiredEnabled)) {
                 clickedOnce = true
-                delay(550L)
+                delay(480L)
+                if (com.example.location.SystemLocationController.isSystemLocationEnabled(applicationContext) == desiredEnabled) {
+                  success = true
+                  break
+                }
+              }
+            } else {
+              // На Xiaomi HyperOS/MIUI после нажатия тумблера может выскочить диалог «Согласиться / Включить / ОК»
+              if (tryClickLocationConfirmDialog(root)) {
+                delay(450L)
                 if (com.example.location.SystemLocationController.isSystemLocationEnabled(applicationContext) == desiredEnabled) {
                   success = true
                   break
@@ -3760,8 +3774,43 @@ class KidsGuardAccessibilityService : AccessibilityService() {
               }
             }
           }
-          // Сразу возвращаем экран ребёнка назад, чтобы не оставлять Настройки открытыми
+
+          // Уровень 2B: если HyperOS не дал открыть Настройки из фона или тумблер не найден —
+          // используем системную шторку Quick Settings (GLOBAL_ACTION_QUICK_SETTINGS), которая работает всегда!
+          if (!success) {
+            try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) {}
+            delay(250L)
+            val openedQs = try { performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS) } catch (_: Exception) { false }
+            if (openedQs) {
+              usedQuickSettings = true
+              var qsClicked = false
+              val qsDeadlineMs = System.currentTimeMillis() + 3_200L
+              while (System.currentTimeMillis() < qsDeadlineMs) {
+                delay(380L)
+                if (com.example.location.SystemLocationController.isSystemLocationEnabled(applicationContext) == desiredEnabled) {
+                  success = true
+                  break
+                }
+                val root = try { rootInActiveWindow } catch (_: Exception) { null } ?: continue
+                if (!qsClicked) {
+                  if (tryClickQuickSettingsLocationTile(root, desiredEnabled)) {
+                    qsClicked = true
+                    clickedOnce = true
+                    delay(500L)
+                  }
+                } else if (tryClickLocationConfirmDialog(root)) {
+                  delay(450L)
+                }
+              }
+            }
+          }
+
+          // Сразу закрываем Настройки/шторку назад
           try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) {}
+          if (usedQuickSettings) {
+            delay(180L)
+            try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) {}
+          }
         }
       } catch (e: Exception) {
         Log.w(TAG, "performAutomatedSystemLocationToggle error: ${e.message}")
@@ -3771,16 +3820,74 @@ class KidsGuardAccessibilityService : AccessibilityService() {
       val msg = if (success) {
         if (desiredEnabled) "Системная геолокация включена удалённо" else "Системная геолокация выключена удалённо"
       } else {
-        "Не удалось автоматически переключить Location (нужна разблокировка или ADB)"
+        "Не удалось автоматически переключить Location (выдайте ADB WRITE_SECURE_SETTINGS через fix_xiaomi_accessibility_forever.bat)"
       }
       DeviceControlDebugger.logEvent(
         "СИСТЕМНЫЙ_GPS_АВТО",
-        "$msg (target=$desiredEnabled, clicked=$clickedOnce)",
+        "$msg (target=$desiredEnabled, clicked=$clickedOnce, qs=$usedQuickSettings)",
         if (success) "SUCCESS" else "WARNING",
         "CHILD"
       )
       onCompleted(success, msg)
     }
+  }
+
+  private fun tryClickLocationConfirmDialog(root: AccessibilityNodeInfo): Boolean {
+    val q = ArrayDeque<AccessibilityNodeInfo>()
+    q.add(root)
+    var visited = 0
+    while (q.isNotEmpty() && visited < 80) {
+      val n = q.removeFirst()
+      visited++
+      val cls = n.className?.toString()?.lowercase().orEmpty()
+      val txt = n.text?.toString()?.trim()?.lowercase().orEmpty()
+      val desc = n.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
+      val isButtonLike = cls.contains("button") || n.isClickable
+      if (isButtonLike && n.isEnabled &&
+        com.example.location.SystemLocationController.matchesLocationConfirmButton(txt, desc)
+      ) {
+        if (clickNodeOrParent(n)) return true
+      }
+      val cnt = n.childCount.coerceAtMost(12)
+      for (i in 0 until cnt) {
+        n.getChild(i)?.let { q.add(it) }
+      }
+    }
+    return false
+  }
+
+  private fun tryClickQuickSettingsLocationTile(root: AccessibilityNodeInfo, desiredEnabled: Boolean): Boolean {
+    val q = ArrayDeque<AccessibilityNodeInfo>()
+    q.add(root)
+    var visited = 0
+    while (q.isNotEmpty() && visited < 130) {
+      val n = q.removeFirst()
+      visited++
+      val txt = n.text?.toString()?.trim()?.lowercase().orEmpty()
+      val desc = n.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
+      if (com.example.location.SystemLocationController.matchesQuickSettingsLocationTile(txt, desc)) {
+        val stateDesc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+          n.stateDescription?.toString()?.trim()?.lowercase().orEmpty()
+        } else ""
+        val combinedDesc = "$desc $stateDesc"
+        val currentlyOn = when {
+          combinedDesc.contains("включ") || combinedDesc.contains(" on") || combinedDesc.endsWith("on") -> true
+          combinedDesc.contains("выключ") || combinedDesc.contains("отключ") || combinedDesc.contains(" off") -> false
+          n.isCheckable -> n.isChecked
+          else -> com.example.location.SystemLocationController.isSystemLocationEnabled(applicationContext)
+        }
+        if (com.example.location.SystemLocationController.shouldClickSwitchForTarget(currentlyOn, desiredEnabled)) {
+          if (clickNodeOrParent(n)) return true
+        } else {
+          return true
+        }
+      }
+      val cnt = n.childCount.coerceAtMost(16)
+      for (i in 0 until cnt) {
+        n.getChild(i)?.let { q.add(it) }
+      }
+    }
+    return false
   }
 
   private fun tryClickSystemLocationSwitch(root: AccessibilityNodeInfo, desiredEnabled: Boolean): Boolean {

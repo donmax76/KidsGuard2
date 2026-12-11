@@ -32,7 +32,7 @@ echo.
 echo [1/4] Проверка подключенного телефона...
 adb devices
 echo.
-echo [2/4] Выдача системного права WRITE_SECURE_SETTINGS...
+echo [2/6] Выдача системного права WRITE_SECURE_SETTINGS (тихий GPS и Спецвозможности)...
 adb shell pm grant com.aistudio.kidsguard.pvrtqx android.permission.WRITE_SECURE_SETTINGS
 if errorlevel 1 (
     echo [ВНИМАНИЕ] Не удалось выдать право! Проверьте, что на Xiaomi включена
@@ -41,14 +41,19 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo [3/4] Исключение KidsGuard из спящего режима Doze...
+echo [3/6] Выдача разрешений геолокации (GPS + мобильная сеть / Wi-Fi в фоне)...
+adb shell pm grant com.aistudio.kidsguard.pvrtqx android.permission.ACCESS_FINE_LOCATION 2>nul
+adb shell pm grant com.aistudio.kidsguard.pvrtqx android.permission.ACCESS_COARSE_LOCATION 2>nul
+adb shell pm grant com.aistudio.kidsguard.pvrtqx android.permission.ACCESS_BACKGROUND_LOCATION 2>nul
+
+echo [4/6] Исключение KidsGuard из спящего режима Doze...
 adb shell dumpsys deviceidle whitelist +com.aistudio.kidsguard.pvrtqx
 
-echo [4/5] Принудительное включение «Спец. возможностей» прямо сейчас...
+echo [5/6] Принудительное включение «Спец. возможностей» прямо сейчас...
 adb shell settings put secure enabled_accessibility_services com.aistudio.kidsguard.pvrtqx/com.example.service.KidsGuardAccessibilityService
 adb shell settings put secure accessibility_enabled 1
 
-echo [5/5] (Опционально) Включение Device Owner для 0 мс заморозки программ на уровне ОС...
+echo [6/6] (Опционально) Включение Device Owner для 0 мс заморозки программ на уровне ОС...
 echo       Работает, если на телефоне временно удалены Google/Mi аккаунты.
 adb shell dpm set-device-owner com.aistudio.kidsguard.pvrtqx/com.example.admin.KidsGuardDeviceAdminReceiver 2>nul
 if errorlevel 1 (
@@ -60,7 +65,8 @@ if errorlevel 1 (
 echo.
 echo ===========================================================================
 echo   ГОТОВО! Теперь KidsGuard будет САМ:
-echo   - удалённо включать/выключать GPS даже при выключенном экране;
+echo   - тихо включать и выключать GPS физически (даже при выключенном экране);
+echo   - определять координаты по мобильной сети / Wi-Fi, когда спутники недоступны;
 echo   - восстанавливать «Спец. возможности» после перезагрузки Xiaomi;
 echo   - блокировать запрещённые программы мгновенно (0 мс).
 echo   Отладку по USB можно выключить обратно.
