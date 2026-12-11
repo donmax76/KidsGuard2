@@ -29,14 +29,15 @@ val versionProps = Properties().apply {
 
 val verMajor = versionProps.getProperty("VERSION_MAJOR", "3").toIntOrNull() ?: 3
 val verMinor = versionProps.getProperty("VERSION_MINOR", "3").toIntOrNull() ?: 3
-val currentPatch = maxOf(36, versionProps.getProperty("VERSION_PATCH", "36").toIntOrNull() ?: 36)
-val currentBuild = maxOf(97, versionProps.getProperty("VERSION_BUILD", "97").toIntOrNull() ?: 97)
-val currentVerCode = maxOf(237, versionProps.getProperty("VERSION_CODE", "237").toIntOrNull() ?: 237)
+val currentPatch = maxOf(37, versionProps.getProperty("VERSION_PATCH", "37").toIntOrNull() ?: 37)
+val currentBuild = maxOf(1, versionProps.getProperty("VERSION_BUILD", "1").toIntOrNull() ?: 1)
+val currentVerCode = maxOf(10100, versionProps.getProperty("VERSION_CODE", "10100").toIntOrNull() ?: 10100)
 val currentVerName = "$verMajor.$verMinor.$currentPatch Pro"
-// Каждый запуск CI получает новый versionCode/versionName, но никогда не ниже текущей версии (Pro.97 / Build 237).
-val ciBuildNumber = maxOf(currentBuild, System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: currentBuild)
-val effectiveVersionCode = maxOf(237, currentVerCode, 140 + ciBuildNumber)
-val effectiveVersionName = if (ciBuildNumber > 0) "$currentVerName.${ciBuildNumber}" else currentVerName
+// Линейка 3.3.37 Pro 1+: внутренний versionCode строго выше 10099 (10100+), чтобы APK всегда ставился поверх Pro.95/Pro.99.
+val ciRunNum = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()
+val effectiveBuild = if (ciRunNum != null && ciRunNum > currentBuild) ciRunNum else currentBuild
+val effectiveVersionCode = maxOf(10100, currentVerCode, 10099 + effectiveBuild)
+val effectiveVersionName = "$currentVerName $effectiveBuild"
 
 android {
   namespace = "com.example"
@@ -49,29 +50,46 @@ android {
     versionCode = effectiveVersionCode
     versionName = effectiveVersionName
 
-    buildConfigField("String", "LIVE_APK_URL", "\"https://kappa.lol/bULaO8.apk\"")
-    buildConfigField("String", "PRE_APK_URL", "\"https://kappa.lol/bULaO8.apk\"")
+    buildConfigField("String", "LIVE_APK_URL", "\"https://put.icu/s/nliu399f.apk\"")
+    buildConfigField("String", "PRE_APK_URL", "\"https://github.com/donmax76/KidsGuard2/releases/latest/download/KidsGuard-latest.apk\"")
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
 
   signingConfigs {
     // Гарантируем единый ключ подписи debug.keystore во всех сборках (локально и в GitHub Actions),
-    // чтобы обновление APK поверх предыдущей версии никогда не требовало удаления старой версии.
+    // с подписями v1+v2 для совместимости со всеми Android/MIUI/HyperOS установщиками.
     val projectDebugKeystore = file("${rootDir}/debug.keystore")
     val projectDebugKeystoreB64 = file("${rootDir}/debug.keystore.base64")
-    if (!projectDebugKeystore.exists() && projectDebugKeystoreB64.exists()) {
+    if (projectDebugKeystoreB64.exists()) {
       try {
         val cleanB64 = projectDebugKeystoreB64.readText().replace("\\s".toRegex(), "")
-        projectDebugKeystore.writeBytes(Base64.getDecoder().decode(cleanB64))
+        val decodedBytes = Base64.getDecoder().decode(cleanB64)
+        if (!projectDebugKeystore.exists() || !projectDebugKeystore.readBytes().contentEquals(decodedBytes)) {
+          projectDebugKeystore.writeBytes(decodedBytes)
+        }
       } catch (_: Exception) {}
     }
     if (projectDebugKeystore.exists()) {
+      getByName("debug") {
+        storeFile = projectDebugKeystore
+        storePassword = "android"
+        keyAlias = "androiddebugkey"
+        keyPassword = "android"
+        enableV1Signing = true
+        enableV2Signing = true
+        enableV3Signing = false
+        enableV4Signing = false
+      }
       create("debugConfig") {
         storeFile = projectDebugKeystore
         storePassword = "android"
         keyAlias = "androiddebugkey"
         keyPassword = "android"
+        enableV1Signing = true
+        enableV2Signing = true
+        enableV3Signing = false
+        enableV4Signing = false
       }
     }
     val keystorePath = System.getenv("KEYSTORE_PATH") ?: "${rootDir}/my-upload-key.jks"

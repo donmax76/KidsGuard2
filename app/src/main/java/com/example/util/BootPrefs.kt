@@ -22,7 +22,7 @@ object BootPrefs {
     val role: String = "",
     val permanentHardwareRole: String = "",
     val childId: Long = 0L,
-    val allowMobileData: Boolean = false,
+    val allowMobileData: Boolean = true,
     val familyId: String = "",
     val masterPin: String = "1234",
     val pairingCode: String = ""
@@ -35,7 +35,7 @@ object BootPrefs {
     context: Context,
     role: String,
     childId: Long,
-    allowMobileData: Boolean = false,
+    allowMobileData: Boolean = true,
     familyId: String = "family_default",
     permanentHardwareRole: String? = null,
     masterPin: String? = null,
@@ -870,6 +870,29 @@ object BootPrefs {
     }
   }
 
+  /**
+   * Одноразовая миграция v3.3.37 Pro 1: включает 4G/LTE для устройств ребёнка, обновлённых
+   * с Pro.88–99 (где стоял жёсткий режим «Только Wi-Fi» и ребёнок пропадал в офлайн на 4G).
+   * Повторно НЕ перезаписывает выбор родителя, если тот позже сам отключил 4G.
+   */
+  fun consumeV3337EnableMobileDataMigrationOnce(context: Context): Boolean {
+    return try {
+      val p = prefs(context)
+      val done = p.getBoolean("v3337_mobile_data_enabled_once", false)
+      if (!done) {
+        p.edit()
+          .putBoolean("v3337_mobile_data_enabled_once", true)
+          .putBoolean(KEY_ALLOW_MOBILE, true)
+          .commit()
+        true
+      } else {
+        false
+      }
+    } catch (_: Exception) {
+      false
+    }
+  }
+
   fun load(context: Context): BootConfig {
     return try {
       val p = prefs(context)
@@ -879,7 +902,7 @@ object BootPrefs {
         role = r,
         permanentHardwareRole = perm,
         childId = p.getLong(KEY_CHILD_ID, 0L),
-        allowMobileData = p.getBoolean(KEY_ALLOW_MOBILE, false),
+        allowMobileData = p.getBoolean(KEY_ALLOW_MOBILE, true),
         familyId = p.getString(KEY_FAMILY_ID, "").orEmpty(),
         masterPin = p.getString(KEY_MASTER_PIN, "1234")?.takeIf { it.isNotBlank() } ?: "1234",
         pairingCode = p.getString(KEY_PAIRING_CODE, "")?.trim().orEmpty()

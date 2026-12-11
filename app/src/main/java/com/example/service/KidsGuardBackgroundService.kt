@@ -449,26 +449,34 @@ class KidsGuardBackgroundService : Service() {
         val bootChild = dao.getChildByIdOnce(activeChildId) ?: dao.getAllChildrenOnce().firstOrNull()
         val resolvedCode = bootChild?.pairingCode?.trim()?.takeIf { it.length >= 6 }
           ?: com.example.util.BootPrefs.getPairingCode(applicationContext)
+        val migratedMobile = com.example.util.BootPrefs.consumeV3337EnableMobileDataMigrationOnce(applicationContext)
+        val effectiveAllowMobile = if (migratedMobile) true else (bootChild?.allowMobileData ?: true)
+        if (migratedMobile && bootChild != null && !bootChild.allowMobileData) {
+          try { dao.updateChild(bootChild.copy(allowMobileData = true)) } catch (_: Exception) {}
+        }
         if (resolvedCode.length >= 6) {
           com.example.util.BootPrefs.savePairingCode(applicationContext, resolvedCode)
+          com.example.data.cloud.DirectP2pSocketEngine.updateBoundPairingCode(resolvedCode)
         }
         if (bootChild != null) {
           com.example.data.cloud.RealtimeCloudRelay.replaceCachedChildProfile(
-            if (resolvedCode.length >= 6 && bootChild.pairingCode != resolvedCode) {
-              bootChild.copy(pairingCode = resolvedCode, isPaired = true)
-            } else {
-              bootChild
-            }
+            bootChild.copy(
+              pairingCode = if (resolvedCode.length >= 6) resolvedCode else bootChild.pairingCode,
+              isPaired = if (resolvedCode.length >= 6) true else bootChild.isPaired,
+              allowMobileData = effectiveAllowMobile
+            )
           )
         }
+        com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(effectiveAllowMobile)
         com.example.util.BootPrefs.save(
           context = applicationContext,
           role = "CHILD",
           childId = activeChildId,
-          allowMobileData = bootChild?.allowMobileData ?: false,
+          allowMobileData = effectiveAllowMobile,
           familyId = bootCfg?.familyId ?: "",
           permanentHardwareRole = "CHILD",
-          masterPin = bootCfg?.parentMasterPin
+          masterPin = bootCfg?.parentMasterPin,
+          pairingCode = resolvedCode.takeIf { it.length >= 6 }
         )
       } catch (_: Exception) {}
 

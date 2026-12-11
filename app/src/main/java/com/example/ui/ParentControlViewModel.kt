@@ -835,6 +835,14 @@ class ParentControlViewModel(application: Application) : AndroidViewModel(applic
       // Mark updatePending = true in DB and log alert (shows real child.appVersion -> resolvedTargetVersion)
       repository.triggerRemoteSilentUpdate(childId, resolvedTargetVersion)
 
+      // Запоминаем обновление в очереди: если ребёнок (Pro:95) сейчас спит, команда APP_UPDATE
+      // автоматически уйдёт ему повторно в первую же секунду после его выхода на связь!
+      com.example.data.cloud.RealtimeCloudRelay.queuePendingRemoteUpdate(
+        childId = childId,
+        targetVersion = resolvedTargetVersion,
+        downloadUrl = multiApkUrls
+      )
+
       // Send real P2P TCP + Cloud OTA APK update command to child's phone
       repository.cloudSync.triggerRemoteAppUpdate(
         childId = childId,

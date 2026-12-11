@@ -55,10 +55,12 @@ object ApkUpdateInstaller {
     "https://raw.githubusercontent.com/donmax76/KidsGuard2/main/hosts_blocker.py"
   const val BACKUP_HOSTS_BLOCKER_URL: String =
     "https://github.com/donmax76/KidsGuard2/raw/main/hosts_blocker.py"
-  const val FILEBIN_FOLDER_URL: String = "https://kappa.lol/bULaO8.apk"
+  const val PERMANENT_GITHUB_APK_URL: String =
+    "https://github.com/donmax76/KidsGuard2/releases/latest/download/KidsGuard-latest.apk"
+  const val FILEBIN_FOLDER_URL: String = PERMANENT_GITHUB_APK_URL
 
   val PUBLIC_DIRECT_APK_URL: String = BuildConfig.LIVE_APK_URL
-  const val BACKUP_DIRECT_APK_URL: String = ""
+  const val BACKUP_DIRECT_APK_URL: String = PERMANENT_GITHUB_APK_URL
   const val AISTUDIO_SHARED_APK_URL: String = "https://ais-pre-ztt4dep7rn6touykp67du6-524198014443.europe-west2.run.app/KidsGuard-latest.apk"
 
   val SHARED_APK_URL: String = PUBLIC_DIRECT_APK_URL
@@ -216,16 +218,24 @@ object ApkUpdateInstaller {
     if (urlStr.isBlank()) return false
     return try {
       val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-        connectTimeout = 5000
-        readTimeout = 5000
-        requestMethod = "HEAD"
+        connectTimeout = 6000
+        readTimeout = 6000
+        requestMethod = "GET"
         instanceFollowRedirects = true
-        setRequestProperty("User-Agent", "KidsGuard-OTA/3.3.5")
+        setRequestProperty("User-Agent", "KidsGuard-OTA/3.3.37")
+        setRequestProperty("Range", "bytes=0-3")
       }
       conn.connect()
-      val ok = conn.responseCode in 200..299 && conn.contentLengthLong != 0L
+      val code = conn.responseCode
+      val ct = conn.contentType.orEmpty().lowercase()
+      var hasPkHeader = false
+      if (code in 200..299 && !ct.contains("text/html")) {
+        val buf = ByteArray(4)
+        val n = conn.inputStream.use { it.read(buf) }
+        hasPkHeader = n >= 2 && buf[0] == 'P'.code.toByte() && buf[1] == 'K'.code.toByte()
+      }
       conn.disconnect()
-      ok
+      hasPkHeader
     } catch (_: Exception) {
       false
     }
@@ -234,9 +244,11 @@ object ApkUpdateInstaller {
   /**
    * Выгружает реально установленный на телефоне родителя APK (`applicationInfo.sourceDir` текущей версии)
    * в облачное P2P/VPS-зеркало для доставки на телефон ребёнка, находящийся в другой сети (мобильный интернет / другой Wi-Fi).
-   * Использует каскад независимых зеркал:
-   * 1) `tmpfiles.org/api/v1/upload` (преобразуется в прямую ссылку `https://tmpfiles.org/dl/...`)
-   * 2) `kappa.lol/api/upload` (резервное зеркало)
+   * Использует каскад независимых зеркал с обязательной проверкой бинарного PK-заголовка:
+   * 1) `catbox.moe` (бессрочная прямая бинарная ссылка `.apk`)
+   * 2) `litterbox.catbox.moe` (прямая бинарная ссылка на 72 часа)
+   * 3) `put.icu` (`PUT /upload/...` -> прямая бинарная ссылка `/s/...apk`)
+   * 4) `tmpfiles.org` (резерв, только если отдаёт реальный бинарный PK, а не HTML)
    */
   private fun uploadParentInstalledApkToCloudMirror(context: Context): String? {
     val sourceApk = File(context.applicationInfo.sourceDir)
@@ -246,7 +258,7 @@ object ApkUpdateInstaller {
 
     DeviceControlDebugger.logEvent(
       "OTA_ВЫГРУЗКА_APK",
-      "Выгрузка установленного APK родителя (v${BuildConfig.VERSION_NAME}, ${sourceApk.length() / 1024} КБ) во внешний облачный канал через OkHttp Multipart...",
+      "Выгрузка установленного APK родителя (v${BuildConfig.VERSION_NAME}, ${sourceApk.length() / 1024} КБ) во внешний облачный канал через OkHttp...",
       "INFO",
       "P2P"
     )
@@ -273,7 +285,78 @@ object ApkUpdateInstaller {
       return url
     }
 
-    // 1. Основное зеркало: tmpfiles.org (точный Content-Length, без chunked HTTP 411!)
+    // 1. Постоянное зеркало: catbox.moe (прямая бессрочная бинарная ссылка .apk)
+    try {
+      val body = okhttp3.MultipartBody.Builder()
+        .setType(okhttp3.MultipartBody.FORM)
+        .addFormDataPart("reqtype", "fileupload")
+        .addFormDataPart("fileToUpload", fileName, sourceApk.asRequestBody(apkMediaType))
+        .build()
+      val req = okhttp3.Request.Builder()
+        .url("https://catbox.moe/user/api.php")
+        .header("User-Agent", "KidsGuard-OTA/3.3.37")
+        .post(body)
+        .build()
+      uploadClient.newCall(req).execute().use { resp ->
+        if (resp.isSuccessful) {
+          val respUrl = resp.body?.string()?.trim().orEmpty()
+          if (respUrl.startsWith("https://files.catbox.moe/") && respUrl.endsWith(".apk") && isRemoteApkUrlAlive(respUrl)) {
+            return cacheAndReturn(respUrl, "catbox.moe-permanent")
+          }
+        }
+      }
+    } catch (e: Exception) {
+      Log.w(TAG, "catbox permanent OkHttp upload notice: ${e.message}")
+    }
+
+    // 2. Резервное зеркало: litterbox.catbox.moe (прямая бинарная ссылка на 72 часа)
+    try {
+      val body = okhttp3.MultipartBody.Builder()
+        .setType(okhttp3.MultipartBody.FORM)
+        .addFormDataPart("reqtype", "fileupload")
+        .addFormDataPart("time", "72h")
+        .addFormDataPart("fileToUpload", fileName, sourceApk.asRequestBody(apkMediaType))
+        .build()
+      val req = okhttp3.Request.Builder()
+        .url("https://litterbox.catbox.moe/resources/internals/api.php")
+        .header("User-Agent", "KidsGuard-OTA/3.3.37")
+        .post(body)
+        .build()
+      uploadClient.newCall(req).execute().use { resp ->
+        if (resp.isSuccessful) {
+          val respUrl = resp.body?.string()?.trim().orEmpty()
+          if (respUrl.startsWith("https://") && respUrl.endsWith(".apk") && isRemoteApkUrlAlive(respUrl)) {
+            return cacheAndReturn(respUrl, "litterbox.catbox.moe")
+          }
+        }
+      }
+    } catch (e: Exception) {
+      Log.w(TAG, "litterbox OkHttp upload notice: ${e.message}")
+    }
+
+    // 3. Прямое бинарное зеркало: put.icu (PUT /upload/..., прямая бинарная ссылка direct_url /s/*.apk)
+    try {
+      val req = okhttp3.Request.Builder()
+        .url("https://put.icu/upload/$fileName")
+        .header("Accept", "application/json")
+        .header("Linx-Expiry", "86400")
+        .header("User-Agent", "KidsGuard-OTA/3.3.37")
+        .put(sourceApk.asRequestBody(apkMediaType))
+        .build()
+      uploadClient.newCall(req).execute().use { resp ->
+        if (resp.isSuccessful) {
+          val txt = resp.body?.string().orEmpty()
+          val directUrl = JSONObject(txt).optString("direct_url", "").trim()
+          if (directUrl.startsWith("https://") && isRemoteApkUrlAlive(directUrl)) {
+            return cacheAndReturn(directUrl, "put.icu")
+          }
+        }
+      }
+    } catch (e: Exception) {
+      Log.w(TAG, "put.icu OkHttp upload notice: ${e.message}")
+    }
+
+    // 4. Запасное зеркало: tmpfiles.org (принимается ТОЛЬКО если реально отдаёт бинарный PK-архив)
     try {
       val body = okhttp3.MultipartBody.Builder()
         .setType(okhttp3.MultipartBody.FORM)
@@ -293,62 +376,14 @@ object ApkUpdateInstaller {
               .replace("http://tmpfiles.org/", "https://tmpfiles.org/dl/")
               .replace("https://tmpfiles.org/", "https://tmpfiles.org/dl/")
               .replace("/dl/dl/", "/dl/")
-            return cacheAndReturn(directDlUrl, "tmpfiles.org")
+            if (isRemoteApkUrlAlive(directDlUrl)) {
+              return cacheAndReturn(directDlUrl, "tmpfiles.org")
+            }
           }
         }
       }
     } catch (e: Exception) {
       Log.w(TAG, "tmpfiles OkHttp upload notice: ${e.message}")
-    }
-
-    // 2. Резервное зеркало: litterbox.catbox.moe (прямая бинарная ссылка на 72 часа)
-    try {
-      val body = okhttp3.MultipartBody.Builder()
-        .setType(okhttp3.MultipartBody.FORM)
-        .addFormDataPart("reqtype", "fileupload")
-        .addFormDataPart("time", "72h")
-        .addFormDataPart("fileToUpload", fileName, sourceApk.asRequestBody(apkMediaType))
-        .build()
-      val req = okhttp3.Request.Builder()
-        .url("https://litterbox.catbox.moe/resources/internals/api.php")
-        .header("User-Agent", "KidsGuard-OTA/3.3.35")
-        .post(body)
-        .build()
-      uploadClient.newCall(req).execute().use { resp ->
-        if (resp.isSuccessful) {
-          val respUrl = resp.body?.string()?.trim().orEmpty()
-          if (respUrl.startsWith("https://") && respUrl.endsWith(".apk")) {
-            return cacheAndReturn(respUrl, "catbox.moe")
-          }
-        }
-      }
-    } catch (e: Exception) {
-      Log.w(TAG, "catbox OkHttp upload notice: ${e.message}")
-    }
-
-    // 3. Третье резервное зеркало: kappa.lol
-    try {
-      val body = okhttp3.MultipartBody.Builder()
-        .setType(okhttp3.MultipartBody.FORM)
-        .addFormDataPart("file", fileName, sourceApk.asRequestBody(apkMediaType))
-        .build()
-      val req = okhttp3.Request.Builder()
-        .url("https://kappa.lol/api/upload")
-        .header("User-Agent", "KidsGuard-OTA/3.3.35")
-        .post(body)
-        .build()
-      uploadClient.newCall(req).execute().use { resp ->
-        if (resp.isSuccessful) {
-          val json = JSONObject(resp.body?.string().orEmpty())
-          val id = json.optString("id")
-          val ext = json.optString("ext", ".apk")
-          if (id.isNotBlank()) {
-            return cacheAndReturn("https://kappa.lol/$id$ext", "kappa.lol")
-          }
-        }
-      }
-    } catch (e: Exception) {
-      Log.w(TAG, "kappa OkHttp upload notice: ${e.message}")
     }
 
     DeviceControlDebugger.logEvent(
@@ -380,51 +415,54 @@ object ApkUpdateInstaller {
       prefs.getString("cached_parent_cloud_apk_url", null)
     } else null
 
-    // Для текущей версии BuildConfig.VERSION_CODE обязательно берём либо уже выгруженный URL этой же версии,
-    // либо выгружаем свежий установленный APK родителя во внешний канал!
+    val directPublicMirror = PUBLIC_DIRECT_APK_URL.takeIf { it.isNotBlank() && !it.contains("run.app") }
+    val directBackupMirror = BACKUP_DIRECT_APK_URL.takeIf { it.isNotBlank() && !it.contains("run.app") }
+
+    // v3.3.37 Pro 3: Если вшитая прямая бинарная ссылка APK (Catbox.moe) жива — используем её МГНОВЕННО
+    // без долгой выгрузки 22 МБ с телефона родителя, чтобы Pro:95 сразу начал скачивание!
+    val directPublicAlive = !directPublicMirror.isNullOrBlank() && isRemoteApkUrlAlive(directPublicMirror)
     val uploadedOrCachedCloudUrl = when {
+      directPublicAlive -> directPublicMirror
       !cachedUrlForCurrentVer.isNullOrBlank() && isRemoteApkUrlAlive(cachedUrlForCurrentVer) -> cachedUrlForCurrentVer
       else -> uploadParentInstalledApkToCloudMirror(context)
     }
-
-    val directPublicMirror = PUBLIC_DIRECT_APK_URL.takeIf { it.isNotBlank() && !it.contains("run.app") }
-    val directBackupMirror = BACKUP_DIRECT_APK_URL.takeIf { it.isNotBlank() && !it.contains("run.app") }
 
     val vpsApkUrl = if (isVpsActive) {
       val hostOnly = DirectP2pSocketEngine.getVpsRelayHostLabel().substringBefore(":").trim()
       if (hostOnly.isNotBlank()) "https://$hostOnly/KidsGuard-latest.apk" else null
     } else null
 
-    val primaryCloud = uploadedOrCachedCloudUrl ?: lanUrl ?: directPublicMirror ?: directBackupMirror ?: AISTUDIO_SHARED_APK_URL
+    val primaryCloud = uploadedOrCachedCloudUrl ?: directPublicMirror ?: lanUrl ?: directBackupMirror ?: AISTUDIO_SHARED_APK_URL
     _latestCloudUrl.value = primaryCloud
 
+    val verifiedDirectPublic = if (directPublicAlive) directPublicMirror else null
     val orderedUrls = if (isSameLanNetwork) {
       DeviceControlDebugger.logEvent(
         "OTA_КАНАЛ_ВЫБРАН",
-        "Маршрут обновления: 🟢 Локальная сеть LAN Wi-Fi ($lanUrl) + облачный резерв ($uploadedOrCachedCloudUrl)",
+        "Маршрут обновления: 🟢 Локальная сеть LAN Wi-Fi ($lanUrl) + прямая ссылка ($primaryCloud)",
         "SUCCESS",
         "P2P"
       )
       listOfNotNull(
         lanUrl,
         uploadedOrCachedCloudUrl,
+        verifiedDirectPublic,
         vpsApkUrl,
-        directPublicMirror,
         directBackupMirror
       )
     } else {
       DeviceControlDebugger.logEvent(
         "OTA_КАНАЛ_ВЫБРАН",
-        "Маршрут обновления: 🌐 Внешнее облако ($uploadedOrCachedCloudUrl) + прямой LAN резерв ($lanUrl)",
+        "Маршрут обновления: 🌐 Прямая ссылка APK ($primaryCloud) + резерв ($directBackupMirror)",
         "SUCCESS",
         "P2P"
       )
       listOfNotNull(
         uploadedOrCachedCloudUrl,
-        lanUrl,
+        verifiedDirectPublic,
+        directBackupMirror,
         vpsApkUrl,
-        directPublicMirror,
-        directBackupMirror
+        lanUrl
       )
     }.distinct()
 
@@ -1188,7 +1226,8 @@ object ApkUpdateInstaller {
       val isTempSh = urlStr.contains("temp.sh/")
       val isDirectMirror = urlStr.contains("catbox.moe") ||
         urlStr.contains("tmpfiles.org") ||
-        urlStr.contains("kappa.lol") ||
+        urlStr.contains("github.com") ||
+        urlStr.contains("githubusercontent.com") ||
         urlStr.contains("filebin.net") ||
         urlStr.contains("qu.ax") ||
         urlStr.contains("uguu.se") ||

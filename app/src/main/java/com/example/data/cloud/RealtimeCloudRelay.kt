@@ -119,7 +119,7 @@ object RealtimeCloudRelay {
    * (например, архивный retained-пакет 9% со второго брокера при свежих 81% в памяти/БД).
    * Работает БЕЗ 2-минутного окна и переживает перезапуск приложения родителя!
    */
-  private fun isStaleTelemetryPacket(
+  internal fun isStaleTelemetryPacket(
     childId: Long,
     pktTs: Long,
     isLiveRealtime: Boolean,
@@ -136,17 +136,20 @@ object RealtimeCloudRelay {
     if (pktTs > now + 12L * 3600_000L) {
       return !isLiveRealtime
     }
+    // v3.3.37 Pro 1: Живой не-retained пакет (live=true CHILD_PONG/CHILD_PATCH), пришедший прямо сейчас,
+    // НЕ должен ложно отбрасываться из-за рассинхронизации часов между телефоном ребёнка и родителя!
+    // Отбрасываем live-пакет только если он старше свежего live-пакета, принятого <10 с назад.
+    if (isLiveRealtime) {
+      val recentlySeenMs = childLastSeenMs[childId] ?: childLastSeenMs[canonId] ?: 0L
+      val gotFreshPacketJustNow = recentlySeenMs > 0L && (now - recentlySeenMs) in 0L..10_000L
+      if (gotFreshPacketJustNow && newestTs > 0L && pktTs < newestTs - 5_000L) {
+        return true
+      }
+      return false
+    }
     if (newestTs > 0L && pktTs < newestTs - 1_500L) {
-      if (!isLiveRealtime) {
-        // Архивный retained-пакет старше уже известного состояния — ВСЕГДА отбрасываем!
-        return true
-      }
-      // Для live-пакета допускаем откат часов только если newestTs явно из прошлого/сбитых часов,
-      // а текущий live-пакет соответствует реальному времени right-now (±60с)
-      val looksLikeClockCorrection = (now - newestTs) > 90_000L && kotlin.math.abs(now - pktTs) <= 60_000L
-      if (!looksLikeClockCorrection) {
-        return true
-      }
+      // Архивный retained-пакет старше уже известного состояния — ВСЕГДА отбрасываем!
+      return true
     }
     return false
   }
@@ -531,6 +534,8 @@ object RealtimeCloudRelay {
     return bestSpecific ?: global
   }
 
+  fun getAllCachedChildren(): List<ChildProfileEntity> = childrenCache.values.toList()
+
   fun getCachedChild(childId: Long): ChildProfileEntity? {
     childrenCache[childId]?.let { return it }
     val alias = idAliasMap[childId]
@@ -770,10 +775,12 @@ object RealtimeCloudRelay {
       put("timestamp", now)
       put("ts", now)
     }
-    val targets = linkedSetOf(targetId).apply {
-      if (aliasId != null && aliasId > 0L) add(aliasId)
-      if (childrenCache.size <= 1) add(1L)
-    }
+    val targets = DirectP2pSocketEngine.buildLegacyChildTargetIds(
+      targetId = targetId,
+      aliasId = aliasId,
+      pairingCode = lockAuthCode,
+      knownChildCount = childrenCache.size
+    )
     // CRITICAL SECURITY: retain = true, чтобы при перезагрузке или выходе ребёнка из оффлайна
     // брокер мгновенно доставил последний авторитетный статус блокировки родителя!
     for (tid in targets) {
@@ -783,6 +790,14 @@ object RealtimeCloudRelay {
           put("childId", tid)
           put("id", tid)
         },
+        retain = (tid == targetId || tid == aliasId)
+      )
+    }
+    val cleanLockCode = DirectP2pSocketEngine.normalizePairingCode(lockAuthCode)
+    if (cleanLockCode.length >= 6) {
+      DirectP2pSocketEngine.publishTcpSocketPacket(
+        topic = "${DirectP2pSocketEngine.TOPIC_LOCK}/code_$cleanLockCode",
+        json = lockJson,
         retain = true
       )
     }
@@ -919,6 +934,29 @@ object RealtimeCloudRelay {
       }
       "CHILD_DELETE" -> {
         val deleteTargetId = if (rawId > 0L) rawId else id
+        val existingChild = childrenCache[deleteTargetId]
+        val newestKnownTs = getPersistedNewestTelemetryTs(deleteTargetId)
+        val acceptDelete = shouldAcceptChildDelete(
+          pktTs = pktTs,
+          now = now,
+          newestKnownTelemetryTs = newestKnownTs,
+          incomingPairingCode = msgCodeClean,
+          existingPairingCode = existingChild?.pairingCode.orEmpty()
+        )
+        if (!acceptDelete) {
+          // v3.3.37 Pro 3: Устаревший retained CHILD_DELETE (например, 5-дневной давности на HiveMQ)
+          // НИКОГДА не должен стирать живого ребёнка из кэша родителя! Затираем просроченный retained на брокере.
+          if (DirectP2pSocketEngine.currentRole != "CHILD" && deleteTargetId > 0L) {
+            DirectP2pSocketEngine.clearRetainedTopic("${DirectP2pSocketEngine.TOPIC_STATE}/$deleteTargetId")
+          }
+          com.example.util.DeviceControlDebugger.logEvent(
+            "СТАРЫЙ_CHILD_DELETE_ОТБРОШЕН",
+            "Отброшен просроченный CHILD_DELETE для ребёнка #$deleteTargetId (ts=$pktTs) — профиль сохранён",
+            "INTERCEPTED",
+            "P2P"
+          )
+          return
+        }
         childrenCache.remove(deleteTargetId)
         authorizedChildIds.remove(deleteTargetId)
         authoritativeLockState.remove(deleteTargetId)
@@ -1004,11 +1042,13 @@ object RealtimeCloudRelay {
               "SUCCESS",
               "P2P"
             )
-            // Как только родитель видит возвращение ребёнка в сеть — автоматически ре-синкаем полный пакет политик и замка!
+            // Как только родитель видит возвращение ребёнка в сеть — автоматически ре-синкаем полный пакет политик,
+            // а если в очереди ждёт удалённое обновление APK — мгновенно отправляем его ребёнку!
             if (DirectP2pSocketEngine.currentRole != "CHILD") {
               kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
                 try {
                   publishAuthoritativeParentPolicy(resolvedTargetId)
+                  dispatchPendingRemoteUpdateIfQueued(resolvedTargetId, cleanChildVer = pongVer)
                 } catch (_: Exception) {}
               }
             }
@@ -2240,17 +2280,66 @@ object RealtimeCloudRelay {
     lastScreenPublishByChild.remove(childId)
     DirectP2pSocketEngine.clearDirectFrameForChild(childId)
     _liveChildrenFlow.value = childrenCache.values.sortedBy { it.id }
+    val cachedCode = getCachedChild(childId)?.pairingCode.orEmpty()
     val json = JSONObject().apply {
       put("type", "CHILD_DELETE")
       put("id", childId)
       put("childId", childId)
+      if (cachedCode.isNotBlank()) put("pairingCode", cachedCode)
       put("ts", System.currentTimeMillis())
     }
+    // v3.3.37 Pro 3: НИКОГДА не ставим retain = true на CHILD_DELETE, чтобы старый пакет удаления
+    // через дни не стирал заново привязанного ребёнка при каждом переподключении к брокеру!
+    DirectP2pSocketEngine.clearRetainedTopic("${DirectP2pSocketEngine.TOPIC_STATE}/$childId")
     DirectP2pSocketEngine.publishTcpSocketPacket(
       topic = "${DirectP2pSocketEngine.TOPIC_STATE}/$childId",
       json = json,
-      retain = true
+      retain = false
     )
+  }
+
+  private val pendingRemoteUpdateByChild = ConcurrentHashMap<Long, Pair<String, String>>()
+
+  internal fun shouldAcceptChildDelete(
+    pktTs: Long,
+    now: Long = System.currentTimeMillis(),
+    newestKnownTelemetryTs: Long = 0L,
+    incomingPairingCode: String = "",
+    existingPairingCode: String = "",
+    maxAgeMs: Long = 300_000L
+  ): Boolean {
+    if (pktTs <= 0L) return false
+    if (kotlin.math.abs(now - pktTs) > maxAgeMs) return false
+    if (newestKnownTelemetryTs > 0L && pktTs < newestKnownTelemetryTs) return false
+    val cleanExisting = DirectP2pSocketEngine.normalizePairingCode(existingPairingCode)
+    val cleanIncoming = DirectP2pSocketEngine.normalizePairingCode(incomingPairingCode)
+    if (cleanExisting.length >= 6 && cleanIncoming.length >= 6 && cleanIncoming != cleanExisting) {
+      return false
+    }
+    return true
+  }
+
+  fun queuePendingRemoteUpdate(childId: Long, targetVersion: String, downloadUrl: String) {
+    val tid = resolveCanonicalChildId(if (childId > 0L) childId else 1L)
+    if (downloadUrl.isBlank()) return
+    pendingRemoteUpdateByChild[tid] = Pair(targetVersion, downloadUrl)
+  }
+
+  internal fun getQueuedRemoteUpdate(childId: Long): Pair<String, String>? {
+    val tid = resolveCanonicalChildId(if (childId > 0L) childId else 1L)
+    return pendingRemoteUpdateByChild[tid]
+  }
+
+  private suspend fun dispatchPendingRemoteUpdateIfQueued(childId: Long, cleanChildVer: String = "") {
+    val queued = pendingRemoteUpdateByChild[childId] ?: return
+    val (targetVer, url) = queued
+    if (cleanChildVer.isNotBlank() && targetVer.isNotBlank() &&
+      com.example.util.ApkUpdateInstaller.compareVersions(cleanChildVer, targetVer) >= 0
+    ) {
+      pendingRemoteUpdateByChild.remove(childId)
+      return
+    }
+    publishRemoteCommand(childId, "APP_UPDATE", "$targetVer|$url")
   }
 
   fun clearAllChildrenCache() {
@@ -2350,14 +2439,12 @@ object RealtimeCloudRelay {
     }
     // Никогда не retain для обычных команд (особенно LOUD_RING, LOCK, UNLOCK)!
     val shouldRetain = false
-    val targets = linkedSetOf(targetId).apply {
-      if (aliasId != null && aliasId > 0L && aliasId != targetId) {
-        add(aliasId)
-      }
-      if (commandType.isNotBlank() && childrenCache.size <= 1) {
-        add(1L)
-      }
-    }
+    val targets = DirectP2pSocketEngine.buildLegacyChildTargetIds(
+      targetId = targetId,
+      aliasId = aliasId,
+      pairingCode = cmdAuthCode,
+      knownChildCount = childrenCache.size
+    )
     for (tid in targets) {
       DirectP2pSocketEngine.publishTcpSocketPacket(
         topic = "${DirectP2pSocketEngine.TOPIC_CMD}/$tid",
@@ -2367,6 +2454,30 @@ object RealtimeCloudRelay {
         },
         retain = shouldRetain
       )
+    }
+    // v3.3.37 Pro 1/Pro 2: Дублируем команду в точный топик по 6-значному pairingCode (`cmd/code_<6цифр>`),
+    // а при PING/WAKE также отправляем PAIR_LOOKUP_REQ в `state/pair_req`, чтобы мгновенно разбудить
+    // телефоны ребёнка на старой версии 3.3.35 Pro: 95 независимо от их локального boundChildId!
+    val cleanCmdCode = DirectP2pSocketEngine.normalizePairingCode(cmdAuthCode)
+    if (cleanCmdCode.length >= 6) {
+      DirectP2pSocketEngine.publishTcpSocketPacket(
+        topic = "${DirectP2pSocketEngine.TOPIC_CMD}/code_$cleanCmdCode",
+        json = JSONObject(json.toString()).apply {
+          put("cmdId", uniqueCmdId)
+        },
+        retain = shouldRetain
+      )
+      if (commandType == "PING" || commandType == "SYNC" || payload == "WAKE") {
+        val lastLookup = lastPairLookupWakeMs[cleanCmdCode] ?: 0L
+        if (now - lastLookup >= 4_000L) {
+          lastPairLookupWakeMs[cleanCmdCode] = now
+          DirectP2pSocketEngine.requestPairingCodeDiscovery(cmdAuthCode)
+        }
+        DirectP2pSocketEngine.scanLocalWifiSubnetForChild(
+          knownChildId = targetId,
+          force = (payload != "1")
+        )
+      }
     }
     // Внимание: publishTcpSocketPacket уже сам отправляет пакет по прямому LAN-сокету (pushDirectLanPacket),
     // поэтому повторно pushDirectLanPacket здесь НЕ вызываем (иначе ребёнок получал дубль по LAN)!
@@ -2378,6 +2489,37 @@ object RealtimeCloudRelay {
         "SUCCESS",
         "P2P"
       )
+    }
+  }
+
+  private val lastPairLookupWakeMs = ConcurrentHashMap<String, Long>()
+  @Volatile private var lastBrokerWakeChildrenMs = 0L
+
+  /**
+   * v3.3.37 Pro 2: Как только телефон родителя подключился к публичному брокеру (EMQX / HiveMQ / Mosquitto),
+   * отправляем совместимый PAIR_LOOKUP_REQ (в state/pair_req) + PING (в cmd/1..5 + cmd/code_XXXXXX),
+   * чтобы сразу обнаружить и разбудить ребёнка на 3.3.35 Pro: 95 по Wi-Fi в другой сети.
+   */
+  fun wakeKnownChildrenOnBrokerConnected(brokerLabel: String) {
+    if (DirectP2pSocketEngine.currentRole == "CHILD") return
+    val now = System.currentTimeMillis()
+    if (now - lastBrokerWakeChildrenMs < 3_000L) return
+    lastBrokerWakeChildrenMs = now
+    kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+      try {
+        kotlinx.coroutines.delay(450L)
+        val snapshot = childrenCache.values.toList()
+        for (child in snapshot) {
+          val code = child.pairingCode.trim()
+          if (DirectP2pSocketEngine.normalizePairingCode(code).length >= 6) {
+            DirectP2pSocketEngine.requestPairingCodeDiscovery(code)
+            publishRemoteCommand(child.id, "PING", "WAKE")
+          }
+        }
+        snapshot.firstOrNull()?.let { firstChild ->
+          DirectP2pSocketEngine.scanLocalWifiSubnetForChild(knownChildId = firstChild.id, force = false)
+        }
+      } catch (_: Exception) {}
     }
   }
 
@@ -2781,11 +2923,28 @@ object RealtimeCloudRelay {
       }
       put("timestamp", now)
     }
-    DirectP2pSocketEngine.publishTcpSocketPacket(
-      topic = "${DirectP2pSocketEngine.TOPIC_DATA}/policy_$targetId",
-      json = policyJson,
-      retain = true
+    val policyAuthCode = policyJson.optString("pairingCode", "")
+    val policyTargets = DirectP2pSocketEngine.buildLegacyChildTargetIds(
+      targetId = targetId,
+      aliasId = idAliasMap[targetId],
+      pairingCode = policyAuthCode,
+      knownChildCount = childrenCache.size
     )
+    for (tid in policyTargets) {
+      DirectP2pSocketEngine.publishTcpSocketPacket(
+        topic = "${DirectP2pSocketEngine.TOPIC_DATA}/policy_$tid",
+        json = JSONObject(policyJson.toString()).apply { put("childId", tid) },
+        retain = (tid == targetId)
+      )
+    }
+    val cleanPolicyCode = DirectP2pSocketEngine.normalizePairingCode(policyAuthCode)
+    if (cleanPolicyCode.length >= 6) {
+      DirectP2pSocketEngine.publishTcpSocketPacket(
+        topic = "${DirectP2pSocketEngine.TOPIC_DATA}/policy_code_$cleanPolicyCode",
+        json = policyJson,
+        retain = true
+      )
+    }
     DirectP2pSocketEngine.pushDirectLanPacket(policyJson)
     DirectP2pSocketEngine.broadcastUdpJson(policyJson)
   }
@@ -2822,11 +2981,31 @@ object RealtimeCloudRelay {
       put("attention", msg.isAttentionSignal)
     }
     // Пункт 4 и 5: retain = false! Чаты и сигналы сирены НИКОГДА не должны висеть на брокере со вчерашнего дня!
-    DirectP2pSocketEngine.publishTcpSocketPacket(
-      topic = "${DirectP2pSocketEngine.TOPIC_DATA}/chat_$targetId",
-      json = json,
-      retain = false
-    )
+    val chatTargets = if (DirectP2pSocketEngine.currentRole != "CHILD") {
+      DirectP2pSocketEngine.buildLegacyChildTargetIds(
+        targetId = targetId,
+        aliasId = idAliasMap[targetId],
+        pairingCode = chatAuthCode,
+        knownChildCount = childrenCache.size
+      )
+    } else {
+      linkedSetOf(targetId)
+    }
+    for (tid in chatTargets) {
+      DirectP2pSocketEngine.publishTcpSocketPacket(
+        topic = "${DirectP2pSocketEngine.TOPIC_DATA}/chat_$tid",
+        json = JSONObject(json.toString()).apply { put("childId", tid) },
+        retain = false
+      )
+    }
+    val cleanChatCode = DirectP2pSocketEngine.normalizePairingCode(chatAuthCode)
+    if (cleanChatCode.length >= 6) {
+      DirectP2pSocketEngine.publishTcpSocketPacket(
+        topic = "${DirectP2pSocketEngine.TOPIC_DATA}/chat_code_$cleanChatCode",
+        json = json,
+        retain = false
+      )
+    }
     DirectP2pSocketEngine.pushDirectLanPacket(json)
     DirectP2pSocketEngine.broadcastUdpJson(json)
   }

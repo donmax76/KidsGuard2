@@ -81,7 +81,8 @@ data class PcActiveWindow(
   val title: String,
   val proc: String,
   val user: String = "",
-  val ts: Long = 0L
+  val ts: Long = 0L,
+  val isConsole: Boolean = true
 )
 
 data class PcActivityItem(
@@ -133,6 +134,10 @@ data class PcConnectionState(
   val fullLock: PcFullLockState = PcFullLockState(),
   val entries: List<PcEntry> = defaultPcEntries(),
   val activeWindows: List<PcActiveWindow> = emptyList(),
+  /** Имя пользователя активного консольного сеанса Windows (v6.0+). */
+  val activeConsoleUser: String = "",
+  /** Непусто, если на ПК отвечает только фоновый (неактивный) агент, а в активном сеансе агента нет. */
+  val backgroundOnlyAgentUser: String = "",
   /** Все локальные учётные записи Windows (для переключения в «Полной блокировке ПК»). */
   val windowsUsers: List<String> = emptyList(),
   val activityDate: String = "",
@@ -141,6 +146,7 @@ data class PcConnectionState(
   val hourlyUsageMinutes: List<Int> = List(24) { 0 },
   val offlineHistory: List<PcOfflineHistoryItem> = emptyList(),
   val screenBase64: String = "",
+  val screenUser: String = "",
   val screenTimestampMs: Long = 0L,
   // Время ПОЛУЧЕНИЯ кадра на телефоне (часы телефона). Часы ПК могут быть сдвинуты
   // на час/пояс — для подписи «кадр получен в …» используем именно это значение.
@@ -162,6 +168,8 @@ data class PcConnectionState(
   val authErrorMessage: String? = null,
   /** Имена правил (lowercase), для которых команда ещё ждёт подтверждения от ПК. */
   val pendingEntryNames: Set<String> = emptySet(),
+  /** Обратный отсчёт (сек) при 10-секундном перезапуске входа Windows для активации агента v5.8. */
+  val sessionRestartCountdownSec: Int = 0,
   val statusMessage: String? = null
 )
 
@@ -589,18 +597,19 @@ object PcBlockerClient {
     action: String,
     data: JSONObject,
     singleChannelOnly: Boolean = (action == "/api/toggle"),
-    preferSingleChannelP2p: Boolean = true
+    preferSingleChannelP2p: Boolean = true,
+    cmdId: String = ""
   ) {
     loadPersistedPcIdentity()
     if (_state.value.isLanHttpAuthenticated) {
       scope.launch(Dispatchers.IO) {
         val lanOk = postLanAction(action, data)
         if (!lanOk) {
-          sendP2pCommand(action, data, singleChannelOnly = singleChannelOnly || preferSingleChannelP2p)
+          sendP2pCommand(action, data, singleChannelOnly = singleChannelOnly || preferSingleChannelP2p, cmdId = cmdId)
         }
       }
     } else {
-      sendP2pCommand(action, data, singleChannelOnly = singleChannelOnly || preferSingleChannelP2p)
+      sendP2pCommand(action, data, singleChannelOnly = singleChannelOnly || preferSingleChannelP2p, cmdId = cmdId)
     }
   }
 
@@ -616,7 +625,9 @@ object PcBlockerClient {
     val key = "$action:$entryLower"
     val isToggle = action == "/api/toggle"
     val maxRetries = if (isToggle) 2 else 3
-    val retryDelayMs = 6_000L
+    val retryDelayMs = 4_500L
+    val nowMs = System.currentTimeMillis()
+    val stableCmdId = "${action.removePrefix("/api/")}_${entryLower.take(24)}_$nowMs"
     val mutation = PendingEntryMutation(
       key = key,
       entryNameLower = entryLower,
@@ -628,18 +639,18 @@ object PcBlockerClient {
       singleChannelOnly = isToggle,
       maxRetries = maxRetries,
       retryDelayMs = retryDelayMs,
-      createdAtMs = System.currentTimeMillis()
+      createdAtMs = nowMs
     )
     pendingMutations[key] = mutation
     _state.value = _state.value.copy(pendingEntryNames = currentPendingEntryNames())
-    dispatchCommand(action, data, singleChannelOnly = isToggle, preferSingleChannelP2p = true)
+    // Первая попытка идёт строго по подтверждённому ПК-брокеру (VPS / EMQX / HiveMQ, никогда не в Mosquitto).
+    dispatchCommand(action, data, singleChannelOnly = isToggle, preferSingleChannelP2p = true, cmdId = stableCmdId)
     scope.launch {
       var attempts = 0
       while (isActive) {
         delay(retryDelayMs)
         val activeMut = pendingMutations[key]
         if (activeMut == null || activeMut.createdAtMs != mutation.createdAtMs) return@launch
-        // Дополнительная страховка: если текущее состояние уже совпало с ожидаемым — останавливаемся!
         val currentEntry = _state.value.entries.firstOrNull { it.name.trim().lowercase() == entryLower }
         if (optimisticExpiryMs[entryLower]?.let { System.currentTimeMillis() >= it } != false &&
           isMutationConfirmedByEntry(expectedEnabled, expectedLimit, expectDeleted, currentEntry)
@@ -654,12 +665,14 @@ object PcBlockerClient {
           _state.value = _state.value.copy(pendingEntryNames = currentPendingEntryNames())
           return@launch
         }
-        // Повторяем только если ПК реально не подтвердил изменение (для toggle — строго 1 канал!).
+        // Если подтверждения не было — на повторе рассылаем по всем ПК-совместимым брокерам (EMQX + HiveMQ + VPS)
+        // с тем же cmd_id (ПК v5.9 дедуплицирует по cmd_id, а старый ПК v5.4–5.8 получит команду, если первый брокер отвалился).
         dispatchCommand(
           action = action,
           data = data,
-          singleChannelOnly = isToggle,
-          preferSingleChannelP2p = isToggle
+          singleChannelOnly = false,
+          preferSingleChannelP2p = false,
+          cmdId = stableCmdId
         )
       }
     }
@@ -714,6 +727,8 @@ object PcBlockerClient {
       fullLock = PcFullLockState(),
       entries = emptyList(),
       activeWindows = emptyList(),
+      activeConsoleUser = "",
+      backgroundOnlyAgentUser = "",
       windowsUsers = emptyList(),
       activityDate = "",
       activityByUser = emptyList(),
@@ -721,6 +736,7 @@ object PcBlockerClient {
       hourlyUsageMinutes = List(24) { 0 },
       offlineHistory = emptyList(),
       screenBase64 = "",
+      screenUser = "",
       screenTimestampMs = 0L,
       screenReceivedAtMs = 0L,
       lastSyncMs = 0L,
@@ -946,6 +962,34 @@ object PcBlockerClient {
   @Volatile
   private var lastP2pScreenFallbackReqMs: Long = 0L
 
+  @Volatile
+  internal var lastConfirmedPcBrokerLabel: String = ""
+
+  @Volatile
+  private var lastBrokerReconnectSyncMs: Long = 0L
+
+  /**
+   * v3.3.37 Pro 1: Как только рабочий ПК-совместимый WAN-брокер (EMQX / HiveMQ / VPS) подключился
+   * на телефоне родителя, немедленно перезапрашиваем /api/sync и (если открыт экран ПК) поток экрана.
+   */
+  fun onWanBrokerConnected(brokerLabel: String) {
+    if (DirectP2pSocketEngine.currentRole == "CHILD") return
+    val now = System.currentTimeMillis()
+    if (now - lastBrokerReconnectSyncMs < 1_500L) return
+    lastBrokerReconnectSyncMs = now
+    scope.launch(Dispatchers.IO) {
+      delay(350L)
+      loadPersistedPcIdentity()
+      sendP2pCommand("/api/sync", JSONObject())
+      if (streamRequested) {
+        sendP2pCommand("/api/stream_start", streamParamsJson(streamFps, streamQuality).apply {
+          put("duration", 25)
+        })
+        sendP2pCommand("/api/screen", JSONObject())
+      }
+    }
+  }
+
   /**
    * Pro.97: Проверяет свежесть пакета PC_SCREEN с учётом расхождения часов Windows ↔ Android.
    * Отсекает старые retained-скриншоты выключенного ПК, но не выкидывает свежие кадры
@@ -961,8 +1005,31 @@ object PcBlockerClient {
     if (pktTsMs <= 0L) return pcRecentlyContacted
     val adjustedAgeMs = kotlin.math.abs((nowMs + clockOffsetMs) - pktTsMs)
     if (adjustedAgeMs <= maxAgeMs) return true
-    if (pcRecentlyContacted && kotlin.math.abs(nowMs - pktTsMs) <= 300_000L) return true
+    if (pcRecentlyContacted && kotlin.math.abs(nowMs - pktTsMs) <= 180_000L) return true
     return false
+  }
+
+  /**
+   * v3.3.37 Pro 2: Жёсткий фильтр кадров PC_SCREEN.
+   * Никогда не показывает многодневный старый скриншот другой неактивной учётки Windows
+   * (например DONMAX_ с console=false), если в активном сеансе агента нет.
+   */
+  internal fun shouldAcceptPcScreenFrame(
+    pktTsMs: Long,
+    nowMs: Long,
+    clockOffsetMs: Long,
+    pcRecentlyContacted: Boolean,
+    hasActiveConsoleAgent: Boolean,
+    maxAgeMs: Long = 180_000L
+  ): Boolean {
+    if (!hasActiveConsoleAgent) return false
+    return isPcPacketFresh(
+      pktTsMs = pktTsMs,
+      nowMs = nowMs,
+      clockOffsetMs = clockOffsetMs,
+      pcRecentlyContacted = pcRecentlyContacted,
+      maxAgeMs = maxAgeMs
+    )
   }
 
   /**
@@ -979,7 +1046,7 @@ object PcBlockerClient {
     return isLanAuth && lanJobActive && lastLanFrameMs > 0L && (nowMs - lastLanFrameMs) < 5_000L
   }
 
-  fun ingestP2pStateJson(msg: JSONObject, topic: String = "") {
+  fun ingestP2pStateJson(msg: JSONObject, topic: String = "", sourceBrokerLabel: String = "") {
     // Телефону ребёнка пакеты о ПК не нужны: не тратим его батарею и не пишем чужую историю.
     if (DirectP2pSocketEngine.currentRole == "CHILD") return
     loadPersistedPcIdentity()
@@ -1011,6 +1078,9 @@ object PcBlockerClient {
     }
     if (isLiveNow) {
       markPcContact()
+      if (sourceBrokerLabel.isNotBlank() && DirectP2pSocketEngine.isPcCompatibleBrokerLabel(sourceBrokerLabel)) {
+        lastConfirmedPcBrokerLabel = sourceBrokerLabel
+      }
     }
     learnPcIdentity(msgCode, msgPcId)
     try {
@@ -1040,20 +1110,28 @@ object PcBlockerClient {
         parsed
       }
       val statusErr = msg.optString("auth_error", "").trim()
+      val nextAuthErr = resolveAuthErrorMessage(statusErr, _state.value.authErrorMessage)
       _state.value = if (statusErr.isNotBlank()) {
         clearAllPendingMutationsOnAuthError()
         finalState.copy(
-          authErrorMessage = statusErr,
+          authErrorMessage = nextAuthErr,
           pendingEntryNames = emptySet(),
           statusMessage = statusErr
         )
       } else {
-        finalState.copy(authErrorMessage = null)
+        finalState.copy(authErrorMessage = nextAuthErr)
       }
     } catch (_: Exception) {}
   }
 
-  fun ingestP2pScreenJson(msg: JSONObject) {
+  internal fun resolveAuthErrorMessage(incomingAuthError: String, currentAuthError: String?): String? {
+    val clean = incomingAuthError.trim()
+    // v3.3.37 Pro 4: НЕ закрываем диалог ввода пароля ПК очередным heartbeat-пакетом PC_STATE каждые 4 с!
+    // Окно закрывается только когда родитель нажал «Сохранить» или «Закрыть».
+    return if (clean.isNotBlank()) clean else currentAuthError
+  }
+
+  fun ingestP2pScreenJson(msg: JSONObject, sourceBrokerLabel: String = "") {
     if (DirectP2pSocketEngine.currentRole == "CHILD") return
     loadPersistedPcIdentity()
     val msgCode = msg.optString("pairing_code", "").trim()
@@ -1061,22 +1139,40 @@ object PcBlockerClient {
     if (!matchesConfiguredPc(msgCode, msgPcId)) return
     val pktTs = extractPcPacketTimestampMs(msg)
     val now = System.currentTimeMillis()
-    val pcRecentlyContacted = lastPcContactMs > 0L && (now - lastPcContactMs) <= 35_000L
-    if (!isPcPacketFresh(pktTs, now, pcClockOffsetMs, pcRecentlyContacted, maxAgeMs = 120_000L)) {
+    val pcRecentlyContacted = lastPcContactMs > 0L && (now - lastPcContactMs) <= 45_000L
+    val hasActiveConsoleAgent = _state.value.backgroundOnlyAgentUser.isBlank()
+    val acceptFrame = shouldAcceptPcScreenFrame(
+      pktTsMs = pktTs,
+      nowMs = now,
+      clockOffsetMs = pcClockOffsetMs,
+      pcRecentlyContacted = pcRecentlyContacted,
+      hasActiveConsoleAgent = hasActiveConsoleAgent,
+      maxAgeMs = 180_000L
+    )
+    val b64 = msg.optString("screen_b64", "")
+    if (!acceptFrame) {
       return
     }
     markPcContact()
+    if (sourceBrokerLabel.isNotBlank() && DirectP2pSocketEngine.isPcCompatibleBrokerLabel(sourceBrokerLabel)) {
+      lastConfirmedPcBrokerLabel = sourceBrokerLabel
+    }
     learnPcIdentity(msgCode, msgPcId)
-    val b64 = msg.optString("screen_b64", "")
+    val frameUser = msg.optString("screen_user", "").trim().ifBlank { _state.value.activeConsoleUser }
     if (b64.isNotBlank()) {
       _state.value = _state.value.copy(
         pairingCode = configuredCode,
         screenBase64 = b64,
+        screenUser = frameUser,
         screenTimestampMs = if (pktTs > 0L) pktTs else now,
         screenReceivedAtMs = now,
         isOnline = true,
         transportLabel = computePcTransportLabel(),
-        statusMessage = "Живой кадр монитора ПК получен"
+        statusMessage = if (frameUser.isNotBlank()) {
+          "Живой кадр монитора ПК ($frameUser) получен"
+        } else {
+          "Живой кадр монитора ПК получен"
+        }
       )
     }
   }
@@ -1222,7 +1318,7 @@ object PcBlockerClient {
   private fun acceptFrameTimestamp(ts: Long): Boolean {
     val now = System.currentTimeMillis()
     if (ts <= lastAcceptedFrameTs) {
-      if (now - lastFrameArrivalMs < 5_000L) return false
+      if (now - lastFrameArrivalMs < 2_500L) return false
       lastAcceptedFrameTs = 0L
     }
     lastAcceptedFrameTs = ts
@@ -1240,6 +1336,13 @@ object PcBlockerClient {
     val cleanFps = fps.coerceIn(1, 10)
     if (streamRequested && streamFps == cleanFps && streamQuality == quality) {
       if (streamMjpegJob?.isActive != true) startLanMjpegIfPossible()
+      val now = System.currentTimeMillis()
+      if (lastFrameArrivalMs == 0L || (now - lastFrameArrivalMs) > 4_000L) {
+        sendP2pCommand("/api/stream_start", streamParamsJson(cleanFps, quality).apply {
+          put("duration", 25)
+        })
+        sendP2pCommand("/api/screen", JSONObject())
+      }
       return
     }
     performStop()
@@ -1811,7 +1914,12 @@ object PcBlockerClient {
     false
   }
 
-  private fun sendP2pCommand(action: String, data: JSONObject, singleChannelOnly: Boolean = false) {
+  private fun sendP2pCommand(
+    action: String,
+    data: JSONObject,
+    singleChannelOnly: Boolean = false,
+    cmdId: String = ""
+  ) {
     // Просмотр (синхронизация/снимок/поток) должен работать сразу, даже пока ПК ещё
     // не опознан. Изменение правил разрешаем также если уже был живой контакт с ПК (совместимо с v5.4 без pc_id).
     val isReadOnly = action == "/api/sync" || action == "/api/screen" ||
@@ -1826,28 +1934,33 @@ object PcBlockerClient {
       return
     }
     val code = configuredCode.trim().ifBlank { "101-701" }
+    val nowMs = System.currentTimeMillis()
+    val effectiveCmdId = cmdId.ifBlank { "${action.removePrefix("/api/")}_$nowMs" }
     val pkt = JSONObject().apply {
       put("type", "PC_CMD")
       put("pairing_code", code)
       put("action", action)
+      put("cmd_id", effectiveCmdId)
       if (pcPassword.isNotBlank()) {
         put("password", pcPassword)
       }
       put("data", data)
-      put("ts", System.currentTimeMillis())
+      put("ts", nowMs)
     }
     if (singleChannelOnly || !isReadOnly) {
-      // Pro.96: Для изменения правил шлём СТРОГО в ОДИН подтверждённый топик (не дублируем v33 + v34).
-      // Для /api/toggle дополнительно используем строго 1 активный сокет — на ПК v5.4–v5.8 ноль двойных переключений!
+      // v3.3.37 Pro 1: Шлём в подтверждённый топик и строго по ПК-совместимому брокеру
+      // (VPS / EMQX / HiveMQ — НИКОГДА в test.mosquitto.org!).
       val targetTopic = resolveSinglePcCmdTopic(code)
       if (singleChannelOnly) {
         DirectP2pSocketEngine.publishSingleChannelPacket(
           topic = targetTopic,
           json = pkt,
-          retain = false
+          retain = false,
+          preferredBrokerLabel = lastConfirmedPcBrokerLabel,
+          pcCompatibleOnly = true
         )
       } else {
-        DirectP2pSocketEngine.publishTcpSocketPacket(
+        DirectP2pSocketEngine.publishPcCompatiblePacket(
           topic = targetTopic,
           json = pkt,
           retain = false
@@ -1855,12 +1968,12 @@ object PcBlockerClient {
       }
       return
     }
-    DirectP2pSocketEngine.publishTcpSocketPacket(
+    DirectP2pSocketEngine.publishPcCompatiblePacket(
       topic = "${DirectP2pSocketEngine.TOPIC_ROOT}/pc_cmd/$code",
       json = pkt,
       retain = false
     )
-    DirectP2pSocketEngine.publishTcpSocketPacket(
+    DirectP2pSocketEngine.publishPcCompatiblePacket(
       topic = "${DirectP2pSocketEngine.TOPIC_ROOT_LEGACY_PC}/pc_cmd/$code",
       json = pkt,
       retain = false
@@ -2299,6 +2412,38 @@ object PcBlockerClient {
     }
   }
 
+  /**
+   * v3.3.37 Pro 3: Безопасный 10-секундный перезапуск пользовательского входа Windows для ПК на старой v5.8.
+   * Кратковременно отключает сеанс на 10 секунд, затем гарантированно (в finally) снимает блокировку,
+   * чтобы пользователь вошёл в Windows заново и сработал автозапуск HKLM\Run агента экрана.
+   */
+  fun restartWindowsSessionForLegacyAgent(seconds: Int = 10) {
+    if (_state.value.sessionRestartCountdownSec > 0) return
+    val sec = seconds.coerceIn(5, 20)
+    val acct = _state.value.fullLock.childAccount
+    scope.launch(Dispatchers.IO) {
+      try {
+        toggleFullPcLock(true, acct)
+        for (left in sec downTo 1) {
+          _state.value = _state.value.copy(
+            sessionRestartCountdownSec = left,
+            statusMessage = "Перезапуск входа Windows для активации агента: разблокировка через $left с…"
+          )
+          delay(1_000L)
+        }
+      } finally {
+        toggleFullPcLock(false, acct)
+        _state.value = _state.value.copy(
+          sessionRestartCountdownSec = 0,
+          statusMessage = "Вход в Windows разблокирован — после повторного входа пользователя обновите кадр экрана"
+        )
+        delay(2_000L)
+        requestSync()
+        requestPcScreenshot()
+      }
+    }
+  }
+
   fun saveFullPcLockSchedule(childAccount: String, daily: Int, total: Int, from: String, to: String) {
     val cleanAcct = childAccount.trim()
     val curFl = _state.value.fullLock
@@ -2576,6 +2721,9 @@ object PcBlockerClient {
 
     val winArr = msg.optJSONArray("active_windows")
     val windows = mutableListOf<PcActiveWindow>()
+    var activeConsoleUserParsed = msg.optString("active_console_user", "").trim()
+    var sawAnyConsoleAgent = activeConsoleUserParsed.isNotBlank()
+    var firstBackgroundUser = ""
     if (winArr != null && (isPacketFromToday || markContact)) {
       for (i in 0 until winArr.length()) {
         val w = winArr.optJSONObject(i) ?: continue
@@ -2584,16 +2732,30 @@ object PcBlockerClient {
         val wProc = w.optString("proc", "").trim()
         // Отсекаем «призрачные» записи сессии 0 (SYSTEM / COMPUTERNAME$ с пустым окном).
         if (wUser.equals("SYSTEM", ignoreCase = true) || wUser.endsWith("$")) continue
+        val isConsoleWin = if (w.has("console")) w.optBoolean("console", false) else true
+        if (isConsoleWin) {
+          sawAnyConsoleAgent = true
+          if (activeConsoleUserParsed.isBlank() && wUser.isNotBlank()) {
+            activeConsoleUserParsed = wUser
+          }
+        } else if (firstBackgroundUser.isBlank() && wUser.isNotBlank()) {
+          firstBackgroundUser = wUser
+        }
         if (wTitle.isBlank() && wProc.isBlank()) continue
         windows.add(
           PcActiveWindow(
             title = wTitle,
             proc = wProc,
             user = wUser,
-            ts = (w.optDouble("ts", 0.0) * 1000).toLong()
+            ts = (w.optDouble("ts", 0.0) * 1000).toLong(),
+            isConsole = isConsoleWin
           )
         )
       }
+    }
+    val backgroundOnlyUser = if (!sawAnyConsoleAgent && firstBackgroundUser.isNotBlank()) firstBackgroundUser else ""
+    if (backgroundOnlyUser.isNotBlank()) {
+      _liveFrame.value = null
     }
 
     fun parseUsersActivityJson(usersObj: JSONObject?): List<PcActivityUser> {
@@ -2812,6 +2974,8 @@ object PcBlockerClient {
         current.entries
       },
       activeWindows = windows,
+      activeConsoleUser = activeConsoleUserParsed,
+      backgroundOnlyAgentUser = backgroundOnlyUser,
       windowsUsers = when {
         windowsUsers.isNotEmpty() -> windowsUsers
         current.windowsUsers.isNotEmpty() -> current.windowsUsers
@@ -2826,9 +2990,14 @@ object PcBlockerClient {
       activityByDate = mergedByDate,
       hourlyUsageMinutes = hourlyList,
       offlineHistory = offlineList,
-      screenBase64 = resolvedScrB64,
-      screenTimestampMs = resolvedScrTs,
-      screenReceivedAtMs = if (embeddedScrB64.isNotBlank()) System.currentTimeMillis() else current.screenReceivedAtMs,
+      screenBase64 = if (backgroundOnlyUser.isNotBlank()) "" else resolvedScrB64,
+      screenUser = if (backgroundOnlyUser.isNotBlank()) "" else activeConsoleUserParsed.ifBlank { current.screenUser },
+      screenTimestampMs = if (backgroundOnlyUser.isNotBlank()) 0L else resolvedScrTs,
+      screenReceivedAtMs = when {
+        backgroundOnlyUser.isNotBlank() -> 0L
+        embeddedScrB64.isNotBlank() -> System.currentTimeMillis()
+        else -> current.screenReceivedAtMs
+      },
       pcRecordingActive = recActive,
       pcRecordingPath = recPath.ifBlank { current.pcRecordingPath },
       pcRecordingSeconds = if (recActive) recSeconds else 0,

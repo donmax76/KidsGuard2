@@ -34,13 +34,16 @@ import secrets
 import select
 import shutil
 import socket
+import sqlite3
 import ssl
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
+import urllib.parse
 import atexit
 import zlib
 try:
@@ -61,8 +64,8 @@ except ImportError:
 IS_WIN = os.name == "nt"
 
 # Версия скрипта: по ней приложение/панель понимают, что на ПК действительно новый файл.
-SCRIPT_VERSION = "5.6"
-SCRIPT_BUILD = "2026-11-26"
+SCRIPT_VERSION = "5.9"
+SCRIPT_BUILD = "2026-12-09"
 if IS_WIN:
     import winreg
 
@@ -167,6 +170,7 @@ def normalize(entries):
         e.setdefault("domains", [])
         e.setdefault("programs", [])
         e.setdefault("ips", [])
+        e.setdefault("keywords", [])
         m = default_methods()
         m.update(e.get("methods") or {})
         e["methods"] = m
@@ -328,13 +332,97 @@ def parse_domains(text):
     return out
 
 
+PROGRAM_ALIASES = {
+    "chrome": "chrome.exe",
+    "google chrome": "chrome.exe",
+    "хром": "chrome.exe",
+    "гугл хром": "chrome.exe",
+    "edge": "msedge.exe",
+    "microsoft edge": "msedge.exe",
+    "эдж": "msedge.exe",
+    "yandex": "browser.exe",
+    "yandex browser": "browser.exe",
+    "яндекс": "browser.exe",
+    "яндекс браузер": "browser.exe",
+    "firefox": "firefox.exe",
+    "mozilla": "firefox.exe",
+    "mozilla firefox": "firefox.exe",
+    "файрфокс": "firefox.exe",
+    "opera": "opera.exe",
+    "opera gx": "opera.exe",
+    "опера": "opera.exe",
+    "brave": "brave.exe",
+    "vivaldi": "vivaldi.exe",
+    "discord": "discord.exe",
+    "дискорд": "discord.exe",
+    "steam": "steam.exe",
+    "стим": "steam.exe",
+    "telegram": "telegram.exe",
+    "телеграм": "telegram.exe",
+    "roblox": "robloxplayerbeta.exe",
+    "роблокс": "robloxplayerbeta.exe",
+    "minecraft": "javaw.exe",
+}
+
+BROWSER_TITLE_SUFFIXES = (
+    " - google chrome", " — google chrome",
+    " - microsoft edge", " — microsoft edge", " - microsoft​ edge",
+    " - яндекс браузер", " — яндекс браузер", " - yandex", " — yandex",
+    " - mozilla firefox", " — mozilla firefox",
+    " - opera", " — opera", " - opera gx", " — opera gx",
+    " - brave", " — brave", " - vivaldi", " — vivaldi",
+)
+
+GENERIC_BROWSER_KEYWORDS = {
+    "google chrome", "chrome", "microsoft edge", "edge",
+    "яндекс браузер", "yandex", "mozilla firefox", "firefox",
+    "opera", "opera gx", "brave", "vivaldi", "новая вкладка", "new tab",
+}
+
+
 def parse_programs(text):
     out = []
-    for line in text.splitlines():
-        p = line.strip().strip('"')
-        if p and p not in out:
+    seen_low = set()
+    for token in re.split(r"[\r\n,;]+", str(text or "")):
+        p = token.strip().strip('"').strip("'")
+        if not p:
+            continue
+        low = p.lower()
+        if low in PROGRAM_ALIASES:
+            p = PROGRAM_ALIASES[low]
+            low = p.lower()
+        elif "\\" not in p and "/" not in p and "." not in p:
+            p = p + ".exe"
+            low = p.lower()
+        if low not in seen_low:
+            seen_low.add(low)
             out.append(p)
     return out
+
+
+def parse_keywords(text):
+    out = []
+    seen = set()
+    for token in re.split(r"[\r\n,;]+", str(text or "")):
+        kw = re.sub(r"\s+", " ", token).strip().lower()
+        if len(kw) >= 3 and kw not in GENERIC_BROWSER_KEYWORDS and kw not in seen:
+            seen.add(kw)
+            out.append(kw)
+    return out
+
+
+def clean_tab_title_for_rule(title):
+    s = re.sub(r"\s+", " ", str(title or "")).strip()
+    s = re.sub(r"^[🌐🎬📺🎮]\s*", "", s).strip()
+    low = s.lower()
+    for suf in BROWSER_TITLE_SUFFIXES:
+        if low.endswith(suf):
+            s = s[:-len(suf)].strip()
+            low = s.lower()
+            break
+    # Убираем префикс числа уведомлений вида "(3) YouTube"
+    s = re.sub(r"^\(\d+\)\s*", "", s).strip()
+    return s
 
 
 def parse_ips(text):
@@ -511,14 +599,90 @@ def apply_firewall(entries):
 
 
 # ---------- способ 4: закрытие процессов ----------
-def kill_processes(names):
+def _win32_terminate_by_names(target_names):
+    """Запасной прямой Win32-метод завершения процессов (если taskkill не сработал)."""
+    if not IS_WIN or not target_names:
+        return 0
+    killed = 0
     try:
-        out = run_hidden(["tasklist", "/FO", "CSV", "/NH"]).stdout.decode("utf-8", "ignore")
-        running = {row[0].lower() for row in csv.reader(out.splitlines()) if row}
-        for n in names & running:
-            run_hidden(["taskkill", "/F", "/T", "/IM", n])
+        from ctypes import wintypes
+        k32 = ctypes.windll.kernel32
+        TH32CS_SNAPPROCESS = 0x00000002
+        PROCESS_TERMINATE = 0x0001
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_void_p),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        k32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+        k32.OpenProcess.restype = ctypes.c_void_p
+        snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if not snap or snap == ctypes.c_void_p(-1).value:
+            return 0
+        try:
+            pe = PROCESSENTRY32W()
+            pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            my_pid = os.getpid()
+            if k32.Process32FirstW(ctypes.c_void_p(snap), ctypes.byref(pe)):
+                while True:
+                    exe = str(pe.szExeFile or "").lower()
+                    pid = int(pe.th32ProcessID)
+                    if exe in target_names and pid > 4 and pid != my_pid:
+                        hp = k32.OpenProcess(PROCESS_TERMINATE, False, pid)
+                        if hp:
+                            try:
+                                if k32.TerminateProcess(ctypes.c_void_p(hp), 1):
+                                    killed += 1
+                            finally:
+                                k32.CloseHandle(ctypes.c_void_p(hp))
+                    if not k32.Process32NextW(ctypes.c_void_p(snap), ctypes.byref(pe)):
+                        break
+        finally:
+            k32.CloseHandle(ctypes.c_void_p(snap))
     except Exception:
         pass
+    return killed
+
+
+def kill_processes(names, force_direct=False):
+    if not names:
+        return
+    norm = set()
+    for raw in names:
+        base = os.path.basename(str(raw or "").replace("/", "\\")).strip().lower()
+        if base:
+            if "." not in base:
+                base += ".exe"
+            norm.add(base)
+    if not norm:
+        return
+    if not IS_WIN:
+        return
+    try:
+        targets = norm
+        if not force_direct:
+            running = running_names()
+            if running:
+                targets = norm & running
+        for n in targets:
+            run_hidden(["taskkill", "/F", "/T", "/IM", n])
+        if targets:
+            _win32_terminate_by_names(targets)
+    except Exception:
+        try:
+            _win32_terminate_by_names(norm)
+        except Exception:
+            pass
 
 
 # ====================== ЧЁТКОСТЬ (DPI) ======================
@@ -550,10 +714,18 @@ BRAND_BY_DOMAIN = {
     "tiktok.com": "tiktok", "telegram.org": "telegram", "t.me": "telegram",
     "hoyoverse.com": "genshin", "yuanshen.com": "genshin",
 }
-BRAND_DOMAINS = {  # для «📊 Активность»: угадать домены по заголовку окна
+BRAND_DOMAINS = {  # для «📊 Активность» и блокировки вкладок: угадать домены по заголовку окна
     "youtube": ["youtube.com", "youtu.be"], "instagram": ["instagram.com"],
-    "tiktok": ["tiktok.com"], "telegram": ["telegram.org", "t.me"],
+    "tiktok": ["tiktok.com"], "telegram": ["telegram.org", "t.me", "web.telegram.org"],
     "genshin": ["hoyoverse.com", "yuanshen.com"],
+    "вконтакте": ["vk.com"], "vk": ["vk.com"], "vk.com": ["vk.com"],
+    "twitch": ["twitch.tv"], "roblox": ["roblox.com"], "reddit": ["reddit.com"],
+    "rutube": ["rutube.ru"], "дзен": ["dzen.ru"], "dzen": ["dzen.ru"],
+    "кинопоиск": ["kinopoisk.ru"], "kinopoisk": ["kinopoisk.ru"],
+    "одноклассники": ["ok.ru"], "pinterest": ["pinterest.com"],
+    "netflix": ["netflix.com"], "discord": ["discord.com"],
+    "steam": ["steampowered.com", "steamcommunity.com"],
+    "chatgpt": ["chatgpt.com", "openai.com"],
 }
 BRAND_BY_NAME = {
     "youtube": "youtube", "instagram": "instagram", "tiktok": "tiktok",
@@ -1674,13 +1846,24 @@ def apply_all_for(entries, u, username):
 
 
 def entry_keywords(e):
-    """Слова, по которым узнаём сайт/игру в заголовке окна."""
-    kws = {e["name"].lower()}
-    for d in e["domains"]:
-        parts = d.split(".")
-        if len(parts) >= 2 and len(parts[-2]) >= 4:
+    """Слова, по которым узнаём заблокированный сайт/вкладку в заголовке окна браузера."""
+    kws = set()
+    for kw in (e.get("keywords") or []):
+        k = str(kw or "").strip().lower()
+        if len(k) >= 3 and k not in GENERIC_BROWSER_KEYWORDS:
+            kws.add(k)
+    if e.get("domains") or e.get("keywords"):
+        nm = str(e.get("name") or "").strip().lower()
+        if len(nm) >= 3 and nm not in GENERIC_BROWSER_KEYWORDS:
+            kws.add(nm)
+    for d in (e.get("domains") or []):
+        dl = str(d or "").strip().lower()
+        if len(dl) >= 4:
+            kws.add(dl)
+        parts = dl.split(".")
+        if len(parts) >= 2 and len(parts[-2]) >= 4 and parts[-2] not in GENERIC_BROWSER_KEYWORDS:
             kws.add(parts[-2])
-    return {k for k in kws if len(k) >= 3}
+    return {k for k in kws if len(k) >= 3 and k not in GENERIC_BROWSER_KEYWORDS}
 
 
 # ---------- агент (сеанс пользователя) ----------
@@ -1711,13 +1894,265 @@ def foreground_info():
         return "", ""
 
 
+TAB_CMD_FILE = os.path.join(PUB_DIR, "tab_cmd.json")
+
+
+def _send_ctrl_w():
+    """Отправляет Ctrl+W в активное окно через SendInput (надёжнее устаревшего keybd_event)."""
+    if not IS_WIN:
+        return
+    try:
+        from ctypes import wintypes
+
+        class KEYBDINPUT(ctypes.Structure):
+            _fields_ = [
+                ("wVk", wintypes.WORD),
+                ("wScan", wintypes.WORD),
+                ("dwFlags", wintypes.DWORD),
+                ("time", wintypes.DWORD),
+                ("dwExtraInfo", ctypes.c_void_p),
+            ]
+
+        class INPUT_UNION(ctypes.Union):
+            _fields_ = [("ki", KEYBDINPUT), ("pad", ctypes.c_byte * 32)]
+
+        class INPUT(ctypes.Structure):
+            _fields_ = [("type", wintypes.DWORD), ("union", INPUT_UNION)]
+
+        INPUT_KEYBOARD = 1
+        KEYEVENTF_KEYUP = 0x0002
+        VK_CONTROL = 0x11
+        VK_W = 0x57
+
+        events = [
+            (VK_CONTROL, 0),
+            (VK_W, 0),
+            (VK_W, KEYEVENTF_KEYUP),
+            (VK_CONTROL, KEYEVENTF_KEYUP),
+        ]
+        arr = (INPUT * len(events))()
+        for idx, (vk, flg) in enumerate(events):
+            arr[idx].type = INPUT_KEYBOARD
+            arr[idx].union.ki.wVk = vk
+            arr[idx].union.ki.wScan = 0
+            arr[idx].union.ki.dwFlags = flg
+            arr[idx].union.ki.time = 0
+            arr[idx].union.ki.dwExtraInfo = None
+        sent = ctypes.windll.user32.SendInput(len(events), ctypes.byref(arr), ctypes.sizeof(INPUT))
+        if sent == len(events):
+            return
+    except Exception:
+        pass
+    try:
+        k = ctypes.windll.user32.keybd_event
+        k(0x11, 0, 0, 0)
+        k(0x57, 0, 0, 0)
+        k(0x57, 0, 2, 0)
+        k(0x11, 0, 2, 0)
+    except Exception:
+        pass
+
+
 def close_tab():
     """Ctrl+W в активном окне браузера — закрывает текущую вкладку."""
-    k = ctypes.windll.user32.keybd_event
-    k(0x11, 0, 0, 0)
-    k(0x57, 0, 0, 0)
-    k(0x57, 0, 2, 0)
-    k(0x11, 0, 2, 0)
+    _send_ctrl_w()
+
+
+def _enum_visible_browser_windows():
+    """Возвращает список (hwnd, proc_lower, title) всех видимых окон браузеров."""
+    if not IS_WIN:
+        return []
+    out = []
+    try:
+        from ctypes import wintypes
+        u32, k32 = ctypes.windll.user32, ctypes.windll.kernel32
+        k32.OpenProcess.restype = ctypes.c_void_p
+        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _cb(hwnd, _lp):
+            try:
+                if not u32.IsWindowVisible(hwnd):
+                    return True
+                n = u32.GetWindowTextLengthW(hwnd)
+                if n <= 0:
+                    return True
+                buf = ctypes.create_unicode_buffer(n + 1)
+                u32.GetWindowTextW(hwnd, buf, n + 1)
+                title = buf.value.strip()
+                if not title:
+                    return True
+                pid = ctypes.c_ulong()
+                u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                hp = k32.OpenProcess(0x1000, False, pid.value)
+                proc = ""
+                if hp:
+                    size = ctypes.c_ulong(520)
+                    pb = ctypes.create_unicode_buffer(520)
+                    k32.QueryFullProcessImageNameW(ctypes.c_void_p(hp), 0, pb, ctypes.byref(size))
+                    proc = os.path.basename(pb.value).lower()
+                    k32.CloseHandle(ctypes.c_void_p(hp))
+                if proc in BROWSERS:
+                    out.append((hwnd, proc, title))
+            except Exception:
+                pass
+            return True
+
+        u32.EnumWindows(WNDENUMPROC(_cb), 0)
+    except Exception:
+        pass
+    return out
+
+
+def _focus_hwnd(hwnd):
+    """Аккуратно выводит окно браузера на передний план, чтобы Ctrl+W закрыл именно его вкладку."""
+    if not IS_WIN or not hwnd:
+        return False
+    try:
+        u32, k32 = ctypes.windll.user32, ctypes.windll.kernel32
+        fg = u32.GetForegroundWindow()
+        cur_tid = k32.GetCurrentThreadId()
+        fg_tid = u32.GetWindowThreadProcessId(fg, None) if fg else 0
+        tgt_tid = u32.GetWindowThreadProcessId(hwnd, None)
+        if u32.IsIconic(hwnd):
+            u32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        attached_fg = bool(fg_tid and fg_tid != cur_tid and u32.AttachThreadInput(cur_tid, fg_tid, True))
+        attached_tgt = bool(tgt_tid and tgt_tid != cur_tid and u32.AttachThreadInput(cur_tid, tgt_tid, True))
+        try:
+            u32.BringWindowToTop(hwnd)
+            u32.SetForegroundWindow(hwnd)
+        finally:
+            if attached_tgt:
+                u32.AttachThreadInput(cur_tid, tgt_tid, False)
+            if attached_fg:
+                u32.AttachThreadInput(cur_tid, fg_tid, False)
+        return True
+    except Exception:
+        return False
+
+
+def close_browser_tab_targeted(target_proc="", target_title="", target_keywords=None):
+    """Находит конкретное окно браузера (по процессу, заголовку или ключевым словам) и закрывает вкладку Ctrl+W."""
+    if not IS_WIN:
+        return False
+    want_proc = os.path.basename(str(target_proc or "").replace("/", "\\")).strip().lower()
+    want_title = clean_tab_title_for_rule(target_title).lower()
+    kws = [str(k or "").strip().lower() for k in (target_keywords or []) if len(str(k or "").strip()) >= 3]
+    wins = _enum_visible_browser_windows()
+    if not wins:
+        return False
+
+    chosen = None
+    # 1) Сначала ищем точное совпадение по заголовку или ключевым словам
+    for hwnd, proc, title in wins:
+        if want_proc and want_proc in BROWSERS and proc != want_proc:
+            continue
+        tlow = title.lower()
+        tclean = clean_tab_title_for_rule(title).lower()
+        if want_title and (want_title in tlow or want_title in tclean or (len(tclean) >= 5 and tclean in want_title)):
+            chosen = hwnd
+            break
+        if kws and any(k in tlow for k in kws):
+            chosen = hwnd
+            break
+    # 2) Если искали конкретное окно без kws — берём первое окно этого браузера (или активное)
+    if chosen is None and not kws:
+        for hwnd, proc, _title in wins:
+            if not want_proc or proc == want_proc:
+                chosen = hwnd
+                break
+    if chosen is None:
+        return False
+    _focus_hwnd(chosen)
+    time.sleep(0.08)
+    _send_ctrl_w()
+    return True
+
+
+def queue_tab_close(proc="", title="", keywords=None):
+    """Ставит разовую команду закрытия вкладки для пользовательского агента (выполняется за <0.5 сек)."""
+    try:
+        os.makedirs(PUB_DIR, exist_ok=True)
+        payload = {
+            "id": secrets.token_hex(6),
+            "proc": str(proc or "").strip().lower(),
+            "title": str(title or "").strip(),
+            "keywords": [str(k).strip().lower() for k in (keywords or []) if str(k).strip()],
+            "ts": time.time(),
+        }
+        tmp = TAB_CMD_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+        os.replace(tmp, TAB_CMD_FILE)
+        return True
+    except Exception:
+        return False
+
+
+def guess_domains_for_tab(title, extra_domain=""):
+    """Определяет реальные домены для вкладки: из явного домена, текста заголовка, истории браузера или бренд-карты."""
+    found = []
+    if extra_domain:
+        found.extend(parse_domains(extra_domain))
+    raw = str(title or "").strip()
+    clean = clean_tab_title_for_rule(raw)
+    low = clean.lower()
+
+    # 1) Если строка формата "🌐 domain.com — Заголовок" или просто содержит домен
+    m_dom = re.findall(r"\b([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.(?:com|ru|org|net|io|tv|me|gg|ua|by|kz|su|pro|app|dev|xyz|info|biz|co|uk|de|fr|jp|ai|live|online|site|store|club|cc|to))\b", raw.lower())
+    for d in m_dom:
+        if d not in found:
+            found.append(d)
+
+    # 2) Ищем реальный домен в сегодняшней истории браузеров (Chrome/Edge/Yandex/Opera/Firefox)
+    try:
+        today_act = load_activity(datetime.date.today().isoformat())
+        for _user, udata in (today_act or {}).items():
+            for s in (udata.get("sites") or []):
+                sdom = str(s.get("domain") or "").strip().lower()
+                stitle = str(s.get("title") or "").strip().lower()
+                if not sdom:
+                    continue
+                if (stitle and len(low) >= 4 and (low in stitle or stitle in low)) or (sdom in raw.lower()):
+                    if sdom not in found:
+                        found.append(sdom)
+    except Exception:
+        pass
+
+    # 3) Бренд-словарь (YouTube, VK, Rutube, Roblox, Twitch, Telegram и т.д.)
+    for kw, doms in BRAND_DOMAINS.items():
+        if kw in low:
+            for d in doms:
+                if d not in found:
+                    found.append(d)
+    return found
+
+
+def _sync_immediate_enforcement(cfg, close_proc="", close_title="", close_kws=None):
+    """Мгновенно применяет блокировки программ и вкладок сразу после команды родителя (не дожидаясь тика)."""
+    try:
+        normalize(cfg["entries"])
+        u = PANEL_ST.get("u") or load_usage()
+        acct = cfg.get("child_account", "") or detect_active_username(cfg)
+        eff = effective_for(cfg["entries"], u, acct)
+        fl_now = full_blocked(cfg, u)
+        progs = sorted({
+            os.path.basename(p.replace("/", "\\")).lower()
+            for e in eff if e["enabled"] and e["methods"].get("kill")
+            for p in e["programs"] if str(p).strip()
+        })
+        kws = sorted({
+            k for e in eff if e["enabled"] and (e["domains"] or e.get("keywords"))
+            and e["limit"].get("close_tab", True)
+            for k in entry_keywords(e)
+        })
+        _write_blocked_flag(fl_now, kws, progs)
+        if progs:
+            threading.Thread(target=kill_processes, args=(progs, True), daemon=True).start()
+        if close_proc or close_title or close_kws:
+            queue_tab_close(proc=close_proc, title=close_title, keywords=close_kws)
+        threading.Thread(target=apply_all_for, args=(cfg["entries"], u, acct), daemon=True).start()
+    except Exception as ex:
+        log_error(f"immediate_enforce: {ex}")
 
 
 def single_instance(name):
@@ -1913,18 +2348,27 @@ def detect_active_username(cfg=None):
     return ""
 
 
-def _write_blocked_flag(full_locked, kws=None):
+def _write_blocked_flag(full_locked, kws=None, progs=None):
     try:
         os.makedirs(PUB_DIR, exist_ok=True)
         bpath = os.path.join(PUB_DIR, "blocked.json")
-        if kws is None:
+        prev = {}
+        if kws is None or progs is None:
             try:
                 with open(bpath, "r", encoding="utf-8") as f:
-                    kws = json.load(f).get("keywords", [])
+                    prev = json.load(f) or {}
             except Exception:
-                kws = []
+                prev = {}
+        if kws is None:
+            kws = prev.get("keywords", [])
+        if progs is None:
+            progs = prev.get("programs", [])
         with open(bpath + ".tmp", "w", encoding="utf-8") as f:
-            json.dump({"keywords": kws, "full_locked": bool(full_locked)}, f)
+            json.dump({
+                "keywords": list(kws),
+                "programs": list(progs),
+                "full_locked": bool(full_locked)
+            }, f, ensure_ascii=False)
         os.replace(bpath + ".tmp", bpath)
     except Exception:
         pass
@@ -2040,17 +2484,180 @@ def load_activity_history():
     return {}
 
 
-def save_activity_history_day(day_iso, user, proc_sec, title_sec, proc_started=None, title_started=None):
+def _chromium_history_paths():
+    """Возвращает список файлов History основных Chromium-браузеров текущего пользователя Windows."""
+    if not IS_WIN:
+        return []
+    local = os.environ.get("LOCALAPPDATA") or ""
+    roam = os.environ.get("APPDATA") or ""
+    candidates = [
+        os.path.join(local, "Google", "Chrome", "User Data"),
+        os.path.join(local, "Microsoft", "Edge", "User Data"),
+        os.path.join(local, "Yandex", "YandexBrowser", "User Data"),
+        os.path.join(local, "BraveSoftware", "Brave-Browser", "User Data"),
+        os.path.join(local, "Vivaldi", "User Data"),
+        os.path.join(roam, "Opera Software", "Opera Stable"),
+        os.path.join(roam, "Opera Software", "Opera GX Stable"),
+    ]
+    paths = []
+    for base in candidates:
+        if not base or not os.path.isdir(base):
+            continue
+        direct = os.path.join(base, "History")
+        if os.path.isfile(direct):
+            paths.append(direct)
+        try:
+            for sub in os.listdir(base):
+                if sub == "Default" or sub.startswith("Profile "):
+                    hp = os.path.join(base, sub, "History")
+                    if os.path.isfile(hp):
+                        paths.append(hp)
+        except Exception:
+            pass
+    return paths
+
+
+def _firefox_history_paths():
+    if not IS_WIN:
+        return []
+    roam = os.environ.get("APPDATA") or ""
+    prof_root = os.path.join(roam, "Mozilla", "Firefox", "Profiles")
+    if not os.path.isdir(prof_root):
+        return []
+    paths = []
+    try:
+        for sub in os.listdir(prof_root):
+            p = os.path.join(prof_root, sub, "places.sqlite")
+            if os.path.isfile(p):
+                paths.append(p)
+    except Exception:
+        pass
+    return paths
+
+
+def collect_browser_sites_for_day(day_iso, max_sites=40):
+    """Безопасно считывает посещённые сегодня сайты (домен, заголовок, число визитов, время)
+    из локальной истории браузеров текущего Windows-пользователя через временную копию БД."""
+    if not IS_WIN:
+        return []
+    try:
+        d_obj = datetime.date.fromisoformat(day_iso)
+    except Exception:
+        d_obj = datetime.date.today()
+    day_start_unix = time.mktime(datetime.datetime(d_obj.year, d_obj.month, d_obj.day, 0, 0, 0).timetuple())
+    day_end_unix = day_start_unix + 86400.0
+    # Chrome/Edge epoch: microseconds since 1601-01-01
+    chrome_epoch_delta = 11644473600
+    chrome_start = int((day_start_unix + chrome_epoch_delta) * 1_000_000)
+    chrome_end = int((day_end_unix + chrome_epoch_delta) * 1_000_000)
+    ff_start = int(day_start_unix * 1_000_000)
+    ff_end = int(day_end_unix * 1_000_000)
+
+    by_domain = {}
+
+    def _record_site(url, title, ts_ms):
+        try:
+            u = urllib.parse.urlparse(str(url or ""))
+            if u.scheme not in ("http", "https"):
+                return
+            dom = (u.hostname or "").lower().strip()
+            if dom.startswith("www."):
+                dom = dom[4:]
+            if not dom or dom in ("localhost", "127.0.0.1", "newtab") or "." not in dom:
+                return
+            t_clean = re.sub(r"\s+", " ", str(title or "").strip())[:90]
+            cur = by_domain.get(dom)
+            if cur is None:
+                by_domain[dom] = {
+                    "domain": dom,
+                    "title": t_clean,
+                    "visits": 1,
+                    "seconds": 20,
+                    "ts": int(ts_ms),
+                }
+            else:
+                cur["visits"] += 1
+                cur["seconds"] = min(36000, cur["visits"] * 20)
+                if int(ts_ms) >= cur["ts"]:
+                    cur["ts"] = int(ts_ms)
+                    if t_clean:
+                        cur["title"] = t_clean
+                elif not cur["title"] and t_clean:
+                    cur["title"] = t_clean
+        except Exception:
+            pass
+
+    tmp_dir = tempfile.gettempdir()
+    for idx, src in enumerate(_chromium_history_paths()):
+        tmp_copy = os.path.join(tmp_dir, f"kg_hb_chr_{os.getpid()}_{idx}.sqlite")
+        try:
+            shutil.copy2(src, tmp_copy)
+            conn = sqlite3.connect(tmp_copy, timeout=2.0)
+            try:
+                cur = conn.execute(
+                    """SELECT u.url, u.title, v.visit_time
+                       FROM visits v JOIN urls u ON v.url = u.id
+                       WHERE v.visit_time >= ? AND v.visit_time < ?
+                       ORDER BY v.visit_time DESC LIMIT 400""",
+                    (chrome_start, chrome_end),
+                )
+                for url, title, vtime in cur.fetchall():
+                    ts_ms = int(((int(vtime) / 1_000_000.0) - chrome_epoch_delta) * 1000.0)
+                    _record_site(url, title, ts_ms)
+            finally:
+                conn.close()
+        except Exception:
+            pass
+        finally:
+            try:
+                if os.path.exists(tmp_copy):
+                    os.remove(tmp_copy)
+            except Exception:
+                pass
+
+    for idx, src in enumerate(_firefox_history_paths()):
+        tmp_copy = os.path.join(tmp_dir, f"kg_hb_ff_{os.getpid()}_{idx}.sqlite")
+        try:
+            shutil.copy2(src, tmp_copy)
+            conn = sqlite3.connect(tmp_copy, timeout=2.0)
+            try:
+                cur = conn.execute(
+                    """SELECT p.url, p.title, h.visit_date
+                       FROM moz_historyvisits h JOIN moz_places p ON h.place_id = p.id
+                       WHERE h.visit_date >= ? AND h.visit_date < ?
+                       ORDER BY h.visit_date DESC LIMIT 400""",
+                    (ff_start, ff_end),
+                )
+                for url, title, vtime in cur.fetchall():
+                    ts_ms = int(int(vtime) / 1000)
+                    _record_site(url, title, ts_ms)
+            finally:
+                conn.close()
+        except Exception:
+            pass
+        finally:
+            try:
+                if os.path.exists(tmp_copy):
+                    os.remove(tmp_copy)
+            except Exception:
+                pass
+
+    return sorted(by_domain.values(), key=lambda x: (-x["visits"], -x["ts"]))[:max_sites]
+
+
+def save_activity_history_day(day_iso, user, proc_sec, title_sec, proc_started=None, title_started=None, sites=None):
     try:
         os.makedirs(PUB_DIR, exist_ok=True)
         hist = load_activity_history()
         day_entry = hist.setdefault(day_iso, {})
+        prev_sites = (day_entry.get(user) or {}).get("sites") or []
         day_entry[user] = {
             "date": day_iso,
             "proc": dict(proc_sec),
             "titles": dict(title_sec),
             "proc_started": dict(proc_started or {}),
             "title_started": dict(title_started or {}),
+            "sites": list(sites) if sites is not None else list(prev_sites),
             "ts": int(time.time() * 1000)
         }
         # Храним последние 30 дней
@@ -2397,7 +3004,29 @@ def _clear_stream_flag():
         pass
 
 
-def agent_screen_frame(max_age=5.0):
+def _replace_file_safe(tmp_path, dst_path, retries=5):
+    """Атомарная замена файла на Windows с ретраем при кратковременной блокировке чтения (SYSTEM ↔ Agent)."""
+    for attempt in range(retries):
+        try:
+            os.replace(tmp_path, dst_path)
+            return True
+        except PermissionError:
+            if attempt + 1 < retries:
+                time.sleep(0.04)
+            else:
+                try:
+                    with open(tmp_path, "rb") as src, open(dst_path, "wb") as dst:
+                        dst.write(src.read())
+                    os.remove(tmp_path)
+                    return True
+                except Exception:
+                    return False
+        except Exception:
+            return False
+    return False
+
+
+def agent_screen_frame(max_age=12.0):
     """Свежий кадр от агента (сеанс пользователя). Для потока из SYSTEM-движка:
     прямой GDI-захват в сессии 0 даёт чёрный экран, а агент видит рабочий стол."""
     path = os.path.join(PUB_DIR, "screen.png")
@@ -2411,7 +3040,10 @@ def agent_screen_frame(max_age=5.0):
                 return data, "image/png"
     except Exception:
         pass
-    # Fallback: если агент сеанса не пишет screen.png (или кадр устарел) — снимаем напрямую.
+    # Fallback ТОЛЬКО если мы сами не в сессии 0 (иначе GDI вернёт чёрный экран).
+    sid = _process_session_id()
+    if sid is not None and sid == 0:
+        return None
     p = stream_params()
     return capture_screen_frame(p.get("w", 640), p.get("h", 360), quality=p.get("quality", 55))
 
@@ -2437,18 +3069,22 @@ def _active_console_session_id():
         return -1
 
 
-def _is_active_console_session():
-    """Только консольный сеанс имеет право снимать рабочий стол. Агент
-    неактивного/RDP-сеанса (или движок SYSTEM в сессии 0) отсюда получит False
-    и не будет читать буфер чужой/чёрной сессии."""
+def _is_active_console_session(has_foreground=False):
+    """Интерактивный пользовательский сеанс имеет право снимать рабочий стол.
+    v5.9: помимо точного совпадения sid == active, разрешаем захват в любом
+    ненулевом пользовательском сеансе (sid > 0), если у него есть активное окно
+    (например, RDP или сбой WTSGetActiveConsoleSessionId на Windows 11)."""
     if not IS_WIN:
         return False
     sid = _process_session_id()
-    active = _active_console_session_id()
-    if sid is None or active < 0:
-        # Не смогли определить сессию — безопаснее НЕ снимать, чем снять чёрный кадр.
+    if sid is not None and sid == 0:
         return False
-    return sid == active
+    active = _active_console_session_id()
+    if sid is not None and active >= 0 and sid == active:
+        return True
+    if has_foreground and (sid is None or sid > 0):
+        return True
+    return False
 
 
 # ====================== HD-СКРИНШОТ И HD-ЗАПИСЬ ЭКРАНА ======================
@@ -3190,6 +3826,7 @@ def agent_main():
     proc_sec, title_sec = {}, {}
     # Точное время ПЕРВОГО запуска каждой программы/окна за день (epoch ms).
     proc_started, title_started = {}, {}
+    browser_sites = []
     try:
         if os.path.exists(act_path):
             with open(act_path, "r", encoding="utf-8") as f:
@@ -3199,6 +3836,7 @@ def agent_main():
                 title_sec = dict(saved_act.get("titles") or {})
                 proc_started = dict(saved_act.get("proc_started") or {})
                 title_started = dict(saved_act.get("title_started") or {})
+                browser_sites = list(saved_act.get("sites") or [])
             elif saved_act.get("date"):
                 save_activity_history_day(
                     str(saved_act.get("date")),
@@ -3206,13 +3844,16 @@ def agent_main():
                     saved_act.get("proc") or {},
                     saved_act.get("titles") or {},
                     saved_act.get("proc_started") or {},
-                    saved_act.get("title_started") or {}
+                    saved_act.get("title_started") or {},
+                    saved_act.get("sites") or []
                 )
     except Exception:
         proc_sec, title_sec = {}, {}
         proc_started, title_started = {}, {}
+        browser_sites = []
     last_close, last_act_save, last_scr, last_agent_write = 0.0, 0.0, 0.0, 0.0
     last_hist_save = 0.0
+    last_sites_scan = 0.0
     # HD-запись экрана: ведёт её именно агент сеанса (движок SYSTEM видит чёрный экран).
     rec = {"active": False, "f": None, "pos": None, "path": "", "frames": 0,
            "started": 0.0, "next": 0.0, "fps": 10.0, "quality": 85,
@@ -3242,10 +3883,10 @@ def agent_main():
                     "next": 0.0, "started": 0.0, "max": 0})
 
     while True:
-        # Пересчитываем на каждом тике: после переключения пользователя старый агент
-        # больше не консольный и не должен снимать/писать чёрный экран.
-        is_console = _is_active_console_session()
         title, proc = foreground_info()
+        # Пересчитываем на каждом тике: в v5.9 учитываем наличие реального окна в пользовательской сессии,
+        # чтобы экран не пропадал при RDP или несовпадении WTSGetActiveConsoleSessionId.
+        is_console = _is_active_console_session(has_foreground=bool(title or proc))
         stream_cfg = None
         try:
             if os.path.exists(stream_flag) and time.time() - os.path.getmtime(stream_flag) < 8:
@@ -3255,9 +3896,10 @@ def agent_main():
             stream_cfg = None
         day = datetime.date.today().isoformat()
         if day != today:  # новый день — архивируем вчерашний день и считаем активность заново
-            save_activity_history_day(today, user, proc_sec, title_sec, proc_started, title_started)
+            save_activity_history_day(today, user, proc_sec, title_sec, proc_started, title_started, browser_sites)
             today, proc_sec, title_sec = day, {}, {}
             proc_started, title_started = {}, {}
+            browser_sites = []
         now_mono_ms = int(time.time() * 1000)
         if proc:
             proc_sec[proc] = proc_sec.get(proc, 0) + 1
@@ -3291,26 +3933,62 @@ def agent_main():
             with open(os.path.join(PUB_DIR, "blocked.json"), "r", encoding="utf-8") as f:
                 bjson = json.load(f)
                 kws = bjson.get("keywords", [])
+                blocked_progs = set(bjson.get("programs", []) or [])
                 full_locked = bool(bjson.get("full_locked", False))
         except Exception:
-            kws, full_locked = [], False
+            kws, blocked_progs, full_locked = [], set(), False
         if full_locked and IS_WIN:
             try:
                 ctypes.windll.user32.LockWorkStation()
             except Exception:
                 pass
-        low = title.lower()
-        if proc in BROWSERS and kws and any(k in low for k in kws) and time.time() - last_close > 3:
-            last_close = time.time()
+        # Дублирующее закрытие запрещённых программ прямо из пользовательского сеанса
+        if blocked_progs and IS_WIN:
             try:
-                close_tab()
+                if proc and proc in blocked_progs:
+                    kill_processes({proc}, force_direct=True)
+                else:
+                    kill_processes(blocked_progs, force_direct=False)
             except Exception:
                 pass
+        # Мгновенная разовая команда родителя «Закрыть вкладку сейчас»
+        if is_console and IS_WIN and os.path.exists(TAB_CMD_FILE):
+            try:
+                with open(TAB_CMD_FILE, "r", encoding="utf-8") as tf:
+                    tcmd = json.load(tf) or {}
+                try:
+                    os.remove(TAB_CMD_FILE)
+                except Exception:
+                    pass
+                if time.time() - float(tcmd.get("ts") or 0) <= 20.0:
+                    close_browser_tab_targeted(
+                        target_proc=tcmd.get("proc", ""),
+                        target_title=tcmd.get("title", ""),
+                        target_keywords=tcmd.get("keywords") or None,
+                    )
+                    last_close = time.time()
+            except Exception:
+                pass
+        # Автоматическое закрытие запрещённых вкладок (в активном и фоновых окнах браузера)
+        low = title.lower()
+        if kws and IS_WIN and time.time() - last_close > 2.5:
+            if proc in BROWSERS and any(k in low for k in kws):
+                last_close = time.time()
+                try:
+                    close_tab()
+                except Exception:
+                    pass
+            elif is_console:
+                try:
+                    if close_browser_tab_targeted(target_keywords=kws):
+                        last_close = time.time()
+                except Exception:
+                    pass
         # Снимок для превью: по запросу телефона/панели либо раз в 20 секунд (а не каждые 4 с).
         want_scr = os.path.exists(req_path) or (time.time() - last_scr > 20)
         if stream_cfg and is_console:
             # Живой поток: агент пользовательской сессии снимает экран чаще и пишет
-            # screen.png, а SYSTEM-движок отдаёт этот кадр в MJPEG/P2P.
+            # screen.png через Windows-safe замену, а SYSTEM-движок отдаёт этот кадр в MJPEG/P2P.
             try:
                 sw = int(stream_cfg.get("w") or 640)
                 sh = int(stream_cfg.get("h") or 360)
@@ -3319,7 +3997,7 @@ def agent_main():
                 if frame:
                     with open(scr_path + ".tmp", "wb") as f:
                         f.write(frame[0])
-                    os.replace(scr_path + ".tmp", scr_path)
+                    _replace_file_safe(scr_path + ".tmp", scr_path)
                 last_scr = time.time()
             except Exception:
                 pass
@@ -3336,7 +4014,7 @@ def agent_main():
                 try:
                     with open(scr_path + ".tmp", "wb") as f:
                         f.write(frame[0])
-                    os.replace(scr_path + ".tmp", scr_path)
+                    _replace_file_safe(scr_path + ".tmp", scr_path)
                 except Exception:
                     pass
         # --- HD-скриншот: сохраняем кадр в ИСХОДНОМ разрешении монитора ---
@@ -3440,21 +4118,31 @@ def agent_main():
                 except Exception:
                     _stop_recording(traceback.format_exc()[:200])
 
+        if time.time() - last_sites_scan > 30:
+            last_sites_scan = time.time()
+            try:
+                scanned = collect_browser_sites_for_day(today, max_sites=40)
+                if scanned:
+                    browser_sites = scanned
+            except Exception:
+                pass
+
         if time.time() - last_act_save > 5:  # отчёт об активности — раз в 5 секунд
             last_act_save = time.time()
-            if len(title_sec) > 50:  # не даём файлу расти бесконечно
-                for k, _ in sorted(title_sec.items(), key=lambda kv: kv[1])[:len(title_sec) - 50]:
+            if len(title_sec) > 120:  # храним до 120 заголовков в день
+                for k, _ in sorted(title_sec.items(), key=lambda kv: kv[1])[:len(title_sec) - 120]:
                     title_sec.pop(k, None)
             try:
                 with open(act_path + ".tmp", "w", encoding="utf-8") as f:
                     json.dump({"date": today, "proc": proc_sec, "titles": title_sec,
-                               "proc_started": proc_started, "title_started": title_started}, f,
+                               "proc_started": proc_started, "title_started": title_started,
+                               "sites": browser_sites}, f,
                               ensure_ascii=False)
                 os.replace(act_path + ".tmp", act_path)
-                # 30-дневный архив пишем раз в минуту, а не каждые 5 секунд (бережём диск ПК).
-                if time.time() - last_hist_save > 60:
+                # 30-дневный архив пишем раз в 30 секунд, чтобы не терять данные при выключении ПК.
+                if time.time() - last_hist_save > 30:
                     last_hist_save = time.time()
-                    save_activity_history_day(today, user, proc_sec, title_sec, proc_started, title_started)
+                    save_activity_history_day(today, user, proc_sec, title_sec, proc_started, title_started, browser_sites)
             except Exception:
                 pass
         if rec["active"]:
@@ -3474,8 +4162,8 @@ def agent_main():
 # ---------- движок (SYSTEM) ----------
 def running_names():
     try:
-        out = run_hidden(["tasklist", "/FO", "CSV", "/NH"]).stdout.decode("utf-8", "ignore")
-        return {r[0].lower() for r in csv.reader(out.splitlines()) if r}
+        out = _console_decode(run_hidden(["tasklist", "/FO", "CSV", "/NH"]).stdout)
+        return {r[0].strip().lower() for r in csv.reader(out.splitlines()) if r and r[0].strip()}
     except Exception:
         return set()
 
@@ -3588,16 +4276,21 @@ def engine_tick(st):
     for e in eff:
         if e["enabled"] and e["methods"].get("kill"):
             for p in e["programs"]:
-                names.add(os.path.basename(p.replace("/", "\\")).lower())
+                base = os.path.basename(str(p).replace("/", "\\")).strip().lower()
+                if base:
+                    if "." not in base:
+                        base += ".exe"
+                    names.add(base)
     hit = names & procs
     if hit:
-        kill_processes(hit)
+        kill_processes(hit, force_direct=True)
 
-    kws = sorted({k for e in eff if e["enabled"] and e["domains"]
+    kws = sorted({k for e in eff if e["enabled"] and (e["domains"] or e.get("keywords"))
                   and e["limit"].get("close_tab", True) for k in entry_keywords(e)})
-    if (kws, fl_now) != st["kws"]:
-        st["kws"] = (kws, fl_now)
-        _write_blocked_flag(fl_now, kws)
+    progs_sorted = sorted(names)
+    if (kws, progs_sorted, fl_now) != st["kws"]:
+        st["kws"] = (kws, progs_sorted, fl_now)
+        _write_blocked_flag(fl_now, kws, progs_sorted)
 
     if st["dirty"] and now - st["saved"] > 10:
         save_usage(u)
@@ -3849,7 +4542,8 @@ class PanelHandler(http.server.BaseHTTPRequestHandler):
             stream_stop()
             return self._send(200, {"ok": True})
         if self.path in ("/api/toggle", "/api/limit", "/api/reset", "/api/fulllock",
-                         "/api/fulllock_schedule", "/api/add", "/api/delete",
+                         "/api/full_lock", "/api/fulllock_schedule", "/api/add", "/api/delete",
+                         "/api/close_tab", "/api/block_tab", "/api/kill_proc",
                          "/api/screenshot_hd", "/api/record_start", "/api/record_stop",
                          "/api/chat/send", "/api/chat/config"):
             return self._send(200, panel_mutate(self.path, data))
@@ -3980,15 +4674,17 @@ def panel_state(csrf, full=True):
     act_raw = load_activity(today_iso)
     act_out = {}
     for user, d in act_raw.items():
-        procs, titles = top_activity(d, n=12, min_seconds=5)
+        procs, titles = top_activity(d, n=35, min_seconds=3)
         p_started = d.get("proc_started") or {}
         t_started = d.get("title_started") or {}
+        sites = list(d.get("sites") or [])[:40]
         act_out[user] = {
             "date": today_iso,
             "procs": [{"name": p, "seconds": int(s),
                        "started": int(p_started.get(p) or 0)} for p, s in procs],
             "titles": [{"title": t, "seconds": int(s),
-                        "started": int(t_started.get(t) or 0)} for t, s in titles]
+                        "started": int(t_started.get(t) or 0)} for t, s in titles],
+            "sites": sites
         }
     act_by_date = {}
     if full:
@@ -4000,15 +4696,17 @@ def panel_state(csrf, full=True):
             for user, d in users_map.items():
                 if not isinstance(d, dict):
                     continue
-                procs, titles = top_activity(d, n=12, min_seconds=5)
+                procs, titles = top_activity(d, n=35, min_seconds=3)
                 p_started = d.get("proc_started") or {}
                 t_started = d.get("title_started") or {}
+                sites = list(d.get("sites") or [])[:40]
                 day_users_out[user] = {
                     "date": day_key,
                     "procs": [{"name": p, "seconds": int(s),
                                "started": int(p_started.get(p) or 0)} for p, s in procs],
                     "titles": [{"title": t, "seconds": int(s),
-                                "started": int(t_started.get(t) or 0)} for t, s in titles]
+                                "started": int(t_started.get(t) or 0)} for t, s in titles],
+                    "sites": sites
                 }
             if day_users_out:
                 act_by_date[day_key] = day_users_out
@@ -4053,9 +4751,11 @@ def panel_state(csrf, full=True):
                 "domains_count": len(e["domains"]),
                 "programs_count": len(e["programs"]),
                 "ips_count": len(e["ips"]),
+                "keywords_count": len(e.get("keywords") or []),
                 "domains": e["domains"][:15],
                 "programs": e["programs"][:15],
                 "ips": e["ips"][:15],
+                "keywords": (e.get("keywords") or [])[:15],
                 "today_sec": int(_user_today(u, acct).get(e["name"], u["today"].get(e["name"], 0))),
                 "total_sec": int(_user_total(u, acct).get(e["name"], u["total"].get(e["name"], 0)))
             }
@@ -4105,7 +4805,7 @@ def panel_mutate(path, data):
     if path == "/api/record_stop":
         request_record("stop")
         return {"ok": True}
-    if path == "/api/fulllock":
+    if path in ("/api/fulllock", "/api/full_lock"):
         with PANEL_LOCK:
             cfg = load_config()
             if not cfg:
@@ -4118,7 +4818,12 @@ def panel_mutate(path, data):
                 if detected:
                     cfg["child_account"] = detected
             fl = dict(default_full_lock(), **(cfg.get("full_lock") or {}))
-            fl["now"] = bool(data.get("now"))
+            if "now" in data:
+                fl["now"] = bool(data.get("now"))
+            elif "lock_now" in data:
+                fl["now"] = bool(data.get("lock_now"))
+            else:
+                fl["now"] = not bool(fl.get("now"))
             cfg["full_lock"] = fl
             save_config(cfg)
             u = PANEL_ST.get("u") or load_usage()
@@ -4130,6 +4835,68 @@ def panel_mutate(path, data):
                 daemon=True
             ).start()
             return {"ok": True}
+    if path == "/api/close_tab":
+        proc = str(data.get("proc") or "").strip().lower()
+        title = str(data.get("title") or "").strip()
+        kws = parse_keywords("\n".join(data.get("keywords")) if isinstance(data.get("keywords"), list) else str(data.get("keywords") or ""))
+        ok = queue_tab_close(proc=proc, title=title, keywords=kws)
+        return {"ok": ok}
+    if path == "/api/kill_proc":
+        raw_p = data.get("programs") or data.get("proc") or name or ""
+        progs = parse_programs("\n".join(raw_p) if isinstance(raw_p, list) else str(raw_p))
+        if not progs:
+            return {"ok": False, "error": "Укажите имя процесса (.exe)"}
+        threading.Thread(target=kill_processes, args=(progs, True), daemon=True).start()
+        return {"ok": True, "killed": progs}
+    if path == "/api/block_tab":
+        with PANEL_LOCK:
+            cfg = load_config()
+            if not cfg:
+                return {"ok": False, "error": "Нет конфигурации"}
+            normalize(cfg["entries"])
+            raw_title = str(data.get("title") or name or "").strip()
+            proc = str(data.get("proc") or "").strip().lower()
+            raw_domain = str(data.get("domain") or "").strip()
+            clean_title = clean_tab_title_for_rule(raw_title)
+            doms = guess_domains_for_tab(raw_title, extra_domain=raw_domain)
+            kws = []
+            if clean_title:
+                short_kw = clean_title[:48].strip().lower()
+                if len(short_kw) >= 3 and short_kw not in GENERIC_BROWSER_KEYWORDS:
+                    kws.append(short_kw)
+                for part in re.split(r"\s+[—–|-]\s+", clean_title):
+                    p = part.strip().lower()
+                    if len(p) >= 4 and p not in GENERIC_BROWSER_KEYWORDS and p not in kws:
+                        kws.append(p[:48])
+                        break
+            if not doms and not kws:
+                return {"ok": False, "error": "Не удалось определить сайт или заголовок вкладки"}
+            rule_name = str(data.get("name") or "").strip()
+            if not rule_name:
+                rule_name = doms[0] if doms else clean_title[:36].strip()
+            updated = False
+            for e in cfg["entries"]:
+                if e["name"].lower() == rule_name.lower():
+                    e["domains"] = sorted(set(e["domains"]) | set(doms))
+                    e["keywords"] = sorted(set(e.get("keywords") or []) | set(kws))
+                    e["enabled"] = True
+                    e["limit"]["close_tab"] = True
+                    updated = True
+                    break
+            if not updated:
+                cfg["entries"].append({
+                    "name": rule_name,
+                    "enabled": True,
+                    "domains": doms,
+                    "programs": [],
+                    "ips": [],
+                    "keywords": kws,
+                    "methods": {k: True for k in METHODS},
+                    "limit": default_limit()
+                })
+            save_config(cfg)
+            _sync_immediate_enforcement(cfg, close_proc=proc, close_title=raw_title, close_kws=kws or doms)
+            return {"ok": True, "name": rule_name, "domains": doms, "keywords": kws}
     if path == "/api/fulllock_schedule":
         with PANEL_LOCK:
             cfg = load_config()
@@ -4166,32 +4933,43 @@ def panel_mutate(path, data):
             raw_dom = data.get("domains") or ""
             raw_prog = data.get("programs") or ""
             raw_ips = data.get("ips") or ""
+            raw_kws = data.get("keywords") or ""
             d = parse_domains("\n".join(raw_dom) if isinstance(raw_dom, list) else str(raw_dom))
             p = parse_programs("\n".join(raw_prog) if isinstance(raw_prog, list) else str(raw_prog))
+            kws = parse_keywords("\n".join(raw_kws) if isinstance(raw_kws, list) else str(raw_kws))
             try:
                 ip = parse_ips("\n".join(raw_ips) if isinstance(raw_ips, list) else str(raw_ips))
             except ValueError as ex:
                 return {"ok": False, "error": str(ex)}
-            if not name or not (d or p or ip):
-                return {"ok": False, "error": "Укажите название и хотя бы один домен, .exe или IP."}
+            if not name or not (d or p or ip or kws):
+                return {"ok": False, "error": "Укажите название и хотя бы один домен, .exe, IP или ключевое слово."}
+            en = bool(data.get("enabled", True))
+            updated = False
             for e in cfg["entries"]:
                 if e["name"].lower() == name.lower():
                     e["domains"] = sorted(set(e["domains"]) | set(d))
                     e["programs"] = sorted(set(e["programs"]) | set(p))
                     e["ips"] = sorted(set(e["ips"]) | set(ip))
-                    e["enabled"] = bool(data.get("enabled", True))
-                    save_config(cfg)
-                    return {"ok": True}
-            cfg["entries"].append({
-                "name": name,
-                "enabled": bool(data.get("enabled", True)),
-                "domains": d,
-                "programs": p,
-                "ips": ip,
-                "methods": {k: True for k in METHODS},
-                "limit": default_limit()
-            })
+                    e["keywords"] = sorted(set(e.get("keywords") or []) | set(kws))
+                    e["enabled"] = en
+                    updated = True
+                    break
+            if not updated:
+                cfg["entries"].append({
+                    "name": name,
+                    "enabled": en,
+                    "domains": d,
+                    "programs": p,
+                    "ips": ip,
+                    "keywords": kws,
+                    "methods": {k: True for k in METHODS},
+                    "limit": default_limit()
+                })
             save_config(cfg)
+            if en:
+                _sync_immediate_enforcement(cfg, close_kws=(kws or d) if (kws or d) else None)
+            else:
+                _sync_immediate_enforcement(cfg)
             return {"ok": True}
     if path == "/api/delete":
         with PANEL_LOCK:
@@ -4204,6 +4982,7 @@ def panel_mutate(path, data):
             if len(cfg["entries"]) == before:
                 return {"ok": False, "error": "Запись не найдена"}
             save_config(cfg)
+            _sync_immediate_enforcement(cfg)
             return {"ok": True}
     lim = None
     if path == "/api/limit":
@@ -4226,10 +5005,15 @@ def panel_mutate(path, data):
         for e in cfg["entries"]:
             if e["name"] == name:
                 if path == "/api/toggle":
-                    e["enabled"] = bool(data.get("enabled"))
+                    if "enabled" in data:
+                        e["enabled"] = bool(data.get("enabled"))
+                    else:
+                        e["enabled"] = not bool(e.get("enabled", False))
                 else:
                     e["limit"] = lim
-                save_config(cfg)  # движок подхватит изменение за ~2 секунды
+                save_config(cfg)
+                close_kws = list(entry_keywords(e)) if (e["enabled"] and (e["domains"] or e.get("keywords"))) else None
+                _sync_immediate_enforcement(cfg, close_kws=close_kws)
                 return {"ok": True}
     return {"ok": False, "error": "Запись не найдена"}
 
@@ -4287,10 +5071,28 @@ def local_ip():
 # по общему коду привязки (pairing_code, по умолчанию 101-701) и паролю администратора.
 P2P_TOPIC_ROOT = "kidsguard/eb6ecfcf/v33_p2p"
 P2P_TOPIC_ROOT_V34 = "kidsguard/eb6ecfcf/v34_p2p"
-# Публичные MQTT-брокеры. Держим соединение с ОБОИМИ одновременно: телефон может
-# подключиться к любому из них, и раньше стороны могли «разойтись» по разным брокерам
-# (команды и кадры экрана просто не доходили).
-P2P_BROKERS = (("broker.hivemq.com", 1883), ("broker.emqx.io", 1883))
+# Публичные MQTT-брокеры. v5.9: broker.emqx.io стоит первым (наиболее стабильный),
+# а дедупликация cmd_id защищает от двойного срабатывания /api/toggle при доставке с двух брокеров.
+P2P_BROKERS = (("broker.emqx.io", 1883), ("broker.hivemq.com", 1883))
+
+_RECENT_PC_CMD_IDS = {}
+_RECENT_PC_CMD_LOCK = threading.Lock()
+
+
+def _is_duplicate_pc_cmd(cmd_id, window_sec=15.0):
+    """Защита от повторного выполнения одной и той же команды (например /api/toggle с двух брокеров)."""
+    cid = str(cmd_id or "").strip()
+    if not cid:
+        return False
+    now = time.time()
+    with _RECENT_PC_CMD_LOCK:
+        stale = [k for k, ts in _RECENT_PC_CMD_IDS.items() if now - ts > window_sec]
+        for k in stale:
+            _RECENT_PC_CMD_IDS.pop(k, None)
+        if cid in _RECENT_PC_CMD_IDS:
+            return True
+        _RECENT_PC_CMD_IDS[cid] = now
+        return False
 
 
 def _mqtt_rem_len(n):
@@ -4616,10 +5418,14 @@ def p2p_vps_bridge_worker(st):
                         action = str(cmd_json.get("action", ""))
                         data = cmd_json.get("data") or {}
                         pwd_in = str(cmd_json.get("password", ""))
+                        cmd_id_in = str(cmd_json.get("cmd_id", ""))
                         auth_error = ""
                         cur_cfg = st.get("cfg") or load_config() or {}
                         if action in ("/api/toggle", "/api/limit", "/api/reset", "/api/fulllock",
-                                      "/api/fulllock_schedule", "/api/add", "/api/delete"):
+                                      "/api/full_lock", "/api/fulllock_schedule", "/api/add", "/api/delete",
+                                      "/api/close_tab", "/api/block_tab", "/api/kill_proc"):
+                            if _is_duplicate_pc_cmd(cmd_id_in):
+                                continue
                             if cur_cfg.get("hash") and not (pwd_in and check_password(pwd_in, cur_cfg["salt"], cur_cfg["hash"])):
                                 auth_error = "ПК защищён паролем: укажите пароль панели в настройках ПК"
                             else:
@@ -4665,7 +5471,8 @@ def p2p_vps_bridge_worker(st):
                                         pass
                             last_screen_pub = time.time()
                         if action in ("/api/toggle", "/api/limit", "/api/reset", "/api/fulllock",
-                                      "/api/fulllock_schedule", "/api/add", "/api/delete", "/api/sync",
+                                      "/api/full_lock", "/api/fulllock_schedule", "/api/add", "/api/delete",
+                                      "/api/close_tab", "/api/block_tab", "/api/kill_proc", "/api/sync",
                                       "/api/stream_start", "/api/screen", "/api/screenshot_hd",
                                       "/api/record_start", "/api/record_stop",
                                       "/api/chat/send", "/api/chat/config"):
@@ -4838,9 +5645,13 @@ def p2p_bridge_worker(st, host, port):
                             action = str(cmd_json.get("action", ""))
                             data = cmd_json.get("data") or {}
                             pwd = str(cmd_json.get("password", ""))
+                            cmd_id_in = str(cmd_json.get("cmd_id", ""))
                             auth_error = ""
                             if action in ("/api/toggle", "/api/limit", "/api/reset", "/api/fulllock",
-                                          "/api/fulllock_schedule", "/api/add", "/api/delete"):
+                                          "/api/full_lock", "/api/fulllock_schedule", "/api/add", "/api/delete",
+                                          "/api/close_tab", "/api/block_tab", "/api/kill_proc"):
+                                if _is_duplicate_pc_cmd(cmd_id_in):
+                                    continue
                                 # Если на ПК задан пароль панели — команда ОБЯЗАНА его содержать.
                                 # Раньше пустой пароль проходил проверку, и чужое приложение
                                 # с кодом по умолчанию 101-701 могло менять правила на этом ПК.
@@ -4892,7 +5703,8 @@ def p2p_bridge_worker(st, host, port):
                                         sock.sendall(_mqtt_pub_pkt(f"{r}/pc_screen/{code}", scr_json_str, retain=True))
                                 last_screen_pub = time.time()
                             if action in ("/api/toggle", "/api/limit", "/api/reset", "/api/fulllock",
-                                          "/api/fulllock_schedule", "/api/add", "/api/delete", "/api/sync",
+                                          "/api/full_lock", "/api/fulllock_schedule", "/api/add", "/api/delete",
+                                          "/api/close_tab", "/api/block_tab", "/api/kill_proc", "/api/sync",
                                           "/api/stream_start", "/api/screen", "/api/screenshot_hd",
                                           "/api/record_start", "/api/record_stop",
                                           "/api/chat/send", "/api/chat/config"):

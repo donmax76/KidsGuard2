@@ -474,7 +474,7 @@ def build_live_snapshot():
                 apps = list(seen_pkgs.values())
 
             ch_out = dict(ch)
-            ch_out["appVersion"] = "3.3.36 Pro.97"
+            ch_out["appVersion"] = "3.3.36 Pro.99"
             ch_out["aliasIds"] = all_ids
             ch_out["aliasCodes"] = all_codes
             ch_out["activeForegroundApp"] = (best_screen or {}).get("activeAppName") or "Активный экран Android"
@@ -810,7 +810,7 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
                 os.path.join(DIRECTORY, '.build-outputs/app-debug.apk'),
             ]
             file_path = next((p for p in candidates if os.path.exists(p)), candidates[0])
-            filename = os.path.basename(path) if path.endswith('.apk') else "KidsGuard-v3.3.36-Pro.97.apk"
+            filename = os.path.basename(path) if path.endswith('.apk') else "KidsGuard-v3.3.36-Pro.99.apk"
             if self._serve_custom_file(file_path, 'application/vnd.android.package-archive', filename, head_only=head_only):
                 return
 

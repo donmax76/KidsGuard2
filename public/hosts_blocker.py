@@ -64,8 +64,8 @@ except ImportError:
 IS_WIN = os.name == "nt"
 
 # Версия скрипта: по ней приложение/панель понимают, что на ПК действительно новый файл.
-SCRIPT_VERSION = "5.8"
-SCRIPT_BUILD = "2026-11-27"
+SCRIPT_VERSION = "6.0"
+SCRIPT_BUILD = "2026-12-09"
 if IS_WIN:
     import winreg
 
@@ -3004,21 +3004,111 @@ def _clear_stream_flag():
         pass
 
 
-def agent_screen_frame(max_age=5.0):
-    """Свежий кадр от агента (сеанс пользователя). Для потока из SYSTEM-движка:
-    прямой GDI-захват в сессии 0 даёт чёрный экран, а агент видит рабочий стол."""
-    path = os.path.join(PUB_DIR, "screen.png")
-    try:
-        if os.path.exists(path) and time.time() - os.path.getmtime(path) <= max_age:
+def _replace_file_safe(tmp_path, dst_path, retries=5):
+    """Атомарная замена файла на Windows с ретраем при кратковременной блокировке чтения (SYSTEM ↔ Agent)."""
+    for attempt in range(retries):
+        try:
+            os.replace(tmp_path, dst_path)
+            return True
+        except PermissionError:
+            if attempt + 1 < retries:
+                time.sleep(0.04)
+            else:
+                try:
+                    with open(tmp_path, "rb") as src, open(dst_path, "wb") as dst:
+                        dst.write(src.read())
+                    os.remove(tmp_path)
+                    return True
+                except Exception:
+                    return False
+        except Exception:
+            return False
+    return False
+
+
+def _session_screen_path(sid=None):
+    """Путь к файлу кадра конкретной пользовательской сессии Windows (без конфликта ACL между учётками)."""
+    if sid is not None:
+        try:
+            sid_int = int(sid)
+            if sid_int > 0:
+                return os.path.join(PUB_DIR, f"screen_s{sid_int}.png")
+        except Exception:
+            pass
+    return os.path.join(PUB_DIR, "screen.png")
+
+
+def _active_console_agent(agents=None):
+    """Возвращает живого агента именно активного консольного сеанса Windows (или None)."""
+    items = agents if agents is not None else fresh_agents()
+    if not items:
+        return None
+    active_sid = _active_console_session_id()
+    console_items = [a for a in items if bool(a.get("console"))]
+    if active_sid > 0 and active_sid != 0xFFFFFFFF:
+        for a in console_items:
+            try:
+                if a.get("session_id") is not None and int(a.get("session_id")) == active_sid:
+                    return a
+            except Exception:
+                pass
+        for a in items:
+            try:
+                if a.get("session_id") is not None and int(a.get("session_id")) == active_sid:
+                    return a
+            except Exception:
+                pass
+    if console_items:
+        console_items.sort(key=lambda a: float(a.get("ts") or 0), reverse=True)
+        return console_items[0]
+    return None
+
+
+def _resolve_active_screen_path(max_age=90.0):
+    """Находит свежий файл скриншота строго от активного консольного пользователя Windows.
+    Никогда не отдаёт старый файл другого фонового пользователя (например, DONMAX_ 3 дня назад)."""
+    now = time.time()
+    active_sid = _active_console_session_id()
+    active_agent = _active_console_agent()
+    candidates = []
+    if active_sid > 0 and active_sid != 0xFFFFFFFF:
+        candidates.append(_session_screen_path(active_sid))
+    if active_agent is not None:
+        agent_sid = active_agent.get("session_id")
+        if agent_sid is not None:
+            p_sid = _session_screen_path(agent_sid)
+            if p_sid not in candidates:
+                candidates.append(p_sid)
+        # Общий screen.png используем только если активный консольный агент реально жив!
+        legacy_p = os.path.join(PUB_DIR, "screen.png")
+        if legacy_p not in candidates:
+            candidates.append(legacy_p)
+    for p in candidates:
+        try:
+            if os.path.exists(p) and (now - os.path.getmtime(p)) <= max_age:
+                return p, active_agent
+        except Exception:
+            pass
+    return None, active_agent
+
+
+def agent_screen_frame(max_age=12.0):
+    """Свежий кадр от агента активного консольного сеанса пользователя."""
+    path, _ = _resolve_active_screen_path(max_age=max_age)
+    if path:
+        try:
             with open(path, "rb") as f:
                 data = f.read()
             if data.startswith(b"\xff\xd8"):
                 return data, "image/jpeg"
             if data.startswith(b"\x89PNG\r\n\x1a\n"):
                 return data, "image/png"
-    except Exception:
-        pass
-    # Fallback: если агент сеанса не пишет screen.png (или кадр устарел) — снимаем напрямую.
+        except Exception:
+            pass
+    # Fallback ТОЛЬКО если мы сами не в сессии 0 (иначе GDI вернёт чёрный экран).
+    sid = _process_session_id()
+    if sid is not None and sid == 0:
+        return None
     p = stream_params()
     return capture_screen_frame(p.get("w", 640), p.get("h", 360), quality=p.get("quality", 55))
 
@@ -3039,23 +3129,206 @@ def _active_console_session_id():
     """Id активной консольной сессии (физический экран, к которому сейчас
     подключён пользователь). -1 = определить не удалось."""
     try:
-        return int(ctypes.windll.kernel32.WTSGetActiveConsoleSessionId())
+        val = int(ctypes.windll.kernel32.WTSGetActiveConsoleSessionId())
+        if val == 0xFFFFFFFF:
+            return -1
+        return val
     except Exception:
         return -1
 
 
-def _is_active_console_session():
-    """Только консольный сеанс имеет право снимать рабочий стол. Агент
-    неактивного/RDP-сеанса (или движок SYSTEM в сессии 0) отсюда получит False
-    и не будет читать буфер чужой/чёрной сессии."""
+def _is_active_console_session(has_foreground=False):
+    """v6.0: Строго проверяем совпадение SessionId с активным физическим экраном,
+    чтобы фоновый сеанс (например, DONMAX_ после переключения пользователя) НИКОГДА
+    не считался активным консольным сеансом и не перезаписывал экран текущего пользователя."""
     if not IS_WIN:
         return False
     sid = _process_session_id()
-    active = _active_console_session_id()
-    if sid is None or active < 0:
-        # Не смогли определить сессию — безопаснее НЕ снимать, чем снять чёрный кадр.
+    if sid is not None and sid == 0:
         return False
-    return sid == active
+    active = _active_console_session_id()
+    if active >= 0 and sid is not None:
+        return sid == active
+    if has_foreground and (sid is None or sid > 0):
+        return True
+    return False
+
+
+_LAST_SESSION_SPAWN = {}
+
+
+def _spawn_agent_in_session(session_id):
+    """v6.0: Запуск агента захвата экрана прямо из системной службы (SYSTEM, Session 0)
+    внутри активного интерактивного сеанса пользователя Windows через CreateProcessAsUserW.
+    Работает для ЛЮБОЙ учётной записи при быстром переключении пользователей без перезагрузки и UAC."""
+    if not IS_WIN or session_id is None or int(session_id) <= 0:
+        return False
+    sid = int(session_id)
+    now = time.time()
+    if now - _LAST_SESSION_SPAWN.get(sid, 0.0) < 6.0:
+        return False
+    _LAST_SESSION_SPAWN[sid] = now
+    try:
+        from ctypes import wintypes
+
+        class SECURITY_ATTRIBUTES(ctypes.Structure):
+            _fields_ = [
+                ("nLength", wintypes.DWORD),
+                ("lpSecurityDescriptor", ctypes.c_void_p),
+                ("bInheritHandle", wintypes.BOOL),
+            ]
+
+        class STARTUPINFOW(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD),
+                ("lpReserved", wintypes.LPWSTR),
+                ("lpDesktop", wintypes.LPWSTR),
+                ("lpTitle", wintypes.LPWSTR),
+                ("dwX", wintypes.DWORD),
+                ("dwY", wintypes.DWORD),
+                ("dwXSize", wintypes.DWORD),
+                ("dwYSize", wintypes.DWORD),
+                ("dwXCountChars", wintypes.DWORD),
+                ("dwYCountChars", wintypes.DWORD),
+                ("dwFillAttribute", wintypes.DWORD),
+                ("dwFlags", wintypes.DWORD),
+                ("wShowWindow", wintypes.WORD),
+                ("cbReserved2", wintypes.WORD),
+                ("lpReserved2", ctypes.c_void_p),
+                ("hStdInput", wintypes.HANDLE),
+                ("hStdOutput", wintypes.HANDLE),
+                ("hStdError", wintypes.HANDLE),
+            ]
+
+        class PROCESS_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("hProcess", wintypes.HANDLE),
+                ("hThread", wintypes.HANDLE),
+                ("dwProcessId", wintypes.DWORD),
+                ("dwThreadId", wintypes.DWORD),
+            ]
+
+        wtsapi32 = ctypes.WinDLL("wtsapi32", use_last_error=True)
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        userenv = ctypes.WinDLL("userenv", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        wtsapi32.WTSQueryUserToken.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+        wtsapi32.WTSQueryUserToken.restype = wintypes.BOOL
+
+        advapi32.DuplicateTokenEx.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(SECURITY_ATTRIBUTES),
+            ctypes.c_int, ctypes.c_int, ctypes.POINTER(wintypes.HANDLE)
+        ]
+        advapi32.DuplicateTokenEx.restype = wintypes.BOOL
+
+        userenv.CreateEnvironmentBlock.argtypes = [ctypes.POINTER(ctypes.c_void_p), wintypes.HANDLE, wintypes.BOOL]
+        userenv.CreateEnvironmentBlock.restype = wintypes.BOOL
+        userenv.DestroyEnvironmentBlock.argtypes = [ctypes.c_void_p]
+        userenv.DestroyEnvironmentBlock.restype = wintypes.BOOL
+
+        advapi32.CreateProcessAsUserW.argtypes = [
+            wintypes.HANDLE, wintypes.LPCWSTR, wintypes.LPWSTR,
+            ctypes.POINTER(SECURITY_ATTRIBUTES), ctypes.POINTER(SECURITY_ATTRIBUTES),
+            wintypes.BOOL, wintypes.DWORD, ctypes.c_void_p, wintypes.LPCWSTR,
+            ctypes.POINTER(STARTUPINFOW), ctypes.POINTER(PROCESS_INFORMATION)
+        ]
+        advapi32.CreateProcessAsUserW.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        user_tok = wintypes.HANDLE()
+        primary_tok = wintypes.HANDLE()
+        env_block = ctypes.c_void_p()
+        pi = PROCESS_INFORMATION()
+        try:
+            if not wtsapi32.WTSQueryUserToken(sid, ctypes.byref(user_tok)):
+                return False
+            MAXIMUM_ALLOWED = 0x02000000
+            SecurityImpersonation = 2
+            TokenPrimary = 1
+            if not advapi32.DuplicateTokenEx(
+                user_tok, MAXIMUM_ALLOWED, None,
+                SecurityImpersonation, TokenPrimary, ctypes.byref(primary_tok)
+            ):
+                return False
+            has_env = bool(userenv.CreateEnvironmentBlock(ctypes.byref(env_block), primary_tok, False))
+            si = STARTUPINFOW()
+            si.cb = ctypes.sizeof(STARTUPINFOW)
+            si.lpDesktop = "winsta0\\default"
+            si.dwFlags = 0x00000001  # STARTF_USESHOWWINDOW
+            si.wShowWindow = 0       # SW_HIDE
+
+            cmd_str = _agent_launch_cmd()
+            cmd_buf = ctypes.create_unicode_buffer(cmd_str)
+            work_dir = BIN_DIR if os.path.isdir(BIN_DIR) else None
+            flags = NO_WINDOW | (0x00000400 if has_env else 0)  # CREATE_UNICODE_ENVIRONMENT
+            ok = advapi32.CreateProcessAsUserW(
+                primary_tok,
+                None,
+                cmd_buf,
+                None,
+                None,
+                False,
+                flags,
+                env_block if has_env else None,
+                work_dir,
+                ctypes.byref(si),
+                ctypes.byref(pi)
+            )
+            if ok:
+                if pi.hThread:
+                    kernel32.CloseHandle(pi.hThread)
+                if pi.hProcess:
+                    kernel32.CloseHandle(pi.hProcess)
+                return True
+            err = ctypes.get_last_error()
+            log_error(f"CreateProcessAsUserW sid={sid} err={err}")
+            return False
+        finally:
+            if env_block and env_block.value:
+                try:
+                    userenv.DestroyEnvironmentBlock(env_block)
+                except Exception:
+                    pass
+            if primary_tok and primary_tok.value:
+                kernel32.CloseHandle(primary_tok)
+            if user_tok and user_tok.value:
+                kernel32.CloseHandle(user_tok)
+    except Exception:
+        log_error("spawn_agent_in_session: " + traceback.format_exc())
+        return False
+
+
+def ensure_active_console_agent():
+    """v6.0: Проверяет, работает ли агент в текущем активном консольном сеансе Windows.
+    Если пользователь переключился (Fast User Switching) или агент не стартовал —
+    запускает --agent прямо в активном сеансе (session_id) из SYSTEM-службы."""
+    if not IS_WIN:
+        return False
+    active_sid = _active_console_session_id()
+    if active_sid <= 0:
+        return False
+    agents = fresh_agents()
+    for a in agents:
+        if bool(a.get("console")):
+            a_sid = a.get("session_id")
+            if a_sid is None:
+                return True
+            try:
+                if int(a_sid) == active_sid:
+                    return True
+            except Exception:
+                pass
+    # Если мы сами уже в активной пользовательской сессии — просто Popen
+    my_sid = _process_session_id()
+    if my_sid is not None and my_sid == active_sid:
+        try:
+            subprocess.Popen(_agent_launch_cmd(), creationflags=NO_WINDOW)
+            return True
+        except Exception:
+            return False
+    return _spawn_agent_in_session(active_sid)
 
 
 # ====================== HD-СКРИНШОТ И HD-ЗАПИСЬ ЭКРАНА ======================
@@ -3787,10 +4060,13 @@ def agent_main():
         return
     user = re.sub(r"[^\w.-]", "_", os.environ.get("USERNAME", "user"))
     _start_pc_chat_desktop_agent(user)
+    my_sid = _process_session_id()
     is_console = _is_active_console_session()
+    prev_is_console = False
     path = os.path.join(PUB_DIR, f"agent_{user}.json")
     act_path = _activity_path(user)
     scr_path = os.path.join(PUB_DIR, "screen.png")
+    session_scr_path = _session_screen_path(my_sid)
     req_path = os.path.join(PUB_DIR, "screen_req.flag")
     stream_flag = os.path.join(PUB_DIR, "stream.json")
     today = datetime.date.today().isoformat()
@@ -3854,10 +4130,13 @@ def agent_main():
                     "next": 0.0, "started": 0.0, "max": 0})
 
     while True:
-        # Пересчитываем на каждом тике: после переключения пользователя старый агент
-        # больше не консольный и не должен снимать/писать чёрный экран.
-        is_console = _is_active_console_session()
         title, proc = foreground_info()
+        # v6.0: строго проверяем активную консольную сессию и немедленно обновляем экран при переключении пользователя.
+        is_console = _is_active_console_session(has_foreground=bool(title or proc))
+        if is_console and not prev_is_console:
+            last_scr = 0.0
+            last_agent_write = 0.0
+        prev_is_console = is_console
         stream_cfg = None
         try:
             if os.path.exists(stream_flag) and time.time() - os.path.getmtime(stream_flag) < 8:
@@ -3896,7 +4175,8 @@ def agent_main():
                 os.makedirs(PUB_DIR, exist_ok=True)
                 with open(path + ".tmp", "w", encoding="utf-8") as f:
                     json.dump({"ts": time.time(), "title": title, "proc": proc, "user": user,
-                               "script_version": SCRIPT_VERSION, "console": is_console}, f)
+                               "session_id": my_sid, "script_version": SCRIPT_VERSION,
+                               "console": is_console}, f)
                 os.replace(path + ".tmp", path)
             except Exception:
                 pass
@@ -3958,17 +4238,23 @@ def agent_main():
         # Снимок для превью: по запросу телефона/панели либо раз в 20 секунд (а не каждые 4 с).
         want_scr = os.path.exists(req_path) or (time.time() - last_scr > 20)
         if stream_cfg and is_console:
-            # Живой поток: агент пользовательской сессии снимает экран чаще и пишет
-            # screen.png, а SYSTEM-движок отдаёт этот кадр в MJPEG/P2P.
+            # Живой поток: пишем в свой per-session файл (без конфликтов прав с другими учётками) + screen.png.
             try:
                 sw = int(stream_cfg.get("w") or 640)
                 sh = int(stream_cfg.get("h") or 360)
                 sq = int(stream_cfg.get("quality") or 55)
                 frame = capture_screen_frame(sw, sh, quality=sq)
                 if frame:
-                    with open(scr_path + ".tmp", "wb") as f:
+                    with open(session_scr_path + ".tmp", "wb") as f:
                         f.write(frame[0])
-                    os.replace(scr_path + ".tmp", scr_path)
+                    _replace_file_safe(session_scr_path + ".tmp", session_scr_path)
+                    if session_scr_path != scr_path:
+                        try:
+                            with open(scr_path + ".tmp", "wb") as f:
+                                f.write(frame[0])
+                            _replace_file_safe(scr_path + ".tmp", scr_path)
+                        except Exception:
+                            pass
                 last_scr = time.time()
             except Exception:
                 pass
@@ -3983,9 +4269,16 @@ def agent_main():
             frame = capture_screen_frame(800, 450, quality=65)
             if frame:
                 try:
-                    with open(scr_path + ".tmp", "wb") as f:
+                    with open(session_scr_path + ".tmp", "wb") as f:
                         f.write(frame[0])
-                    os.replace(scr_path + ".tmp", scr_path)
+                    _replace_file_safe(session_scr_path + ".tmp", session_scr_path)
+                    if session_scr_path != scr_path:
+                        try:
+                            with open(scr_path + ".tmp", "wb") as f:
+                                f.write(frame[0])
+                            _replace_file_safe(scr_path + ".tmp", scr_path)
+                        except Exception:
+                            pass
                 except Exception:
                     pass
         # --- HD-скриншот: сохраняем кадр в ИСХОДНОМ разрешении монитора ---
@@ -4297,12 +4590,13 @@ def engine_main():
     last_agent_check = 0.0
     while True:
         now = time.time()
-        # Движок сам следит, что агент в активной сессии жив (раз в 15 с).
-        if now - last_agent_check >= 15.0:
+        # v6.0: Движок (SYSTEM) каждые 4 с проверяет активную консольную сессию Windows.
+        # Если пользователь переключился на другую учётку и там нет живого агента —
+        # мгновенно запускает --agent прямо в его интерактивном сеансе через CreateProcessAsUserW!
+        if now - last_agent_check >= 4.0:
             last_agent_check = now
             try:
-                if not fresh_agents():
-                    subprocess.Popen(_agent_launch_cmd(), creationflags=NO_WINDOW)
+                ensure_active_console_agent()
             except Exception:
                 log_error("agent check: " + traceback.format_exc())
         try:
@@ -4593,41 +4887,50 @@ class PanelHandler(http.server.BaseHTTPRequestHandler):
 
 
 def panel_screen(force=False, w=640, h=360, quality=60):
-    """Один кадр экрана ПК (Base64). force=True — запросить свежий кадр прямо сейчас."""
+    """v6.0: Кадр экрана строго от АКТИВНОГО консольного пользователя Windows.
+    Никогда не подменяет экран старым файлом фоновой учётки (например, DONMAX_ 3 дня назад)."""
     req_path = os.path.join(PUB_DIR, "screen_req.flag")
-    scr_path = os.path.join(PUB_DIR, "screen.png")
     started = time.time()
     try:
         os.makedirs(PUB_DIR, exist_ok=True)
-        agent_online = bool(fresh_agents())
-        if force:
+        active_agent = _active_console_agent()
+        if not active_agent:
+            # Пробуем немедленно поднять агента в текущем активном консольном сеансе Windows!
+            if ensure_active_console_agent():
+                wait_spawn = started + (2.5 if force else 0.8)
+                while time.time() < wait_spawn:
+                    active_agent = _active_console_agent()
+                    if active_agent:
+                        break
+                    time.sleep(0.12)
+        agent_online = active_agent is not None
+        if force and agent_online:
             try:
                 with open(req_path, "w", encoding="utf-8") as f:
                     f.write("1")
             except Exception:
                 pass
-            # Агент пользовательской сессии просыпается раз в секунду — ждём его кадр.
-            wait_until = started + (1.5 if agent_online else 0.0)
-            while agent_online and time.time() < wait_until:
-                if os.path.exists(scr_path) and os.path.getmtime(scr_path) >= started:
+            wait_until = time.time() + 1.8
+            while time.time() < wait_until:
+                p_fresh, _ = _resolve_active_screen_path(max_age=3.0)
+                if p_fresh and os.path.getmtime(p_fresh) >= started - 0.2:
                     break
                 time.sleep(0.08)
-        got_fresh = os.path.exists(scr_path) and os.path.getmtime(scr_path) >= started
-        # Прямой захват из SYSTEM-движка НЕ делаем вообще: сессия 0 не имеет
-        # интерактивного рабочего стола, и раньше такой fallback давал чёрный кадр.
-        # Кадр поставляет только агент активной консольной сессии (agent_main).
-        if os.path.exists(scr_path):
+        scr_path, active_agent = _resolve_active_screen_path(max_age=90.0)
+        if scr_path and os.path.exists(scr_path):
             with open(scr_path, "rb") as f:
                 blob = f.read()
             return {
                 "ok": True,
                 "screen_b64": base64.b64encode(blob).decode("ascii"),
                 "fmt": "image/jpeg" if blob[:3] == b"\xff\xd8\xff" else "image/png",
-                "ts": int(os.path.getmtime(scr_path) * 1000)
+                "ts": int(os.path.getmtime(scr_path) * 1000),
+                "screen_user": str((active_agent or {}).get("user") or ""),
+                "session_id": (active_agent or {}).get("session_id")
             }
     except Exception as ex:
         return {"ok": False, "error": str(ex)}
-    return {"ok": False, "error": "Скриншот пока недоступен (сеанс пользователя не активен)"}
+    return {"ok": False, "error": "Активный сеанс пользователя Windows ещё не передал свежий кадр"}
 
 
 def panel_state(csrf, full=True):
@@ -4684,6 +4987,8 @@ def panel_state(csrf, full=True):
     if act_out:
         act_by_date[today_iso] = act_out
     agents = fresh_agents()
+    agents.sort(key=lambda a: (0 if a.get("console") else 1, -float(a.get("ts") or 0)))
+    active_console = _active_console_agent(agents)
     acct = cfg.get("child_account", "") or detect_active_username(cfg)
     tray_on = pc_chat_tray_enabled(cfg)
     if not os.path.exists(CHAT_CONFIG_FILE):
@@ -4699,6 +5004,7 @@ def panel_state(csrf, full=True):
         "pairing_code": str(web.get("pairing_code") or "101-701"),
         "computer_today_sec": int(u["today"].get("__computer__", 0)),
         "computer_total_sec": int(u["total"].get("__computer__", 0)),
+        "active_console_user": str((active_console or {}).get("user") or ""),
         "active_windows": agents,
         "windows_users": list_windows_users(),
         "full": {
@@ -5042,10 +5348,28 @@ def local_ip():
 # по общему коду привязки (pairing_code, по умолчанию 101-701) и паролю администратора.
 P2P_TOPIC_ROOT = "kidsguard/eb6ecfcf/v33_p2p"
 P2P_TOPIC_ROOT_V34 = "kidsguard/eb6ecfcf/v34_p2p"
-# Публичные MQTT-брокеры. Держим соединение с ОБОИМИ одновременно: телефон может
-# подключиться к любому из них, и раньше стороны могли «разойтись» по разным брокерам
-# (команды и кадры экрана просто не доходили).
-P2P_BROKERS = (("broker.hivemq.com", 1883), ("broker.emqx.io", 1883))
+# Публичные MQTT-брокеры. v5.9: broker.emqx.io стоит первым (наиболее стабильный),
+# а дедупликация cmd_id защищает от двойного срабатывания /api/toggle при доставке с двух брокеров.
+P2P_BROKERS = (("broker.emqx.io", 1883), ("broker.hivemq.com", 1883))
+
+_RECENT_PC_CMD_IDS = {}
+_RECENT_PC_CMD_LOCK = threading.Lock()
+
+
+def _is_duplicate_pc_cmd(cmd_id, window_sec=15.0):
+    """Защита от повторного выполнения одной и той же команды (например /api/toggle с двух брокеров)."""
+    cid = str(cmd_id or "").strip()
+    if not cid:
+        return False
+    now = time.time()
+    with _RECENT_PC_CMD_LOCK:
+        stale = [k for k, ts in _RECENT_PC_CMD_IDS.items() if now - ts > window_sec]
+        for k in stale:
+            _RECENT_PC_CMD_IDS.pop(k, None)
+        if cid in _RECENT_PC_CMD_IDS:
+            return True
+        _RECENT_PC_CMD_IDS[cid] = now
+        return False
 
 
 def _mqtt_rem_len(n):
@@ -5279,7 +5603,9 @@ def p2p_vps_bridge_worker(st):
                                     "pc_id": pc_id(),
                                     "screen_b64": scr_auto["screen_b64"],
                                     "fmt": scr_auto.get("fmt", "image/png"),
-                                    "ts": scr_auto.get("ts", int(time.time() * 1000))
+                                    "ts": scr_auto.get("ts", int(time.time() * 1000)),
+                                    "screen_user": scr_auto.get("screen_user", ""),
+                                    "session_id": scr_auto.get("session_id")
                                 }, ensure_ascii=False)
                                 for r in roots:
                                     _ws_send(sock, _mqtt_pub_pkt("%s/pc_screen/%s" % (r, code), scr_json_str, retain=True))
@@ -5371,11 +5697,14 @@ def p2p_vps_bridge_worker(st):
                         action = str(cmd_json.get("action", ""))
                         data = cmd_json.get("data") or {}
                         pwd_in = str(cmd_json.get("password", ""))
+                        cmd_id_in = str(cmd_json.get("cmd_id", ""))
                         auth_error = ""
                         cur_cfg = st.get("cfg") or load_config() or {}
                         if action in ("/api/toggle", "/api/limit", "/api/reset", "/api/fulllock",
                                       "/api/full_lock", "/api/fulllock_schedule", "/api/add", "/api/delete",
                                       "/api/close_tab", "/api/block_tab", "/api/kill_proc"):
+                            if _is_duplicate_pc_cmd(cmd_id_in):
+                                continue
                             if cur_cfg.get("hash") and not (pwd_in and check_password(pwd_in, cur_cfg["salt"], cur_cfg["hash"])):
                                 auth_error = "ПК защищён паролем: укажите пароль панели в настройках ПК"
                             else:
@@ -5412,7 +5741,9 @@ def p2p_vps_bridge_worker(st):
                                     "pc_id": pc_id(),
                                     "screen_b64": scr_res["screen_b64"],
                                     "fmt": scr_res.get("fmt", "image/png"),
-                                    "ts": scr_res.get("ts", int(time.time() * 1000))
+                                    "ts": scr_res.get("ts", int(time.time() * 1000)),
+                                    "screen_user": scr_res.get("screen_user", ""),
+                                    "session_id": scr_res.get("session_id")
                                 }, ensure_ascii=False)
                                 for r in roots:
                                     try:
@@ -5446,7 +5777,9 @@ def p2p_vps_bridge_worker(st):
                                         "pc_id": pc_id(),
                                         "screen_b64": scr_now["screen_b64"],
                                         "fmt": scr_now.get("fmt", "image/png"),
-                                        "ts": scr_now.get("ts", int(time.time() * 1000))
+                                        "ts": scr_now.get("ts", int(time.time() * 1000)),
+                                        "screen_user": scr_now.get("screen_user", ""),
+                                        "session_id": scr_now.get("session_id")
                                     }, ensure_ascii=False)
                                     for r in roots:
                                         try:
@@ -5537,7 +5870,9 @@ def p2p_bridge_worker(st, host, port):
                                 "pc_id": pc_id(),
                                 "screen_b64": scr_auto["screen_b64"],
                                 "fmt": scr_auto.get("fmt", "image/png"),
-                                "ts": scr_auto.get("ts", int(time.time() * 1000))
+                                "ts": scr_auto.get("ts", int(time.time() * 1000)),
+                                "screen_user": scr_auto.get("screen_user", ""),
+                                "session_id": scr_auto.get("session_id")
                             }, ensure_ascii=False)
                             for r in roots:
                                 sock.sendall(_mqtt_pub_pkt(f"{r}/pc_screen/{code}", scr_json_str, retain=True))
@@ -5595,10 +5930,13 @@ def p2p_bridge_worker(st, host, port):
                             action = str(cmd_json.get("action", ""))
                             data = cmd_json.get("data") or {}
                             pwd = str(cmd_json.get("password", ""))
+                            cmd_id_in = str(cmd_json.get("cmd_id", ""))
                             auth_error = ""
                             if action in ("/api/toggle", "/api/limit", "/api/reset", "/api/fulllock",
                                           "/api/full_lock", "/api/fulllock_schedule", "/api/add", "/api/delete",
                                           "/api/close_tab", "/api/block_tab", "/api/kill_proc"):
+                                if _is_duplicate_pc_cmd(cmd_id_in):
+                                    continue
                                 # Если на ПК задан пароль панели — команда ОБЯЗАНА его содержать.
                                 # Раньше пустой пароль проходил проверку, и чужое приложение
                                 # с кодом по умолчанию 101-701 могло менять правила на этом ПК.
@@ -5644,7 +5982,9 @@ def p2p_bridge_worker(st, host, port):
                                         "pc_id": pc_id(),
                                         "screen_b64": scr_res["screen_b64"],
                                         "fmt": scr_res.get("fmt", "image/png"),
-                                        "ts": scr_res.get("ts", int(time.time() * 1000))
+                                        "ts": scr_res.get("ts", int(time.time() * 1000)),
+                                        "screen_user": scr_res.get("screen_user", ""),
+                                        "session_id": scr_res.get("session_id")
                                     }, ensure_ascii=False)
                                     for r in roots:
                                         sock.sendall(_mqtt_pub_pkt(f"{r}/pc_screen/{code}", scr_json_str, retain=True))
@@ -5672,7 +6012,9 @@ def p2p_bridge_worker(st, host, port):
                                             "pc_id": pc_id(),
                                             "screen_b64": scr_now["screen_b64"],
                                             "fmt": scr_now.get("fmt", "image/png"),
-                                            "ts": scr_now.get("ts", int(time.time() * 1000))
+                                            "ts": scr_now.get("ts", int(time.time() * 1000)),
+                                            "screen_user": scr_now.get("screen_user", ""),
+                                            "session_id": scr_now.get("session_id")
                                         }, ensure_ascii=False)
                                         for r in roots:
                                             sock.sendall(_mqtt_pub_pkt(f"{r}/pc_screen/{code}", scr_json_str, retain=True))
@@ -5873,11 +6215,18 @@ def install_background():
             winreg.SetValueEx(k, RUN_NAME, 0, winreg.REG_SZ, cmd + " --agent")
     except Exception as ex:
         errs.append(f"автозапуск агента: {ex}")
+    # v6.0: Дополнительная страховка автозапуска агента при входе ЛЮБОГО пользователя Windows
+    run_hidden(["schtasks", "/Create", "/TN", "HostsBlockerAgentLogon", "/TR", cmd + " --agent",
+                "/SC", "ONLOGON", "/RU", "BUILTIN\\Users", "/F"])
     run_hidden(["schtasks", "/Run", "/TN", ENGINE_TASKS[0][0]])
     try:
         subprocess.Popen(cmd + " --agent", creationflags=NO_WINDOW)  # агент в этом сеансе
     except Exception as ex:
         errs.append(f"агент: {ex}")
+    try:
+        ensure_active_console_agent()
+    except Exception:
+        pass
     return errs
 
 
@@ -5887,6 +6236,8 @@ def uninstall_background():
     for name, _ in ENGINE_TASKS:
         run_hidden(["schtasks", "/End", "/TN", name])
         run_hidden(["schtasks", "/Delete", "/TN", name, "/F"])
+    run_hidden(["schtasks", "/End", "/TN", "HostsBlockerAgentLogon"])
+    run_hidden(["schtasks", "/Delete", "/TN", "HostsBlockerAgentLogon", "/F"])
     run_hidden(["schtasks", "/End", "/TN", "HostsBlockerWatchdog"])
     run_hidden(["schtasks", "/Delete", "/TN", "HostsBlockerWatchdog", "/F"])
     run_hidden(["taskkill", "/F", "/T", "/IM", "HostsBlockerEngine.exe"])

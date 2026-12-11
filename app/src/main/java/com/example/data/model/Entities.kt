@@ -30,7 +30,7 @@ data class ChildProfileEntity(
   val appVersion: String = "3.2.1 Pro",
   val updatePending: Boolean = false,
   val uninstallProtected: Boolean = true,
-  val allowMobileData: Boolean = false,
+  val allowMobileData: Boolean = true,
   val gpsTrackingEnabled: Boolean = false
 )
 

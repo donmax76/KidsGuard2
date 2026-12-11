@@ -853,15 +853,16 @@
       <div class="emu-toolbar-left">
         <span class="emu-dot"></span>
         <div>
-          <div class="emu-label">Android Эмулятор • KidsGuard v3.3.36 Pro.97</div>
-          <div class="emu-sub">Build 237 (API 36) • Оболочка + Ядро (DEX)</div>
+          <div class="emu-label">Android Эмулятор • KidsGuard v3.3.37 Pro 1</div>
+          <div class="emu-sub">Build 10100 (API 36) • Подпись GitHub 42:DF:78</div>
         </div>
       </div>
       <div class="emu-actions">
         <button class="emu-btn" onclick="switchRoleQuick('UNCONFIGURED')" title="Экран выбора роли">Роль</button>
         <button class="emu-btn primary" onclick="switchRoleQuick('PARENT')" id="btn-role-parent">Родитель</button>
         <button class="emu-btn" onclick="switchRoleQuick('CHILD')" id="btn-role-child">Ребёнок</button>
-        <a href="/KidsGuard-v3.3.36-Pro.97.apk" target="_blank" download="KidsGuard-v3.3.36-Pro.97.apk" class="emu-btn primary" title="Скачать реальный APK v3.3.36 Pro.97">⬇️ APK v3.3.36.97</a>
+        <a href="/KidsGuard-v3.3.37-Pro-1.apk" target="_blank" download="KidsGuard-v3.3.37-Pro-1.apk" class="emu-btn primary" title="Скачать реальный APK v3.3.37 Pro 1">⬇️ APK v3.3.37 Pro 1</a>
+        <a href="https://gofile.io/d/HRQTVTPb" target="_blank" class="emu-btn" title="Долгосрочное зеркало Gofile (без входа в Google)">☁️ Gofile APK</a>
         <a href="/KidsGuard-Windows-Pack.zip" target="_blank" download="KidsGuard-Windows-Pack.zip" class="emu-btn emerald" title="Скачать архив Windows (hosts_blocker v5.9 + Родитель ПК v1.2 + автосборщик .exe)">📦 Windows Pack (.zip)</a>
         <a href="/hosts_blocker.py" target="_blank" download="hosts_blocker.py" class="emu-btn" title="Скачать скрипт агента ПК ребёнка v5.9">💻 Агент ПК v5.9</a>
         <a href="/kidsguard_parent.py" target="_blank" download="kidsguard_parent.py" class="emu-btn" title="Скачать программу родителя для Windows v1.2">🖥️ Родитель ПК</a>
@@ -907,11 +908,11 @@
 
   <script>
     // ============================================================================
-    // KIDSGUARD PRO v3.3.36 Pro.97 (Build 237) — 100% REAL LIVE P2P ENGINE
-    // Connected via /api/live & /api/p2p_cmd to broker.hivemq.com:1883
+    // KIDSGUARD PRO v3.3.37 Pro 1 (Build 10100) — 100% REAL LIVE P2P ENGINE
+    // Connected via /api/live & /api/p2p_cmd to broker.emqx.io / broker.hivemq.com
     // ============================================================================
-    const APP_VERSION = "3.3.36 Pro.97";
-    const VERSION_CODE = 237;
+    const APP_VERSION = "3.3.37 Pro 1";
+    const VERSION_CODE = 10100;
 
     const state = {
       deviceRole: "PARENT", // "UNCONFIGURED" | "PARENT" | "CHILD"
@@ -1941,7 +1942,8 @@
           </div>
           <button class="btn-m3 btn-outline" style="width:100%;" onclick="triggerSilentOtaUpdate()">🔄 Обновить Ядро на телефоне ребёнка до v${APP_VERSION}</button>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <a href="/KidsGuard-v3.3.36-Pro.97.apk" target="_blank" download="KidsGuard-v3.3.36-Pro.97.apk" class="btn-m3 btn-slate" style="flex:1;color:var(--cyan-light);text-decoration:none;">⬇️ APK v3.3.36.97 (Прямая)</a>
+            <a href="/KidsGuard-v3.3.37-Pro-1.apk" target="_blank" download="KidsGuard-v3.3.37-Pro-1.apk" class="btn-m3 btn-slate" style="flex:1;color:var(--cyan-light);text-decoration:none;">⬇️ APK v3.3.37 Pro 1 (Прямая)</a>
+            <a href="https://gofile.io/d/HRQTVTPb" target="_blank" class="btn-m3 btn-slate" style="flex:1;color:var(--amber-light);text-decoration:none;">☁️ APK (Gofile)</a>
             <a href="/KidsGuard-Windows-Pack.zip" target="_blank" download="KidsGuard-Windows-Pack.zip" class="btn-m3 btn-slate" style="flex:1;color:var(--emerald-light);text-decoration:none;">📦 Windows Pack (.zip)</a>
           </div>
         </div>
@@ -2653,7 +2655,7 @@
     async function triggerSilentOtaUpdate() {
       const c = getActiveChild();
       await sendPhoneCmd('UPDATE_APP', {
-        payload: `${APP_VERSION}|https://kappa.lol/S4OvuV.apk`,
+        payload: `${APP_VERSION}|https://github.com/donmax76/KidsGuard2/releases/latest/download/KidsGuard-latest.apk`,
         targetVersion: APP_VERSION
       });
       showToast(`🔄 Модуль Ядра (${APP_VERSION}) отправлен на ${c.deviceModel} (тихая замена без переустановки)!`);

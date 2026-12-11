@@ -176,12 +176,12 @@ class SecurityAndAuditPro92Test {
 
   @Test
   fun gpsDefaultOffAndOneTimeMigration_enforcesZeroIdleGpsAndWifiOnly() {
-    // 1. Новые профили ребёнка создаются с GPS ВЫКЛ и Только Wi-Fi по умолчанию
+    // 1. Новые профили ребёнка создаются с GPS ВЫКЛ, но 4G/LTE ВКЛ по умолчанию (v3.3.37 Pro 1)
     val freshChild = ChildProfileEntity(name = "TestChild", age = 10, pairingCode = "122-394")
     assertFalse(freshChild.gpsTrackingEnabled)
-    assertFalse(freshChild.allowMobileData)
+    assertTrue(freshChild.allowMobileData)
     assertFalse(LiveLocationTracker.isGpsTrackingAllowed)
-    assertFalse(BootPrefs.BootConfig().allowMobileData)
+    assertTrue(BootPrefs.BootConfig().allowMobileData)
 
     // 2. Одноразовая миграция Pro.92 срабатывает строго 1 раз на телефоне ребёнка
     assertTrue(BootPrefs.shouldApplyOneTimeGpsReset(alreadyMigrated = false, isChildRole = true))

@@ -62,18 +62,40 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Prepare permanent latest APK asset
+        run: |
+          cp -f app/build/outputs/apk/debug/app-debug.apk KidsGuard-latest.apk
+
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: KidsGuard-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          path: |
+            app/build/outputs/apk/debug/*.apk
+            KidsGuard-latest.apk
           if-no-files-found: error
 
-      - name: Attach APK to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Publish permanent latest APK to GitHub Releases
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || github.event_name == 'workflow_dispatch'
         uses: softprops/action-gh-release@v2
         with:
-          files: app/build/outputs/apk/debug/*.apk
+          tag_name: latest
+          name: KidsGuard Latest APK
+          body: |
+            Автоматически обновляемая постоянная ссылка на актуальный KidsGuard APK:
+            https://github.com/donmax76/KidsGuard2/releases/latest/download/KidsGuard-latest.apk
+          make_latest: true
+          files: |
+            KidsGuard-latest.apk
+            app/build/outputs/apk/debug/*.apk
+
+      - name: Attach APK to GitHub Release (version tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            KidsGuard-latest.apk
+            app/build/outputs/apk/debug/*.apk
           generate_release_notes: true
 
   build-pc-agent:
@@ -105,7 +127,16 @@ jobs:
             hosts_blocker.py
           if-no-files-found: error
 
-      - name: Attach hosts_blocker.exe to GitHub Release
+      - name: Publish latest hosts_blocker.exe to GitHub Releases
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          files: |
+            dist/hosts_blocker.exe
+            hosts_blocker.py
+
+      - name: Attach hosts_blocker.exe to GitHub Release (version tags)
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
@@ -143,7 +174,17 @@ jobs:
             build_windows_exes.bat
           if-no-files-found: error
 
-      - name: Attach KidsGuardParent.exe to GitHub Release
+      - name: Publish latest KidsGuardParent.exe to GitHub Releases
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          files: |
+            dist/KidsGuardParent.exe
+            kidsguard_parent.py
+            build_windows_exes.bat
+
+      - name: Attach KidsGuardParent.exe to GitHub Release (version tags)
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:

@@ -1232,21 +1232,29 @@ fun PcControlScreen(
                 .background(Color.Black.copy(alpha = 0.72f))
                 .padding(horizontal = 8.dp, vertical = 4.dp)
             ) {
+              val screenUserLabel = pcState.screenUser.ifBlank { pcState.activeConsoleUser }
+              val userSuffix = if (screenUserLabel.isNotBlank()) " ($screenUserLabel)" else ""
               Text(
                 text = when {
                   streamStatus.isActive && streamStatus.frames > 0 ->
-                    "🟢 LIVE ПОТОК ${streamStatus.fps} к/с • ${streamStatus.transport} • нажмите для полного экрана"
+                    "🟢 LIVE$userSuffix ${streamStatus.fps} к/с • ${streamStatus.transport} • нажмите для полного экрана"
                   pcScreenBitmap != null ->
-                    "🖥 КАДР ЭКРАНА ПК • нажмите для полного экрана"
+                    "🖥 ЭКРАН ПК$userSuffix • нажмите для полного экрана"
+                  pcState.isOnline && pcState.backgroundOnlyAgentUser.isNotBlank() ->
+                    "⚠️ ПК онлайн (${pcState.pcScriptVersion.ifBlank { "5.8" }}): агент только в фоне (${pcState.backgroundOnlyAgentUser}), для показа экрана обновите ПК до v6.0"
                   pcState.isOnline && pcState.activeWindows.isEmpty() && pcState.pcScriptVersion == "5.8" ->
-                    "⚠️ ПК онлайн (v5.8), но агент сеанса не отвечает — обновите ПК до v5.9"
+                    "⚠️ ПК онлайн (v5.8): агент активного сеанса не запущен, для показа экрана обновите ПК до v6.0"
                   pcState.isOnline ->
-                    "🖥 ОЖИДАНИЕ КАДРА ЧЕРЕЗ ИНТЕРНЕТ (P2P)…"
+                    "🖥 ОЖИДАНИЕ СВЕЖЕГО КАДРА АКТИВНОГО СЕАНСА (P2P)…"
                   else -> "🖥 ПОДКЛЮЧЕНИЕ К ЭКРАНУ ПК…"
                 },
-                color = if (pcScreenBitmap != null) EmeraldShieldLight else CyanLight,
+                color = when {
+                  pcState.isOnline && pcState.backgroundOnlyAgentUser.isNotBlank() -> AmberWarning
+                  pcScreenBitmap != null -> EmeraldShieldLight
+                  else -> CyanLight
+                },
                 fontSize = 9.sp,
-                maxLines = 2,
+                maxLines = 3,
                 overflow = TextOverflow.Ellipsis,
                 fontWeight = FontWeight.ExtraBold
               )
@@ -3069,6 +3077,12 @@ fun PcControlScreen(
       text = {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
           Text(authErr, color = RoseLock, fontSize = 12.sp, lineHeight = 16.sp)
+          Text(
+            "Это пароль, который вы задавали при установке программы на компьютере. Он нужен только для управления блокировками ПК и сайтов с телефона (сохраняется один раз).",
+            color = Slate400,
+            fontSize = 11.sp,
+            lineHeight = 15.sp
+          )
           OutlinedTextField(
             value = quickPwd,
             onValueChange = { quickPwd = it },
