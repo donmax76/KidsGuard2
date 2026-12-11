@@ -775,11 +775,25 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
             if self._serve_custom_file(py_path, 'text/x-python; charset=utf-8', 'hosts_blocker.py', head_only=head_only):
                 return
 
-        if path in ('/kidsguard_lampa.js', '/lampa.js'):
+        if path == '/lampa.js':
+            js_path = os.path.join(DIRECTORY, 'lampa.js')
+            if not os.path.exists(js_path):
+                js_path = os.path.join(DIRECTORY, 'public/lampa.js')
+            if self._serve_custom_file(js_path, 'application/javascript; charset=utf-8', None, head_only=head_only):
+                return
+
+        if path == '/kidsguard_lampa.js':
             js_path = os.path.join(DIRECTORY, 'kidsguard_lampa.js')
             if not os.path.exists(js_path):
                 js_path = os.path.join(DIRECTORY, 'public/kidsguard_lampa.js')
             if self._serve_custom_file(js_path, 'application/javascript; charset=utf-8', None, head_only=head_only):
+                return
+
+        if path == '/lampa_version.json':
+            json_path = os.path.join(DIRECTORY, 'lampa_version.json')
+            if not os.path.exists(json_path):
+                json_path = os.path.join(DIRECTORY, 'public/lampa_version.json')
+            if self._serve_custom_file(json_path, 'application/json; charset=utf-8', None, head_only=head_only):
                 return
 
         if path == '/kidsguard_parent.py':

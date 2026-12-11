@@ -1,0 +1,84 @@
+name: Deploy Lampa Plugin (GitHub Pages + jsDelivr Purge)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'lampa.js'
+      - 'kidsguard_lampa.js'
+      - 'lampa_version.json'
+      - '.github/workflows/deploy-lampa-plugin.yml'
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages-lampa-plugin
+  cancel-in-progress: false
+
+jobs:
+  deploy-pages:
+    name: Publish to GitHub Pages
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Prepare GitHub Pages bundle & live version manifest
+        run: |
+          mkdir -p _lampa_pages
+          cp -f lampa.js _lampa_pages/lampa.js
+          cp -f kidsguard_lampa.js _lampa_pages/kidsguard_lampa.js
+          touch _lampa_pages/.nojekyll
+
+          PLUGIN_VER=$(grep -m1 "var PLUGIN_VERSION" kidsguard_lampa.js | sed -E "s/.*'([^']+)'.*/\1/")
+          if [ -z "$PLUGIN_VER" ]; then PLUGIN_VER="1.1.0"; fi
+          NOW_UTC=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+
+          cat > _lampa_pages/lampa_version.json <<EOF
+          {
+            "version": "${PLUGIN_VER}",
+            "sha": "${GITHUB_SHA}",
+            "pluginFile": "kidsguard_lampa.js",
+            "loaderFile": "lampa.js",
+            "updatedAt": "${NOW_UTC}"
+          }
+          EOF
+
+          cat > _lampa_pages/index.html <<EOF
+          <!doctype html>
+          <html lang="ru"><head><meta charset="utf-8"><title>KidsGuard Lampa Plugin</title></head>
+          <body style="font-family:sans-serif;background:#0F172A;color:#F8FAFC;padding:24px;">
+          <h2>KidsGuard Parent Plugin for Lampa TV (v${PLUGIN_VER})</h2>
+          <p>Постоянная ссылка GitHub Pages: <code>https://donmax76.github.io/KidsGuard2/lampa.js</code></p>
+          <p>Постоянная ссылка jsDelivr CDN: <code>https://cdn.jsdelivr.net/gh/donmax76/KidsGuard2@main/lampa.js</code></p>
+          </body></html>
+          EOF
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _lampa_pages
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+  purge-jsdelivr:
+    name: Auto-purge jsDelivr CDN cache
+    runs-on: ubuntu-latest
+    steps:
+      - name: Purge jsDelivr @main cache for loader, plugin, and manifest
+        run: |
+          curl -fsSL "https://purge.jsdelivr.net/gh/donmax76/KidsGuard2@main/lampa.js" || true
+          curl -fsSL "https://purge.jsdelivr.net/gh/donmax76/KidsGuard2@main/kidsguard_lampa.js" || true
+          curl -fsSL "https://purge.jsdelivr.net/gh/donmax76/KidsGuard2@main/lampa_version.json" || true

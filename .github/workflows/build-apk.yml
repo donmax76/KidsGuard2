@@ -85,13 +85,16 @@ jobs:
             Автоматически обновляемая постоянная ссылка на актуальный KidsGuard APK:
             https://github.com/donmax76/KidsGuard2/releases/latest/download/KidsGuard-latest.apk
 
-            Постоянная ссылка плагина KidsGuard для Lampa TV (CDN):
-            https://cdn.jsdelivr.net/gh/donmax76/KidsGuard2@main/kidsguard_lampa.js
+            Постоянные автообновляемые ссылки плагина KidsGuard для Lampa TV (ввести один раз):
+            • jsDelivr CDN: https://cdn.jsdelivr.net/gh/donmax76/KidsGuard2@main/lampa.js
+            • GitHub Pages: https://donmax76.github.io/KidsGuard2/lampa.js
           make_latest: true
           files: |
             KidsGuard-latest.apk
             app/build/outputs/apk/debug/*.apk
+            lampa.js
             kidsguard_lampa.js
+            lampa_version.json
 
       - name: Attach APK to GitHub Release (version tags)
         if: startsWith(github.ref, 'refs/tags/v')

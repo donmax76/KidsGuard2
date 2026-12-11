@@ -1,16 +1,18 @@
 /**
  * KidsGuard Parent Plugin for Lampa TV (Universal: Android TV, Samsung Tizen, LG WebOS, Web)
- * Version: 1.0.0 (Protocol compatible with KidsGuard 3.3.37 Pro 9 & Windows Hosts Blocker v5/v6)
+ * Version: 1.1.0 (Full-screen 100%, All Phone & PC Apps + Time Limits, Interactive Map,
+ *                 Fullscreen Screen Viewer, Built-in Settings, Masked Passwords, Session PIN)
  *
- * Permanent CDN URL (after GitHub push):
- *   https://cdn.jsdelivr.net/gh/donmax76/KidsGuard2@main/kidsguard_lampa.js
+ * Permanent Auto-Updating URLs (add ONCE in Lampa):
+ *   jsDelivr CDN:  https://cdn.jsdelivr.net/gh/donmax76/KidsGuard2@main/lampa.js
+ *   GitHub Pages:  https://donmax76.github.io/KidsGuard2/lampa.js
  *
- * Self-contained ES5 script with zero external dependencies and built-in MQTT 3.1.1 over WSS.
+ * Self-contained strict ES5 script with zero external dependencies and built-in MQTT 3.1.1 over WSS.
  */
 (function (root) {
     'use strict';
 
-    var PLUGIN_VERSION = '1.0.1';
+    var PLUGIN_VERSION = '1.1.0';
     var PLUGIN_ID = 'kidsguard_lampa_parent';
 
     var TOPIC_V34 = 'kidsguard/eb6ecfcf/v34_p2p';
@@ -70,6 +72,16 @@
         return trimStr(code);
     }
 
+    function maskSecret(str, emptyText) {
+        var s = trimStr(str);
+        if (!s) return emptyText || 'Не задан';
+        var len = Math.min(Math.max(s.length, 4), 10);
+        var out = '';
+        var i;
+        for (i = 0; i < len; i++) out += '•';
+        return out;
+    }
+
     function escapeHtml(str) {
         return String(str === null || str === undefined ? '' : str)
             .replace(/&/g, '&amp;')
@@ -89,6 +101,12 @@
         return pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
     }
 
+    function formatShortTime(ts) {
+        if (!ts || ts <= 0) return '—';
+        var d = new Date(ts);
+        return pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+    }
+
     function formatAgo(ts) {
         if (!ts || ts <= 0) return 'нет данных';
         var sec = Math.floor((nowMs() - ts) / 1000);
@@ -99,6 +117,39 @@
         if (min < 60) return min + ' мин назад';
         var hr = Math.floor(min / 60);
         return hr + ' ч назад';
+    }
+
+    function formatMinutesRu(mins) {
+        var m = parseInt(mins || 0, 10) || 0;
+        if (m <= 0) return '0 мин';
+        if (m < 60) return m + ' мин';
+        var h = Math.floor(m / 60);
+        var rem = m % 60;
+        return rem > 0 ? (h + ' ч ' + rem + ' мин') : (h + ' ч');
+    }
+
+    function normalizeHmTime(raw) {
+        var clean = trimStr(raw);
+        if (!clean) return '';
+        var norm = clean.replace(/[.\-\s]+/g, ':');
+        var parts = norm.split(':');
+        if (parts.length !== 2) return null;
+        var h = parseInt(parts[0], 10);
+        var m = parseInt(parts[1], 10);
+        if (isNaN(h) || isNaN(m) || h < 0 || h > 23 || m < 0 || m > 59) return null;
+        return pad2(h) + ':' + pad2(m);
+    }
+
+    function computeQuickAllowWindow(hours, baseDate) {
+        var safeH = parseInt(hours || 1, 10) || 1;
+        if (safeH < 1) safeH = 1;
+        if (safeH > 23) safeH = 23;
+        var start = baseDate ? new Date(baseDate.getTime()) : new Date();
+        var end = new Date(start.getTime() + safeH * 3600000);
+        return {
+            from: pad2(start.getHours()) + ':' + pad2(start.getMinutes()),
+            to: pad2(end.getHours()) + ':' + pad2(end.getMinutes())
+        };
     }
 
     function safeJsonParse(str) {
@@ -116,6 +167,17 @@
         if (!raw || isNaN(raw) || raw <= 0) return 0;
         if (raw < 10000000000) return Math.floor(raw * 1000);
         return Math.floor(raw);
+    }
+
+    function isValidGpsCoord(lat, lng) {
+        var la = Number(lat);
+        var ln = Number(lng);
+        if (isNaN(la) || isNaN(ln)) return false;
+        if (la === 0 && ln === 0) return false;
+        if (Math.abs(la) > 85.05 || Math.abs(ln) > 180) return false;
+        // Filter standard Android emulator Mountain View coordinates
+        if (Math.abs(la - 37.421998) < 0.02 && Math.abs(ln - (-122.084)) < 0.02) return false;
+        return true;
     }
 
     // Pure ES5 UTF-8 encoder/decoder (no TextEncoder/TextDecoder dependency for old Tizen/WebOS)
@@ -196,6 +258,27 @@
         return out;
     }
 
+    // Pure ES5 Web Mercator projection for zero-dependency Smart TV Map (Scheme + Satellite)
+    var MapMath = {
+        latLngToWorldPx: function (lat, lng, zoom) {
+            var clampedLat = Math.max(-85.0511, Math.min(85.0511, Number(lat) || 0));
+            var sinLat = Math.sin(clampedLat * Math.PI / 180);
+            var scale = 256 * Math.pow(2, zoom);
+            var x = ((Number(lng) + 180) / 360) * scale;
+            var y = (0.5 - Math.log((1 + sinLat) / (1 - sinLat)) / (4 * Math.PI)) * scale;
+            return { x: x, y: y };
+        },
+        getTileUrl: function (layer, z, x, y) {
+            var maxTile = Math.pow(2, z);
+            var wrappedX = ((x % maxTile) + maxTile) % maxTile;
+            if (y < 0 || y >= maxTile) return '';
+            if (layer === 'satellite') {
+                return 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/' + z + '/' + y + '/' + wrappedX;
+            }
+            return 'https://tile.openstreetmap.org/' + z + '/' + wrappedX + '/' + y + '.png';
+        }
+    };
+
     // =========================================================================
     // 2. BUILT-IN MQTT 3.1.1 BINARY CODEC (Zero External Dependencies)
     // =========================================================================
@@ -238,7 +321,7 @@
             var i;
             for (i = 0; i < topics.length; i++) {
                 parts.push(MqttCodec.encodeString(topics[i]));
-                parts.push(new Uint8Array([0x00])); // QoS 0
+                parts.push(new Uint8Array([0x00]));
             }
             var body = concatUint8(parts);
             var rem = MqttCodec.encodeRemainingLength(body.length);
@@ -262,10 +345,6 @@
             return new Uint8Array([0x40, 0x02, (packetId >> 8) & 0xFF, packetId & 0xFF]);
         },
 
-        /**
-         * Parses zero or more complete MQTT packets from a byte buffer.
-         * Returns { packets: Array, remaining: Uint8Array }
-         */
         parseStream: function (buffer) {
             var packets = [];
             var pos = 0;
@@ -294,7 +373,6 @@
                     multiplier *= 128;
                     guard++;
                     if (guard > 4) {
-                        // Malformed packet: drop buffer cleanly
                         return { packets: packets, remaining: new Uint8Array(0) };
                     }
                 }
@@ -307,13 +385,11 @@
                 var payloadEnd = idx + remLen;
 
                 if (pktType === 2) {
-                    // CONNACK
                     packets.push({
                         type: 'CONNACK',
                         returnCode: remLen >= 2 ? buffer[payloadStart + 1] : 0
                     });
                 } else if (pktType === 3) {
-                    // PUBLISH
                     var qos = (flags >> 1) & 0x03;
                     var retainFlag = (flags & 0x01) === 1;
                     if (remLen >= 2) {
@@ -373,6 +449,7 @@
         this.reconnectTimer = null;
         this.reconnectDelay = 3000;
         this.topics = [];
+        this.useSubprotocol = true;
     }
 
     MqttBrokerSocket.prototype.setTopics = function (topics) {
@@ -460,9 +537,7 @@
             }
         };
 
-        ws.onerror = function () {
-            // handled by onclose
-        };
+        ws.onerror = function () {};
 
         ws.onclose = function () {
             if (self.ws !== ws) return;
@@ -470,7 +545,6 @@
             self.connected = false;
             self.clearTimers();
             if (!wasConnected) {
-                // Alternate subprotocol mode on failed handshake for older Smart TV WebViews
                 self.useSubprotocol = !useSub;
             }
             if (wasConnected && self.handlers.onStatus) {
@@ -605,9 +679,17 @@
                 activeApp: '—',
                 isLocked: false,
                 lockUpdatedAtMs: 0,
+                dailyScreenLimitMinutes: 0,
+                usedMinutesToday: 0,
                 lastContactMs: 0,
-                apps: [],
-                appsFilter: 'all', // 'all' | 'blocked'
+                lat: 0,
+                lng: 0,
+                address: '',
+                locationUpdatedAtMs: 0,
+                locationHistory: [], // { lat, lng, address, ts, speedKmh }
+                apps: [], // { packageName, appName, isBlocked, dailyLimitMinutes, usedMinutesToday }
+                appsFilter: 'all', // 'all' | 'blocked' | 'open' | 'limited'
+                appsSearch: '',
                 screenBase64: '',
                 screenAppName: '',
                 screenReceivedAtMs: 0,
@@ -624,17 +706,42 @@
                 activeWindow: '—',
                 fullLocked: false,
                 fullLockText: 'без ограничений',
+                fullLock: {
+                    now: false,
+                    blocked: false,
+                    text: 'без ограничений',
+                    childAccount: '',
+                    daily: 0,
+                    total: 0,
+                    from: '',
+                    to: ''
+                },
                 childAccount: '',
-                entries: [],
+                entries: [], // { name, enabled, blocked, text, todaySec, totalSec, limit: { daily, total, from, to, closeTab } }
+                entriesFilter: 'all', // 'all' | 'blocked' | 'open'
                 screenBase64: '',
                 screenReceivedAtMs: 0,
                 lastContactMs: 0,
                 authError: '',
                 pendingAction: ''
             },
-            events: [], // { id, kind: 'sos'|'alert'|'chat_child'|'chat_parent'|'chat_pc', title, text, ts }
+            map: {
+                layer: 'scheme', // 'scheme' | 'satellite'
+                zoom: 15,
+                centerLat: 0,
+                centerLng: 0,
+                selectedIdx: -1
+            },
+            events: [],
             unreadAlerts: 0,
-            lastStatusNote: ''
+            updater: {
+                checking: false,
+                checkedAtMs: 0,
+                hasUpdate: false,
+                latestVersion: '',
+                latestSha: '',
+                statusText: 'Нажмите OK для проверки новой версии'
+            }
         };
     }
 
@@ -646,6 +753,142 @@
     var liveStreamKeepAliveTimer = null;
     var statusWatchdogTimer = null;
     var lastNotyTs = 0;
+
+    // Session-only PIN unlock flag stored strictly in RAM (resets when Lampa exits!)
+    var pinUnlockedThisSession = false;
+
+    function getLoadedCommitSha() {
+        try {
+            if (root.KidsGuardLampaLoader && typeof root.KidsGuardLampaLoader.getLoadedMeta === 'function') {
+                var meta = root.KidsGuardLampaLoader.getLoadedMeta();
+                if (meta && meta.sha) return trimStr(meta.sha);
+            }
+        } catch (e) {}
+        return trimStr(getStorage('kidsguard_loader_last_sha', ''));
+    }
+
+    function compareSemver(a, b) {
+        var pa = trimStr(a).split('.');
+        var pb = trimStr(b).split('.');
+        var len = Math.max(pa.length, pb.length);
+        var i, na, nb;
+        for (i = 0; i < len; i++) {
+            na = parseInt(pa[i] || '0', 10) || 0;
+            nb = parseInt(pb[i] || '0', 10) || 0;
+            if (na > nb) return 1;
+            if (na < nb) return -1;
+        }
+        return 0;
+    }
+
+    function xhrGetJsonSimple(url, timeoutMs, cb) {
+        var done = false;
+        function finish(err, data) {
+            if (done) return;
+            done = true;
+            cb(err, data);
+        }
+        try {
+            var xhr = new XMLHttpRequest();
+            xhr.open('GET', url, true);
+            xhr.timeout = timeoutMs || 4500;
+            xhr.onreadystatechange = function () {
+                if (xhr.readyState !== 4) return;
+                if (xhr.status >= 200 && xhr.status < 300 && xhr.responseText) {
+                    var parsed = safeJsonParse(xhr.responseText);
+                    if (parsed) { finish(null, parsed); return; }
+                }
+                finish(new Error('HTTP ' + xhr.status), null);
+            };
+            xhr.ontimeout = function () { finish(new Error('timeout'), null); };
+            xhr.onerror = function () { finish(new Error('network'), null); };
+            xhr.send();
+        } catch (e) {
+            finish(e, null);
+        }
+    }
+
+    function checkPluginUpdate(cb) {
+        if (state.updater.checking) return;
+        state.updater.checking = true;
+        state.updater.statusText = 'Проверка обновлений на GitHub…';
+        notifyUI('updater_check');
+
+        function handleResult(res) {
+            state.updater.checking = false;
+            state.updater.checkedAtMs = nowMs();
+            if (!res || !res.ok) {
+                state.updater.hasUpdate = false;
+                state.updater.statusText = 'Не удалось связаться с GitHub (проверьте интернет)';
+                showLampaToast('KidsGuard: не удалось проверить обновление');
+                notifyUI('updater_done');
+                if (typeof cb === 'function') cb(res || { ok: false, hasUpdate: false });
+                return;
+            }
+            state.updater.hasUpdate = !!res.hasUpdate;
+            state.updater.latestVersion = trimStr(res.latestVersion || '');
+            state.updater.latestSha = trimStr(res.latestSha || '');
+            var shortNew = state.updater.latestSha ? state.updater.latestSha.slice(0, 7) : '';
+            if (state.updater.hasUpdate) {
+                var label = (state.updater.latestVersion ? ('v' + state.updater.latestVersion + ' ') : '') + (shortNew ? ('#' + shortNew) : '');
+                state.updater.statusText = 'Доступно обновление ' + trimStr(label) + ' — нажмите OK для установки';
+                showLampaToast('Доступно обновление KidsGuard ' + trimStr(label));
+            } else {
+                state.updater.statusText = 'Установлена актуальная версия v' + PLUGIN_VERSION + (shortNew ? (' (#' + shortNew + ')') : '');
+                showLampaToast('У вас последняя версия KidsGuard v' + PLUGIN_VERSION);
+            }
+            notifyUI('updater_done');
+            if (typeof cb === 'function') cb(res);
+        }
+
+        if (root.KidsGuardLampaLoader && typeof root.KidsGuardLampaLoader.checkForUpdate === 'function') {
+            root.KidsGuardLampaLoader.checkForUpdate(handleResult);
+            return;
+        }
+
+        var ts = nowMs();
+        var curSha = getLoadedCommitSha();
+        xhrGetJsonSimple('https://donmax76.github.io/KidsGuard2/lampa_version.json?t=' + ts, 3500, function (errP, man) {
+            if (!errP && man && typeof man === 'object' && (man.sha || man.version)) {
+                var pSha = trimStr(man.sha || '');
+                var pVer = trimStr(man.version || '');
+                var newer = (pVer && compareSemver(pVer, PLUGIN_VERSION) > 0) || (pSha && curSha && pSha.toLowerCase() !== curSha.toLowerCase());
+                handleResult({ ok: true, hasUpdate: !!newer, currentVersion: PLUGIN_VERSION, currentSha: curSha, latestVersion: pVer, latestSha: pSha, source: 'github_pages' });
+                return;
+            }
+            xhrGetJsonSimple('https://api.github.com/repos/donmax76/KidsGuard2/commits/main?t=' + ts, 4500, function (errA, cObj) {
+                if (!errA && cObj && cObj.sha) {
+                    var aSha = trimStr(cObj.sha);
+                    var newerA = !!(curSha && aSha.toLowerCase() !== curSha.toLowerCase());
+                    handleResult({ ok: true, hasUpdate: newerA, currentVersion: PLUGIN_VERSION, currentSha: curSha, latestVersion: '', latestSha: aSha, source: 'github_api' });
+                    return;
+                }
+                handleResult({ ok: false, hasUpdate: false });
+            });
+        });
+    }
+
+    function applyPluginUpdate() {
+        var sha = trimStr(state.updater.latestSha || '');
+        if (root.KidsGuardLampaLoader && typeof root.KidsGuardLampaLoader.applyUpdateAndReload === 'function') {
+            root.KidsGuardLampaLoader.applyUpdateAndReload(sha);
+            return true;
+        }
+        if (sha) {
+            setStorage('kidsguard_loader_last_sha', sha);
+        }
+        showLampaToast('Перезапуск Lampa для загрузки обновления…');
+        setTimeout(function () {
+            try {
+                if (root.location && typeof root.location.reload === 'function') {
+                    root.location.reload(true);
+                }
+            } catch (e) {
+                try { if (root.location) root.location.reload(); } catch (e2) {}
+            }
+        }, 400);
+        return true;
+    }
 
     function notifyUI(reason) {
         var i;
@@ -756,7 +999,10 @@
         }
         if (topic && state.child.id > 0) {
             var tail = topic.split('/').pop();
-            if (String(tail) === String(state.child.id)) {
+            if (String(tail) === String(state.child.id) ||
+                String(tail) === ('apps_' + state.child.id) ||
+                String(tail) === ('policy_' + state.child.id) ||
+                String(tail) === ('chat_' + state.child.id)) {
                 return true;
             }
         }
@@ -773,6 +1019,93 @@
             state.events = state.events.slice(0, 40);
         }
         return true;
+    }
+
+    function recordLocationPoint(lat, lng, address, ts, speedKmh) {
+        if (!isValidGpsCoord(lat, lng)) return;
+        var la = Number(lat);
+        var ln = Number(lng);
+        var cleanAddr = trimStr(address || '');
+        var t = ts || nowMs();
+        var hist = state.child.locationHistory;
+        var i;
+        for (i = 0; i < hist.length; i++) {
+            if (Math.abs(hist[i].ts - t) < 2500) {
+                if (cleanAddr && !hist[i].address) hist[i].address = cleanAddr;
+                return;
+            }
+        }
+        hist.unshift({
+            lat: la,
+            lng: ln,
+            address: cleanAddr || ('GPS: ' + la.toFixed(5) + ', ' + ln.toFixed(5)),
+            ts: t,
+            speedKmh: Number(speedKmh || 0) || 0
+        });
+        hist.sort(function (a, b) { return b.ts - a.ts; });
+        if (hist.length > 50) {
+            state.child.locationHistory = hist.slice(0, 50);
+        }
+        if (t >= state.child.locationUpdatedAtMs || !isValidGpsCoord(state.child.lat, state.child.lng)) {
+            state.child.lat = la;
+            state.child.lng = ln;
+            if (cleanAddr) state.child.address = cleanAddr;
+            state.child.locationUpdatedAtMs = t;
+            if (!isValidGpsCoord(state.map.centerLat, state.map.centerLng) || state.map.selectedIdx === -1) {
+                state.map.centerLat = la;
+                state.map.centerLng = ln;
+            }
+        }
+    }
+
+    function ingestAppsArray(arr) {
+        if (!arr || !arr.length) return;
+        var normalized = [];
+        var seenPkg = {};
+        var ai, a, pkgKey;
+        for (ai = 0; ai < arr.length; ai++) {
+            a = arr[ai];
+            if (!a || !a.packageName) continue;
+            pkgKey = trimStr(a.packageName).toLowerCase();
+            if (!pkgKey || seenPkg[pkgKey]) continue;
+            seenPkg[pkgKey] = true;
+            normalized.push({
+                packageName: trimStr(a.packageName),
+                appName: trimStr(a.appName || a.name || a.packageName),
+                isBlocked: !!a.isBlocked,
+                dailyLimitMinutes: parseInt(a.dailyLimitMinutes || 0, 10) || 0,
+                usedMinutesToday: parseInt(a.usedMinutesToday || 0, 10) || 0
+            });
+        }
+        normalized.sort(function (x, y) {
+            if (x.isBlocked !== y.isBlocked) return x.isBlocked ? -1 : 1;
+            var xLim = x.dailyLimitMinutes > 0 ? 1 : 0;
+            var yLim = y.dailyLimitMinutes > 0 ? 1 : 0;
+            if (xLim !== yLim) return yLim - xLim;
+            return x.appName.toLowerCase() < y.appName.toLowerCase() ? -1 : 1;
+        });
+        state.child.apps = normalized;
+        notifyUI('apps_list');
+    }
+
+    function downloadBlobApps(blobKey) {
+        if (!blobKey || typeof XMLHttpRequest === 'undefined') return;
+        try {
+            var xhr = new XMLHttpRequest();
+            xhr.open('GET', 'https://bytebin.lucko.me/' + encodeURIComponent(blobKey), true);
+            xhr.timeout = 8000;
+            xhr.onreadystatechange = function () {
+                if (xhr.readyState === 4 && xhr.status === 200 && xhr.responseText) {
+                    var parsed = safeJsonParse(xhr.responseText);
+                    if (parsed && parsed.length) {
+                        ingestAppsArray(parsed);
+                    } else if (parsed && parsed.apps && parsed.apps.length) {
+                        ingestAppsArray(parsed.apps);
+                    }
+                }
+            };
+            xhr.send();
+        } catch (e) {}
     }
 
     function handleIncomingMqtt(brokerId, topic, rawPayload, isRetain) {
@@ -826,11 +1159,26 @@
             if (typeof msg.screenOn === 'boolean') {
                 state.child.screenOn = msg.screenOn;
             }
+            if (typeof msg.dailyScreenLimitMinutes === 'number' && msg.dailyScreenLimitMinutes >= 0) {
+                state.child.dailyScreenLimitMinutes = Math.round(msg.dailyScreenLimitMinutes);
+            }
+            if (typeof msg.usedMinutesToday === 'number' && msg.usedMinutesToday >= 0) {
+                state.child.usedMinutesToday = Math.round(msg.usedMinutesToday);
+            }
+            // Ingest GPS location from CHILD_STATE / CHILD_PATCH / CHILD_PONG
+            var sLat = msg.lastLocationLat !== undefined ? msg.lastLocationLat : (msg.lat !== undefined ? msg.lat : msg.latitude);
+            var sLng = msg.lastLocationLng !== undefined ? msg.lastLocationLng : (msg.lng !== undefined ? msg.lng : msg.longitude);
+            var sAddr = trimStr(msg.lastLocationAddress || msg.address || '');
+            if (isValidGpsCoord(sLat, sLng)) {
+                recordLocationPoint(sLat, sLng, sAddr, pktTs, 0);
+            } else if (sAddr && !state.child.address) {
+                state.child.address = sAddr;
+            }
             if (!isRetain || isLivePong || Math.abs(now - pktTs) < 90000) {
                 state.child.online = true;
                 state.child.lastContactMs = now;
             }
-            // Live CHILD_PONG lock reconciliation (KidsGuard 3.3.37 Pro 9 parity)
+            // Live CHILD_PONG lock reconciliation
             if (type === 'CHILD_PONG' && typeof msg.isDeviceLocked === 'boolean') {
                 var lockTs = Number(msg.lockUpdatedAtMs || pktTs || 0);
                 if (lockTs >= state.child.lockUpdatedAtMs || (now - state.child.lockUpdatedAtMs > 4000 && isLivePong)) {
@@ -843,15 +1191,45 @@
             return;
         }
 
+        if (type === 'LOC_HISTORY') {
+            var hLat = msg.lat !== undefined ? msg.lat : msg.latitude;
+            var hLng = msg.lng !== undefined ? msg.lng : msg.longitude;
+            var hAddr = trimStr(msg.address || msg.title || '');
+            if (isValidGpsCoord(hLat, hLng)) {
+                recordLocationPoint(hLat, hLng, hAddr, pktTs, msg.speedKmh || 0);
+                notifyUI('loc_history');
+            }
+            return;
+        }
+
         if (type === 'LOCK_STATE' || topic.indexOf(TOPIC_V34 + '/lock/') === 0) {
             var locked = !!msg.isDeviceLocked;
-            // Protect against stale retained LOCK_STATE=true older than 10 minutes
             if (locked && isRetain && (now - pktTs) > 600000) return;
             if (pktTs >= state.child.lockUpdatedAtMs) {
                 state.child.isLocked = locked;
                 state.child.lockUpdatedAtMs = pktTs;
                 state.child.pendingCmd = '';
                 notifyUI('child_lock');
+            }
+            return;
+        }
+
+        if (type === 'APP_PATCH') {
+            var pPkg = trimStr(msg.packageName || '').toLowerCase();
+            if (pPkg && state.child.apps.length > 0) {
+                var pi;
+                for (pi = 0; pi < state.child.apps.length; pi++) {
+                    if (state.child.apps[pi].packageName.toLowerCase() === pPkg) {
+                        if (typeof msg.isBlocked === 'boolean') {
+                            state.child.apps[pi].isBlocked = msg.isBlocked;
+                        }
+                        if (typeof msg.dailyLimitMinutes === 'number') {
+                            state.child.apps[pi].dailyLimitMinutes = Math.max(0, Math.round(msg.dailyLimitMinutes));
+                        }
+                        break;
+                    }
+                }
+                notifyUI('app_patch');
             }
             return;
         }
@@ -865,14 +1243,26 @@
                     state.child.pendingCmd = '';
                 }
             }
-            if (msg.blockedPackages && msg.blockedPackages.length !== undefined && state.child.apps.length > 0) {
+            if (state.child.apps.length > 0) {
                 var blockedMap = {};
-                var bi;
-                for (bi = 0; bi < msg.blockedPackages.length; bi++) {
-                    blockedMap[String(msg.blockedPackages[bi])] = true;
+                var hasBlockedArr = msg.blockedPackages && msg.blockedPackages.length !== undefined;
+                var bi, pkgLow;
+                if (hasBlockedArr) {
+                    for (bi = 0; bi < msg.blockedPackages.length; bi++) {
+                        blockedMap[String(msg.blockedPackages[bi]).toLowerCase()] = true;
+                    }
                 }
+                var limitsObj = msg.appLimits || {};
                 for (bi = 0; bi < state.child.apps.length; bi++) {
-                    state.child.apps[bi].isBlocked = !!blockedMap[state.child.apps[bi].packageName];
+                    pkgLow = state.child.apps[bi].packageName.toLowerCase();
+                    if (hasBlockedArr) {
+                        state.child.apps[bi].isBlocked = !!blockedMap[pkgLow];
+                    }
+                    if (limitsObj[pkgLow] !== undefined) {
+                        state.child.apps[bi].dailyLimitMinutes = parseInt(limitsObj[pkgLow], 10) || 0;
+                    } else if (limitsObj[state.child.apps[bi].packageName] !== undefined) {
+                        state.child.apps[bi].dailyLimitMinutes = parseInt(limitsObj[state.child.apps[bi].packageName], 10) || 0;
+                    }
                 }
             }
             notifyUI('policy_sync');
@@ -882,24 +1272,9 @@
         if (type === 'APPS_LIST') {
             var arr = msg.apps || msg.list || [];
             if (arr && arr.length > 0) {
-                var normalized = [];
-                var ai, a;
-                for (ai = 0; ai < arr.length; ai++) {
-                    a = arr[ai];
-                    if (!a || !a.packageName) continue;
-                    normalized.push({
-                        packageName: String(a.packageName),
-                        appName: trimStr(a.appName || a.name || a.packageName),
-                        isBlocked: !!a.isBlocked,
-                        usedMinutesToday: parseInt(a.usedMinutesToday || 0, 10) || 0
-                    });
-                }
-                normalized.sort(function (x, y) {
-                    if (x.isBlocked !== y.isBlocked) return x.isBlocked ? -1 : 1;
-                    return x.appName.toLowerCase() < y.appName.toLowerCase() ? -1 : 1;
-                });
-                state.child.apps = normalized;
-                notifyUI('apps_list');
+                ingestAppsArray(arr);
+            } else if (msg.blobKey) {
+                downloadBlobApps(trimStr(msg.blobKey));
             }
             return;
         }
@@ -922,7 +1297,7 @@
         }
 
         if (type === 'ALERT') {
-            if (Math.abs(now - pktTs) > 900000) return; // ignore alerts older than 15m
+            if (Math.abs(now - pktTs) > 900000) return;
             var aKey = 'alert_' + pktTs + '_' + trimStr(msg.alertType || '');
             if (markPacketSeen(aKey)) return;
             var alertType = trimStr(msg.alertType || 'GENERAL');
@@ -1004,6 +1379,16 @@
         state.pc.fullLocked = !!(full.now || full.blocked);
         state.pc.fullLockText = trimStr(full.text || (state.pc.fullLocked ? 'заблокирован' : 'без ограничений'));
         if (full.child_account) state.pc.childAccount = trimStr(full.child_account);
+        state.pc.fullLock = {
+            now: !!full.now,
+            blocked: !!full.blocked,
+            text: state.pc.fullLockText,
+            childAccount: trimStr(full.child_account || state.pc.childAccount || ''),
+            daily: parseInt(full.daily || 0, 10) || 0,
+            total: parseInt(full.total || 0, 10) || 0,
+            from: trimStr(full.from || ''),
+            to: trimStr(full.to || '')
+        };
 
         if (msg.active_console_user) {
             state.pc.activeUser = trimStr(msg.active_console_user);
@@ -1033,15 +1418,25 @@
 
         if (msg.entries && msg.entries.length > 0) {
             var list = [];
-            var ei, ent;
+            var ei, ent, lim;
             for (ei = 0; ei < msg.entries.length; ei++) {
                 ent = msg.entries[ei];
                 if (!ent || !ent.name) continue;
+                lim = ent.limit || {};
                 list.push({
                     name: trimStr(ent.name),
                     enabled: !!ent.enabled,
                     blocked: !!ent.blocked,
-                    text: trimStr(ent.text || '')
+                    text: trimStr(ent.text || ''),
+                    todaySec: parseInt(ent.today_sec || 0, 10) || 0,
+                    totalSec: parseInt(ent.total_sec || 0, 10) || 0,
+                    limit: {
+                        daily: parseInt(lim.daily || 0, 10) || 0,
+                        total: parseInt(lim.total || 0, 10) || 0,
+                        from: trimStr(lim.from || ''),
+                        to: trimStr(lim.to || ''),
+                        closeTab: lim.close_tab !== false
+                    }
                 });
             }
             state.pc.entries = list;
@@ -1097,7 +1492,7 @@
     }
 
     // =========================================================================
-    // 5. COMMAND DISPATCHERS (Child Android & Windows PC)
+    // 5. COMMAND DISPATCHERS (Child Android & Windows PC + Full Limits)
     // =========================================================================
 
     function getChildTargetIds() {
@@ -1112,7 +1507,7 @@
         var cfgCode = formatPairingCode(getConfiguredChildCode());
         var cleanCode = normalizeCode(cfgCode);
         if (!cleanCode) {
-            showLampaToast('Сначала укажите код привязки ребёнка в Настройки → KidsGuard');
+            showLampaToast('Сначала укажите код привязки ребёнка во вкладке Настройки');
             return false;
         }
         var now = nowMs();
@@ -1145,11 +1540,53 @@
         return ok;
     }
 
+    function publishPolicySync(primaryId, cfgCode, cleanCode, isLocked, lockTs) {
+        var blocked = [];
+        var appLimits = {};
+        var i, app;
+        for (i = 0; i < state.child.apps.length; i++) {
+            app = state.child.apps[i];
+            if (app.isBlocked) {
+                blocked.push(app.packageName);
+            }
+            if (app.dailyLimitMinutes > 0) {
+                appLimits[app.packageName.toLowerCase()] = app.dailyLimitMinutes;
+            }
+        }
+        var policyPkt = {
+            type: 'PARENT_POLICY_SYNC',
+            childId: primaryId,
+            pairingCode: cfgCode,
+            blockedPackages: blocked,
+            appLimits: appLimits,
+            isDeviceLocked: !!isLocked,
+            lockUpdatedAtMs: lockTs || state.child.lockUpdatedAtMs || nowMs(),
+            timestamp: nowMs()
+        };
+        publishAllBrokers(TOPIC_V34 + '/data/policy_' + primaryId, policyPkt, true);
+        if (cleanCode && cleanCode.length >= 6) {
+            publishAllBrokers(TOPIC_V34 + '/data/policy_code_' + cleanCode, policyPkt, true);
+        }
+    }
+
+    function publishAppPatch(primaryId, cfgCode, packageName, isBlocked, limitMinutes) {
+        var patch = {
+            type: 'APP_PATCH',
+            childId: primaryId,
+            pairingCode: cfgCode,
+            packageName: packageName,
+            timestamp: nowMs()
+        };
+        if (isBlocked !== null && isBlocked !== undefined) patch.isBlocked = !!isBlocked;
+        if (limitMinutes !== null && limitMinutes !== undefined) patch.dailyLimitMinutes = Math.max(0, parseInt(limitMinutes, 10) || 0);
+        publishAllBrokers(TOPIC_V34 + '/data/' + primaryId, patch, false);
+    }
+
     function setChildScreenLock(lock) {
         var cfgCode = formatPairingCode(getConfiguredChildCode());
         var cleanCode = normalizeCode(cfgCode);
         if (!cleanCode) {
-            showLampaToast('Укажите код привязки ребёнка в Настройки → KidsGuard');
+            showLampaToast('Укажите код привязки ребёнка во вкладке Настройки');
             return false;
         }
         var now = nowMs();
@@ -1161,10 +1598,8 @@
         state.child.pendingCmd = lock ? 'Блокировка…' : 'Разблокировка…';
         notifyUI('child_lock_optimistic');
 
-        // 1. Direct CMD (non-retained)
         sendChildCommand(lock ? 'LOCK' : 'UNLOCK', '');
 
-        // 2. Authoritative LOCK_STATE (retained across slots & code topic)
         var i, lockPkt;
         for (i = 0; i < targets.length; i++) {
             lockPkt = {
@@ -1190,36 +1625,32 @@
             }, true);
         }
 
-        // 3. PARENT_POLICY_SYNC so second parent phones update immediately
         publishPolicySync(primaryId, cfgCode, cleanCode, !!lock, now);
         showLampaToast(lock ? 'KidsGuard: Экран ребёнка заблокирован' : 'KidsGuard: Экран ребёнка разблокирован');
         return true;
     }
 
-    function publishPolicySync(primaryId, cfgCode, cleanCode, isLocked, lockTs) {
-        var blocked = [];
-        var i;
-        for (i = 0; i < state.child.apps.length; i++) {
-            if (state.child.apps[i].isBlocked) {
-                blocked.push(state.child.apps[i].packageName);
-            }
-        }
-        var policyPkt = {
-            type: 'PARENT_POLICY_SYNC',
-            childId: primaryId,
+    function setChildDailyScreenLimit(minutes) {
+        var cfgCode = formatPairingCode(getConfiguredChildCode());
+        var cleanCode = normalizeCode(cfgCode);
+        if (!cleanCode) return false;
+        var safeMin = Math.max(0, parseInt(minutes, 10) || 0);
+        state.child.dailyScreenLimitMinutes = safeMin;
+        sendChildCommand('SET_LIMIT', String(safeMin));
+        var primaryId = state.child.id > 0 ? state.child.id : 1;
+        publishAllBrokers(TOPIC_V34 + '/state/' + primaryId, {
+            type: 'CHILD_PATCH',
+            id: primaryId,
             pairingCode: cfgCode,
-            blockedPackages: blocked,
-            isDeviceLocked: !!isLocked,
-            lockUpdatedAtMs: lockTs || state.child.lockUpdatedAtMs || nowMs(),
-            timestamp: nowMs()
-        };
-        publishAllBrokers(TOPIC_V34 + '/data/policy_' + primaryId, policyPkt, true);
-        if (cleanCode && cleanCode.length >= 6) {
-            publishAllBrokers(TOPIC_V34 + '/data/policy_code_' + cleanCode, policyPkt, true);
-        }
+            dailyScreenLimitMinutes: safeMin,
+            ts: nowMs()
+        }, false);
+        showLampaToast(safeMin > 0 ? ('Дневной лимит телефона: ' + formatMinutesRu(safeMin)) : 'Дневной лимит телефона снят');
+        notifyUI('child_daily_limit');
+        return true;
     }
 
-    function toggleChildAppBlock(packageName) {
+    function setChildAppBlock(packageName, shouldBlock) {
         var cfgCode = formatPairingCode(getConfiguredChildCode());
         var cleanCode = normalizeCode(cfgCode);
         if (!cleanCode) return false;
@@ -1231,12 +1662,40 @@
             }
         }
         if (!target) return false;
-        target.isBlocked = !target.isBlocked;
-        sendChildCommand(target.isBlocked ? 'BLOCK_APP' : 'UNBLOCK_APP', packageName);
+        target.isBlocked = !!shouldBlock;
         var primaryId = state.child.id > 0 ? state.child.id : 1;
+        sendChildCommand(target.isBlocked ? 'BLOCK_APP' : 'UNBLOCK_APP', packageName);
+        publishAppPatch(primaryId, cfgCode, packageName, target.isBlocked, target.dailyLimitMinutes);
         publishPolicySync(primaryId, cfgCode, cleanCode, state.child.isLocked, state.child.lockUpdatedAtMs);
         showLampaToast((target.isBlocked ? 'Заблокировано: ' : 'Разблокировано: ') + target.appName);
         notifyUI('apps_toggle');
+        return true;
+    }
+
+    function setChildAppLimit(packageName, limitMinutes) {
+        var cfgCode = formatPairingCode(getConfiguredChildCode());
+        var cleanCode = normalizeCode(cfgCode);
+        if (!cleanCode) return false;
+        var safeMin = Math.max(0, parseInt(limitMinutes, 10) || 0);
+        var i, target = null;
+        for (i = 0; i < state.child.apps.length; i++) {
+            if (state.child.apps[i].packageName === packageName) {
+                target = state.child.apps[i];
+                break;
+            }
+        }
+        if (!target) return false;
+        target.dailyLimitMinutes = safeMin;
+        if (safeMin > 0 && target.isBlocked) {
+            target.isBlocked = false;
+            sendChildCommand('UNBLOCK_APP', packageName);
+        }
+        var primaryId = state.child.id > 0 ? state.child.id : 1;
+        sendChildCommand('SET_APP_LIMIT', packageName + '|' + safeMin);
+        publishAppPatch(primaryId, cfgCode, packageName, target.isBlocked, safeMin);
+        publishPolicySync(primaryId, cfgCode, cleanCode, state.child.isLocked, state.child.lockUpdatedAtMs);
+        showLampaToast(target.appName + ': ' + (safeMin > 0 ? ('лимит ' + safeMin + ' мин/день') : 'без лимита'));
+        notifyUI('app_limit');
         return true;
     }
 
@@ -1248,12 +1707,23 @@
         return false;
     }
 
+    function refreshChildApps() {
+        sendChildCommand('REFRESH_APPS', '');
+        showLampaToast('Запрошен полный список программ ребёнка…');
+    }
+
+    function requestChildGpsNow() {
+        sendChildCommand('REQUEST_GPS_NOW', '1');
+        sendChildCommand('MAP_VIEWING', '1');
+        showLampaToast('Запрошены свежие координаты GPS…');
+    }
+
     function wakeAndRefreshChild() {
         state.child.pendingCmd = 'Запрос статуса…';
         notifyUI('child_refresh');
         sendChildCommand('PING', '1');
         sendChildCommand('QUERY_ACTIVE_APP', '');
-        sendChildCommand('REQUEST_APPS', '');
+        sendChildCommand('REFRESH_APPS', '');
         setTimeout(function () {
             if (state.child.pendingCmd === 'Запрос статуса…') {
                 state.child.pendingCmd = '';
@@ -1293,7 +1763,7 @@
         var cfgCode = formatPairingCode(getConfiguredChildCode());
         var cleanCode = normalizeCode(cfgCode);
         if (!cleanCode) {
-            showLampaToast('Укажите код привязки ребёнка в Настройки → KidsGuard');
+            showLampaToast('Укажите код привязки ребёнка во вкладке Настройки');
             return false;
         }
         var now = nowMs();
@@ -1327,7 +1797,7 @@
         return true;
     }
 
-    // --- WINDOWS PC COMMANDS ---
+    // --- WINDOWS PC COMMANDS & LIMITS ---
 
     function sendPcCommand(action, data, singleChannelOnly) {
         var room = getConfiguredPcRoom();
@@ -1379,6 +1849,8 @@
     function togglePcFullLock() {
         var nextLock = !state.pc.fullLocked;
         state.pc.fullLocked = nextLock;
+        state.pc.fullLock.now = nextLock;
+        state.pc.fullLock.blocked = nextLock;
         state.pc.fullLockText = nextLock ? 'заблокирован вручную' : 'без ограничений';
         state.pc.pendingAction = nextLock ? 'Блокировка ПК…' : 'Разблокировка ПК…';
         notifyUI('pc_fulllock');
@@ -1390,21 +1862,147 @@
         showLampaToast(nextLock ? 'Команда блокировки ПК отправлена' : 'Команда разблокировки ПК отправлена');
     }
 
-    function togglePcRule(ruleName) {
-        var i, target = null;
+    function savePcFullLockSchedule(daily, total, fromHm, toHm) {
+        var safeDaily = Math.max(0, parseInt(daily, 10) || 0);
+        var safeTotal = Math.max(0, parseInt(total, 10) || 0);
+        var f = normalizeHmTime(fromHm);
+        var t = normalizeHmTime(toHm);
+        if (f === null) f = '';
+        if (t === null) t = '';
+        state.pc.fullLock.daily = safeDaily;
+        state.pc.fullLock.total = safeTotal;
+        state.pc.fullLock.from = f;
+        state.pc.fullLock.to = t;
+        var payload = {
+            daily: safeDaily,
+            total: safeTotal,
+            from: f,
+            to: t
+        };
+        if (state.pc.childAccount) {
+            payload.child_account = state.pc.childAccount;
+        }
+        sendPcCommand('/api/fulllock_schedule', payload, false);
+        showLampaToast('Лимит и расписание Windows ПК сохранены');
+        notifyUI('pc_full_sched');
+    }
+
+    function findPcEntry(ruleName) {
+        var i;
+        var targetLower = trimStr(ruleName).toLowerCase();
         for (i = 0; i < state.pc.entries.length; i++) {
-            if (state.pc.entries[i].name === ruleName) {
-                target = state.pc.entries[i];
-                break;
+            if (state.pc.entries[i].name.toLowerCase() === targetLower) {
+                return state.pc.entries[i];
             }
         }
-        if (!target) return;
-        target.enabled = !target.enabled;
-        target.blocked = target.enabled;
-        notifyUI('pc_rule_toggle');
-        // Pro.96 safety: send /api/toggle strictly to single broker & single observed topic with cmd_id
-        sendPcCommand('/api/toggle', { name: target.name, enabled: target.enabled }, true);
-        showLampaToast((target.enabled ? 'ПК: заблокировано «' : 'ПК: разрешено «') + target.name + '»');
+        return null;
+    }
+
+    function setPcEntryOpenCompletely(ruleName) {
+        var ent = findPcEntry(ruleName);
+        if (!ent) return false;
+        ent.enabled = false;
+        ent.blocked = false;
+        ent.text = 'разрешено полностью';
+        sendPcCommand('/api/toggle', { name: ent.name, enabled: false }, true);
+        showLampaToast('ПК: «' + ent.name + '» открыто полностью');
+        notifyUI('pc_rule_open');
+        return true;
+    }
+
+    function setPcEntryBlockedPermanently(ruleName) {
+        var ent = findPcEntry(ruleName);
+        if (!ent) return false;
+        var wasEnabled = ent.enabled;
+        ent.enabled = true;
+        ent.blocked = true;
+        ent.limit = { daily: 0, total: 0, from: '', to: '', closeTab: ent.limit ? ent.limit.closeTab !== false : true };
+        ent.text = 'заблокировано постоянно';
+        sendPcCommand('/api/limit', {
+            name: ent.name,
+            daily: 0,
+            total: 0,
+            from: '',
+            to: '',
+            close_tab: ent.limit.closeTab
+        }, false);
+        if (!wasEnabled) {
+            setTimeout(function () {
+                sendPcCommand('/api/toggle', { name: ent.name, enabled: true }, true);
+            }, 350);
+        }
+        showLampaToast('ПК: «' + ent.name + '» заблокировано постоянно');
+        notifyUI('pc_rule_block');
+        return true;
+    }
+
+    function allowPcEntryForHours(ruleName, hours) {
+        var ent = findPcEntry(ruleName);
+        if (!ent) return false;
+        var wasEnabled = ent.enabled;
+        var win = computeQuickAllowWindow(hours);
+        var closeTab = ent.limit ? ent.limit.closeTab !== false : true;
+        ent.enabled = true;
+        ent.blocked = false;
+        ent.limit = { daily: 0, total: 0, from: win.from, to: win.to, closeTab: closeTab };
+        ent.text = 'разрешено ' + win.from + '–' + win.to + ' (+' + hours + ' ч)';
+        sendPcCommand('/api/limit', {
+            name: ent.name,
+            daily: 0,
+            total: 0,
+            from: win.from,
+            to: win.to,
+            close_tab: closeTab
+        }, false);
+        if (!wasEnabled) {
+            setTimeout(function () {
+                sendPcCommand('/api/toggle', { name: ent.name, enabled: true }, true);
+            }, 350);
+        }
+        showLampaToast('ПК: «' + ent.name + '» разрешено до ' + win.to + ' (+' + hours + ' ч)');
+        notifyUI('pc_rule_allow_hours');
+        return true;
+    }
+
+    function setPcEntryLimit(ruleName, daily, total, fromHm, toHm) {
+        var ent = findPcEntry(ruleName);
+        if (!ent) return false;
+        var safeDaily = Math.max(0, parseInt(daily, 10) || 0);
+        var safeTotal = Math.max(0, parseInt(total, 10) || 0);
+        var f = normalizeHmTime(fromHm);
+        var t = normalizeHmTime(toHm);
+        if (f === null) f = '';
+        if (t === null) t = '';
+        var hasLim = safeDaily > 0 || safeTotal > 0 || (f && t);
+        var wasEnabled = ent.enabled;
+        var shouldAutoEnable = hasLim && !wasEnabled;
+        var closeTab = ent.limit ? ent.limit.closeTab !== false : true;
+
+        ent.enabled = shouldAutoEnable ? true : wasEnabled;
+        ent.blocked = !ent.enabled ? false : !hasLim;
+        ent.limit = { daily: safeDaily, total: safeTotal, from: f, to: t, closeTab: closeTab };
+        var parts = [];
+        if (safeDaily > 0) parts.push('в день: ' + safeDaily + ' мин');
+        if (safeTotal > 0) parts.push('всего: ' + safeTotal + ' мин');
+        if (f && t) parts.push('окно ' + f + '–' + t);
+        ent.text = parts.join(' • ');
+
+        sendPcCommand('/api/limit', {
+            name: ent.name,
+            daily: safeDaily,
+            total: safeTotal,
+            from: f,
+            to: t,
+            close_tab: closeTab
+        }, false);
+        if (shouldAutoEnable) {
+            setTimeout(function () {
+                sendPcCommand('/api/toggle', { name: ent.name, enabled: true }, true);
+            }, 350);
+        }
+        showLampaToast('ПК: лимит для «' + ent.name + '» сохранён');
+        notifyUI('pc_rule_limit');
+        return true;
     }
 
     function sendPcChat(text) {
@@ -1444,6 +2042,7 @@
                     if (isConnected) {
                         if (normalizeCode(getConfiguredChildCode())) {
                             sendChildCommand('PING', '1');
+                            sendChildCommand('REFRESH_APPS', '');
                         }
                         sendPcCommand('/api/sync', {}, false);
                     }
@@ -1491,12 +2090,15 @@
     }
 
     // =========================================================================
-    // 7. 10-FOOT TV UI STYLES & DOM HELPERS (Clean Dark Slate Lampa Design)
+    // 7. 100% FULLSCREEN 10-FOOT TV STYLES
     // =========================================================================
 
     function injectStyles() {
         if (typeof document === 'undefined') return;
-        if (document.getElementById('kg-lampa-styles')) return;
+        var existing = document.getElementById('kg-lampa-styles');
+        if (existing && existing.parentNode) {
+            existing.parentNode.removeChild(existing);
+        }
 
         var css = '' +
             '.kg-head-btn { position: relative; display: inline-flex; align-items: center; justify-content: center; }' +
@@ -1505,36 +2107,38 @@
             '.kg-head-dot.is-online { background: #16A34A; }' +
             '.kg-head-dot.is-alert { background: #DC2626; }' +
 
-            '.kg-overlay { position: fixed; top: 0; left: 0; right: 0; bottom: 0; z-index: 45; background: rgba(6, 10, 18, 0.92); display: flex; align-items: center; justify-content: center; padding: 2.2%; box-sizing: border-box; font-family: inherit; color: #F1F5F9; }' +
-            '.kg-panel { width: 100%; max-width: 1120px; height: 90%; max-height: 760px; background: #0F172A; border: 1px solid rgba(255,255,255,0.12); border-radius: 14px; display: flex; flex-direction: column; overflow: hidden; box-sizing: border-box; }' +
+            /* Strictly 100% edge-to-edge fullscreen TV canvas */
+            '.kg-overlay { position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; z-index: 45; background: #0F172A; display: flex; align-items: stretch; justify-content: stretch; padding: 0; margin: 0; box-sizing: border-box; font-family: inherit; color: #F1F5F9; }' +
+            '.kg-overlay.is-pin-mode { align-items: center; justify-content: center; background: rgba(6, 10, 18, 0.96); }' +
+            '.kg-panel { width: 100%; height: 100%; max-width: none; max-height: none; background: #0F172A; border: none; border-radius: 0; display: flex; flex-direction: column; overflow: hidden; box-sizing: border-box; position: relative; }' +
 
-            '.kg-topbar { display: flex; align-items: center; justify-content: space-between; padding: 18px 24px; border-bottom: 1px solid rgba(255,255,255,0.10); background: #111C33; }' +
-            '.kg-brand { display: flex; align-items: center; gap: 12px; }' +
+            '.kg-topbar { display: flex; align-items: center; justify-content: space-between; padding: 14px 28px; border-bottom: 1px solid rgba(255,255,255,0.10); background: #111C33; flex-shrink: 0; }' +
+            '.kg-brand { display: flex; align-items: center; gap: 12px; min-width: 0; }' +
             '.kg-brand-icon { width: 32px; height: 32px; color: #38BDF8; flex-shrink: 0; }' +
             '.kg-brand-title { font-size: 22px; font-weight: 700; letter-spacing: 0.01em; color: #F8FAFC; }' +
-            '.kg-brand-sub { font-size: 13px; color: #94A3B8; margin-top: 2px; font-variant-numeric: tabular-nums; }' +
-            '.kg-top-right { display: flex; align-items: center; gap: 12px; }' +
-            '.kg-status-chip { font-size: 13px; font-weight: 600; padding: 6px 12px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.10); background: #1E293B; color: #CBD5E1; font-variant-numeric: tabular-nums; }' +
+            '.kg-brand-sub { font-size: 13px; color: #94A3B8; margin-top: 2px; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }' +
+            '.kg-top-right { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }' +
+            '.kg-status-chip { font-size: 13px; font-weight: 600; padding: 7px 12px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.10); background: #1E293B; color: #CBD5E1; font-variant-numeric: tabular-nums; white-space: nowrap; }' +
             '.kg-status-chip.is-green { border-color: rgba(22,163,74,0.45); color: #86EFAC; background: rgba(22,163,74,0.12); }' +
             '.kg-status-chip.is-red { border-color: rgba(220,38,38,0.45); color: #FCA5A5; background: rgba(220,38,38,0.14); }' +
             '.kg-status-chip.is-amber { border-color: rgba(217,119,6,0.45); color: #FCD34D; background: rgba(217,119,6,0.12); }' +
 
-            '.kg-tabs { display: flex; gap: 8px; padding: 12px 24px; border-bottom: 1px solid rgba(255,255,255,0.08); background: #0F172A; }' +
-            '.kg-tab { padding: 10px 18px; border-radius: 8px; font-size: 16px; font-weight: 600; color: #94A3B8; background: transparent; border: 2px solid transparent; cursor: pointer; white-space: nowrap; }' +
-            '.kg-tab.is-active { background: #1E293B; color: #F8FAFC; border-color: rgba(56,189,248,0.35); }' +
+            '.kg-tabs { display: flex; gap: 8px; padding: 10px 28px; border-bottom: 1px solid rgba(255,255,255,0.08); background: #0F172A; flex-shrink: 0; overflow-x: auto; }' +
+            '.kg-tab { padding: 10px 16px; border-radius: 8px; font-size: 15px; font-weight: 600; color: #94A3B8; background: transparent; border: 2px solid transparent; cursor: pointer; white-space: nowrap; flex-shrink: 0; }' +
+            '.kg-tab.is-active { background: #1E293B; color: #F8FAFC; border-color: rgba(56,189,248,0.40); }' +
             '.kg-tab.focus { outline: none; border-color: #FFFFFF; background: #1E293B; color: #FFFFFF; }' +
 
-            '.kg-body { flex: 1; overflow-y: auto; padding: 20px 24px; box-sizing: border-box; }' +
-            '.kg-metrics-row { display: flex; gap: 14px; margin-bottom: 20px; }' +
-            '.kg-metric { flex: 1; background: #1E293B; border: 1px solid rgba(255,255,255,0.08); border-radius: 10px; padding: 14px 16px; }' +
+            '.kg-body { flex: 1; overflow-y: auto; padding: 20px 28px; box-sizing: border-box; }' +
+            '.kg-metrics-row { display: flex; gap: 14px; margin-bottom: 18px; }' +
+            '.kg-metric { flex: 1; background: #1E293B; border: 1px solid rgba(255,255,255,0.08); border-radius: 10px; padding: 14px 16px; min-width: 0; }' +
             '.kg-metric-label { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: #94A3B8; margin-bottom: 6px; }' +
             '.kg-metric-val { font-size: 20px; font-weight: 700; color: #F8FAFC; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }' +
             '.kg-metric-val.is-green { color: #4ADE80; }' +
             '.kg-metric-val.is-red { color: #F87171; }' +
             '.kg-metric-val.is-amber { color: #FBBF24; }' +
 
-            '.kg-actions-grid { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 18px; }' +
-            '.kg-btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 14px 20px; border-radius: 10px; font-size: 16px; font-weight: 600; background: #1E293B; color: #F8FAFC; border: 2px solid rgba(255,255,255,0.10); cursor: pointer; box-sizing: border-box; min-width: 170px; }' +
+            '.kg-actions-grid { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 16px; }' +
+            '.kg-btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 13px 18px; border-radius: 10px; font-size: 15px; font-weight: 600; background: #1E293B; color: #F8FAFC; border: 2px solid rgba(255,255,255,0.10); cursor: pointer; box-sizing: border-box; min-width: 150px; white-space: nowrap; }' +
             '.kg-btn.is-danger { background: rgba(220,38,38,0.18); border-color: rgba(220,38,38,0.50); color: #FECACA; }' +
             '.kg-btn.is-success { background: rgba(22,163,74,0.18); border-color: rgba(22,163,74,0.50); color: #BBF7D0; }' +
             '.kg-btn.is-amber { background: rgba(217,119,6,0.18); border-color: rgba(217,119,6,0.50); color: #FDE68A; }' +
@@ -1544,22 +2148,53 @@
             '.kg-btn.is-danger.focus { background: #DC2626; color: #FFFFFF; border-color: #FFFFFF; }' +
             '.kg-btn.is-success.focus { background: #16A34A; color: #FFFFFF; border-color: #FFFFFF; }' +
             '.kg-btn.is-amber.focus { background: #D97706; color: #FFFFFF; border-color: #FFFFFF; }' +
+            '.kg-btn.is-primary.focus { background: #0284C7; color: #FFFFFF; border-color: #FFFFFF; }' +
 
             '.kg-list { border: 1px solid rgba(255,255,255,0.08); border-radius: 10px; overflow: hidden; background: #131D33; }' +
-            '.kg-row { display: flex; align-items: center; justify-content: space-between; padding: 12px 16px; border-bottom: 1px solid rgba(255,255,255,0.07); border-left: 3px solid transparent; cursor: pointer; }' +
+            '.kg-row { display: flex; align-items: center; justify-content: space-between; padding: 13px 18px; border-bottom: 1px solid rgba(255,255,255,0.07); border-left: 3px solid transparent; cursor: pointer; }' +
             '.kg-row:last-child { border-bottom: none; }' +
             '.kg-row.focus { background: #1E293B; border-left-color: #38BDF8; outline: 2px solid #FFFFFF; outline-offset: -2px; }' +
-            '.kg-row-main { flex: 1; min-width: 0; padding-right: 12px; }' +
+            '.kg-row-main { flex: 1; min-width: 0; padding-right: 16px; }' +
             '.kg-row-title { font-size: 16px; font-weight: 600; color: #F8FAFC; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }' +
-            '.kg-row-sub { font-size: 13px; color: #94A3B8; margin-top: 2px; font-variant-numeric: tabular-nums; }' +
-            '.kg-row-state { font-size: 14px; font-weight: 700; padding: 5px 12px; border-radius: 6px; white-space: nowrap; }' +
+            '.kg-row-sub { font-size: 13px; color: #94A3B8; margin-top: 3px; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }' +
+            '.kg-row-right { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }' +
+            '.kg-row-state { font-size: 13px; font-weight: 700; padding: 6px 12px; border-radius: 6px; white-space: nowrap; font-variant-numeric: tabular-nums; }' +
             '.kg-row-state.is-blocked { background: rgba(220,38,38,0.18); color: #FCA5A5; }' +
+            '.kg-row-state.is-limited { background: rgba(217,119,6,0.20); color: #FCD34D; }' +
             '.kg-row-state.is-open { background: rgba(22,163,74,0.18); color: #86EFAC; }' +
 
-            '.kg-screen-stage { background: #090E1A; border: 1px solid rgba(255,255,255,0.10); border-radius: 10px; min-height: 320px; max-height: 430px; display: flex; align-items: center; justify-content: center; overflow: hidden; position: relative; }' +
-            '.kg-screen-img { max-width: 100%; max-height: 420px; object-fit: contain; display: block; }' +
+            '.kg-screen-stage { background: #050811; border: 2px solid rgba(255,255,255,0.10); border-radius: 10px; min-height: 360px; height: 56vh; display: flex; align-items: center; justify-content: center; overflow: hidden; position: relative; cursor: pointer; }' +
+            '.kg-screen-stage.focus { border-color: #FFFFFF; }' +
+            '.kg-screen-img { max-width: 100%; max-height: 100%; object-fit: contain; display: block; }' +
             '.kg-empty { padding: 34px 24px; text-align: center; color: #94A3B8; font-size: 16px; line-height: 1.5; }' +
             '.kg-empty-title { font-size: 20px; font-weight: 700; color: #F1F5F9; margin-bottom: 8px; }' +
+
+            /* Fullscreen Screen / Map Lightbox */
+            '.kg-fs-layer { position: absolute; top: 0; left: 0; width: 100%; height: 100%; background: #050811; z-index: 20; display: flex; flex-direction: column; }' +
+            '.kg-fs-stage { flex: 1; position: relative; display: flex; align-items: center; justify-content: center; overflow: hidden; background: #050811; }' +
+            '.kg-fs-img-contain { width: 100%; height: 100%; object-fit: contain; display: block; }' +
+            '.kg-fs-img-cover { width: 100%; height: 100%; object-fit: cover; display: block; }' +
+            '.kg-fs-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 24px; background: rgba(15, 23, 42, 0.94); border-top: 1px solid rgba(255,255,255,0.12); flex-shrink: 0; }' +
+            '.kg-fs-meta { font-size: 14px; color: #CBD5E1; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }' +
+            '.kg-fs-btns { display: flex; gap: 10px; flex-wrap: wrap; }' +
+
+            /* Interactive Tile Map Layout */
+            '.kg-map-split { display: flex; gap: 18px; height: calc(100vh - 255px); min-height: 360px; }' +
+            '.kg-map-col { flex: 7; position: relative; border-radius: 10px; overflow: hidden; border: 1px solid rgba(255,255,255,0.12); background: #0B1220; }' +
+            '.kg-map-side { flex: 3; display: flex; flex-direction: column; gap: 12px; min-width: 280px; overflow: hidden; }' +
+            '.kg-map-card { background: #1E293B; border: 1px solid rgba(255,255,255,0.08); border-radius: 10px; padding: 14px 16px; flex-shrink: 0; }' +
+            '.kg-map-hist { flex: 1; overflow-y: auto; }' +
+            '.kg-map-canvas { position: relative; width: 100%; height: 100%; overflow: hidden; background: #0B1220; }' +
+            '.kg-map-tile { position: absolute; width: 256px; height: 256px; user-select: none; pointer-events: none; }' +
+            '.kg-map-svg { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; }' +
+            '.kg-map-overlay-tag { position: absolute; left: 14px; bottom: 14px; padding: 7px 12px; border-radius: 8px; background: rgba(15,23,42,0.88); border: 1px solid rgba(255,255,255,0.14); font-size: 13px; color: #E2E8F0; font-variant-numeric: tabular-nums; }' +
+
+            /* Sub-modal Limit & Rule Drawer */
+            '.kg-drawer-bg { position: absolute; top: 0; left: 0; width: 100%; height: 100%; background: rgba(6, 10, 18, 0.84); z-index: 15; display: flex; align-items: center; justify-content: center; padding: 24px; box-sizing: border-box; }' +
+            '.kg-drawer { width: 760px; max-width: 96%; max-height: 92%; overflow-y: auto; background: #0F172A; border: 1px solid rgba(56,189,248,0.40); border-radius: 14px; padding: 24px 28px; box-sizing: border-box; }' +
+            '.kg-drawer-title { font-size: 22px; font-weight: 700; color: #F8FAFC; margin-bottom: 4px; }' +
+            '.kg-drawer-sub { font-size: 14px; color: #94A3B8; margin-bottom: 18px; font-variant-numeric: tabular-nums; }' +
+            '.kg-drawer-sec { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: #94A3B8; margin: 14px 0 8px 0; }' +
 
             '.kg-event-item { padding: 11px 16px; border-bottom: 1px solid rgba(255,255,255,0.07); }' +
             '.kg-event-item:last-child { border-bottom: none; }' +
@@ -1576,7 +2211,7 @@
             '.kg-pin-key { width: 108px; height: 54px; display: flex; align-items: center; justify-content: center; font-size: 22px; font-weight: 700; border-radius: 10px; background: #1E293B; color: #F8FAFC; border: 2px solid rgba(255,255,255,0.08); cursor: pointer; font-variant-numeric: tabular-nums; }' +
             '.kg-pin-key.focus { border-color: #FFFFFF; background: #38BDF8; color: #0F172A; }' +
 
-            '.kg-footer { padding: 10px 24px; border-top: 1px solid rgba(255,255,255,0.08); font-size: 13px; color: #64748B; display: flex; justify-content: space-between; font-variant-numeric: tabular-nums; }';
+            '.kg-footer { padding: 10px 28px; border-top: 1px solid rgba(255,255,255,0.08); font-size: 13px; color: #64748B; display: flex; justify-content: space-between; font-variant-numeric: tabular-nums; flex-shrink: 0; }';
 
         var style = document.createElement('style');
         style.id = 'kg-lampa-styles';
@@ -1586,12 +2221,15 @@
     }
 
     // =========================================================================
-    // 8. PIN GATE & FULL D-PAD REMOTE CONTROLLER
+    // 8. SESSION PIN GATE, BACK STACK & D-PAD REMOTE CONTROLLER
     // =========================================================================
 
     var activeOverlay = null;
     var activeModalMode = ''; // '' | 'pin' | 'panel'
-    var currentTab = 'phone'; // 'phone' | 'apps' | 'screen' | 'pc' | 'chat'
+    var currentTab = 'phone'; // 'phone' | 'apps' | 'screen' | 'map' | 'pc' | 'chat' | 'settings'
+    var fullscreenView = ''; // '' | 'child_screen' | 'pc_screen' | 'map'
+    var fullscreenFit = 'contain'; // 'contain' | 'cover'
+    var limitDrawer = null; // null | { target: 'phone_app'|'phone_daily'|'pc_entry'|'pc_full', key: string, returnFocusKey: string }
     var prevControllerName = '';
     var focusItems = [];
     var focusIndex = 0;
@@ -1638,6 +2276,8 @@
 
     function closeActiveOverlay() {
         clearInputWatcher();
+        fullscreenView = '';
+        limitDrawer = null;
         if (state.child.liveStreamActive) {
             setChildLiveStream(false);
         }
@@ -1650,6 +2290,22 @@
         focusIndex = 0;
         removeGlobalKeyListener();
         restoreLampaController();
+    }
+
+    function handlePanelBack() {
+        if (nowMs() - modalOpenedAtMs < 320) return;
+        if (limitDrawer) {
+            var retKey = limitDrawer.returnFocusKey || '';
+            limitDrawer = null;
+            renderDashboard(retKey ? ('[data-focus-key="' + retKey + '"]') : null);
+            return;
+        }
+        if (fullscreenView) {
+            fullscreenView = '';
+            renderDashboard(null);
+            return;
+        }
+        closeActiveOverlay();
     }
 
     function applyFocus(newIndex) {
@@ -1673,14 +2329,16 @@
     function collectFocusables(container, preferredSelector) {
         focusItems = [];
         if (!container) return;
-        var nodes = container.querySelectorAll('.kg-focusable');
+        // If a sub-layer (fullscreen lightbox or limit drawer) is open, restrict focus strictly to that top layer!
+        var scopeEl = container.querySelector('.kg-fs-layer') || container.querySelector('.kg-drawer') || container;
+        var nodes = scopeEl.querySelectorAll('.kg-focusable');
         var i;
         for (i = 0; i < nodes.length; i++) {
             focusItems.push(nodes[i]);
         }
         var targetIdx = 0;
         if (preferredSelector) {
-            var pref = container.querySelector(preferredSelector);
+            var pref = scopeEl.querySelector(preferredSelector);
             if (pref) {
                 for (i = 0; i < focusItems.length; i++) {
                     if (focusItems[i] === pref) {
@@ -1758,7 +2416,6 @@
         }
     }
 
-    // Physical remote number keys + safe Back/Escape fallback so user is never trapped
     function onGlobalKeyDown(e) {
         if (!activeOverlay || isInputOpen) return;
         var code = e.keyCode || e.which;
@@ -1774,12 +2431,12 @@
                 return;
             }
         }
-        // Fallback escape for Escape (27), Tizen Return (10009), WebOS Back (461)
-        if ((code === 27 || code === 10009 || code === 461) && (nowMs() - modalOpenedAtMs > 350)) {
+        if ((code === 27 || code === 10009 || code === 461) && (nowMs() - modalOpenedAtMs > 320)) {
             try {
                 var curCtrl = root.Lampa && root.Lampa.Controller && root.Lampa.Controller.enabled ? root.Lampa.Controller.enabled() : null;
                 if (!curCtrl || (curCtrl.name !== 'kidsguard_pin' && curCtrl.name !== 'kidsguard_panel')) {
-                    closeActiveOverlay();
+                    if (activeModalMode === 'panel') handlePanelBack();
+                    else closeActiveOverlay();
                 }
             } catch (err) {
                 closeActiveOverlay();
@@ -1809,6 +2466,8 @@
         renderPinScreen();
         if (pinBuffer.length >= expected.length) {
             if (pinBuffer === expected) {
+                // Unlock strictly in RAM for the current Lampa session!
+                pinUnlockedThisSession = true;
                 openDashboardPanel();
             } else {
                 pinError = true;
@@ -1826,9 +2485,14 @@
         }
     }
 
+    function lockPinSessionNow() {
+        pinUnlockedThisSession = false;
+        showLampaToast('Сессия заблокирована — при следующем входе потребуется PIN');
+        closeActiveOverlay();
+    }
+
     function openEntryFlow() {
         var now = nowMs();
-        // Never toggle-close on duplicate hover:enter + click from Lampa.Head
         if (activeOverlay || (now - lastOpenTriggerMs < 500)) {
             return;
         }
@@ -1836,7 +2500,7 @@
         prevControllerName = getCurrentLampaController();
         hydrateStateFromStorage();
         var pin = getConfiguredTvPin();
-        if (pin && pin.length > 0) {
+        if (pin && pin.length > 0 && !pinUnlockedThisSession) {
             openPinScreen();
         } else {
             openDashboardPanel();
@@ -1862,9 +2526,9 @@
         pinError = false;
         if (!activeOverlay) {
             activeOverlay = document.createElement('div');
-            activeOverlay.className = 'kg-overlay';
             document.body.appendChild(activeOverlay);
         }
+        activeOverlay.className = 'kg-overlay is-pin-mode';
         activeOverlay.style.display = 'flex';
         renderPinScreen();
         addGlobalKeyListener();
@@ -1881,7 +2545,7 @@
                     triggerFocusedElement();
                 },
                 back: function () {
-                    if (nowMs() - modalOpenedAtMs < 350) return;
+                    if (nowMs() - modalOpenedAtMs < 320) return;
                     closeActiveOverlay();
                 }
             });
@@ -1901,7 +2565,7 @@
         var html = '' +
             '<div class="kg-pin-box">' +
                 '<div class="kg-pin-title">KidsGuard — Введите PIN</div>' +
-                '<div class="kg-pin-sub">' + (pinError ? 'Неверный PIN-код. Попробуйте снова.' : 'Защита родительской панели от ребёнка') + '</div>' +
+                '<div class="kg-pin-sub">' + (pinError ? 'Неверный PIN-код. Попробуйте снова.' : 'Вводится один раз до закрытия Lampa') + '</div>' +
                 '<div class="kg-pin-dots' + (pinError ? ' is-error' : '') + '">' + dots + '</div>' +
                 '<div class="kg-pin-grid" id="kg-pin-grid"></div>' +
             '</div>';
@@ -1928,7 +2592,7 @@
                     lastActionAtMs = now;
                     act();
                 };
-                grid.appendChild(btn);
+                if (grid) grid.appendChild(btn);
             })(keys[i]);
         }
         collectFocusables(activeOverlay, null);
@@ -1938,7 +2602,7 @@
     }
 
     // =========================================================================
-    // 9. MAIN 5-TAB PARENT DASHBOARD PANEL
+    // 9. FULLSCREEN 7-TAB PARENT DASHBOARD PANEL
     // =========================================================================
 
     function openDashboardPanel() {
@@ -1950,9 +2614,9 @@
 
         if (!activeOverlay) {
             activeOverlay = document.createElement('div');
-            activeOverlay.className = 'kg-overlay';
             document.body.appendChild(activeOverlay);
         }
+        activeOverlay.className = 'kg-overlay';
         activeOverlay.style.display = 'flex';
         addGlobalKeyListener();
 
@@ -1975,8 +2639,7 @@
                     triggerFocusedElement();
                 },
                 back: function () {
-                    if (nowMs() - modalOpenedAtMs < 350) return;
-                    closeActiveOverlay();
+                    handlePanelBack();
                 }
             });
             root.Lampa.Controller.toggle('kidsguard_panel');
@@ -1984,18 +2647,19 @@
         }
     }
 
-    function openLampaInput(title, currentValue, onDone) {
+    function openLampaInput(title, currentValue, onDone, opts) {
         if (!root.Lampa || !root.Lampa.Input || typeof root.Lampa.Input.edit !== 'function') {
-            showLampaToast('Введите значение в Настройки → KidsGuard');
+            showLampaToast('Не удалось открыть экранную клавиатуру Lampa');
             return;
         }
         if (isInputOpen) return;
 
+        var options = opts || {};
         isInputOpen = true;
         var cancelledByBack = false;
         var finished = false;
+        var returnToPanel = activeModalMode === 'panel';
 
-        // Hide our overlay while Lampa's native keyboard is open so it is never covered or trapped
         if (activeOverlay) {
             activeOverlay.style.display = 'none';
         }
@@ -2005,17 +2669,18 @@
             finished = true;
             clearInputWatcher();
 
-            if (activeOverlay && activeModalMode === 'panel') {
+            if (activeOverlay && returnToPanel && activeModalMode === 'panel') {
                 activeOverlay.style.display = 'flex';
             }
-            // Wait 80ms so Lampa's input.js back() finishes toggling settings_component, then reclaim panel focus
-            setTimeout(function () {
-                if (activeModalMode === 'panel' && root.Lampa && root.Lampa.Controller) {
-                    try {
-                        root.Lampa.Controller.toggle('kidsguard_panel');
-                    } catch (e) {}
-                }
-            }, 80);
+            if (returnToPanel) {
+                setTimeout(function () {
+                    if (activeModalMode === 'panel' && root.Lampa && root.Lampa.Controller) {
+                        try {
+                            root.Lampa.Controller.toggle('kidsguard_panel');
+                        } catch (e) {}
+                    }
+                }, 80);
+            }
 
             if (shouldSubmit && typeof onDone === 'function') {
                 onDone(trimStr(valueStr));
@@ -2026,9 +2691,10 @@
         try {
             kb = root.Lampa.Input.edit({
                 title: title,
-                value: currentValue || '',
+                value: options.password ? '' : (currentValue || ''),
                 free: true,
-                nosave: true
+                nosave: true,
+                password: !!options.password
             }, function (newVal) {
                 setTimeout(function () {
                     restoreAfterInput(!cancelledByBack, newVal);
@@ -2039,7 +2705,6 @@
             return;
         }
 
-        // Lampa calls Input.edit callback on BOTH Enter and Back; detect Back so user exits cleanly without sending
         if (kb && kb.listener && typeof kb.listener.follow === 'function') {
             try {
                 kb.listener.follow('back', function () {
@@ -2048,7 +2713,6 @@
             } catch (e2) {}
         }
 
-        // Safety watcher: if Lampa keyboard closes via system back without firing callback, restore panel automatically
         inputWatchTimer = setInterval(function () {
             if (!isInputOpen) {
                 clearInputWatcher();
@@ -2064,15 +2728,11 @@
         }, 300);
     }
 
+    // Never exits KidsGuard or throws to Lampa Home — switches cleanly to built-in Settings tab!
     function openKidsGuardSettings() {
-        closeActiveOverlay();
-        try {
-            if (root.Lampa && root.Lampa.Settings && typeof root.Lampa.Settings.create === 'function') {
-                root.Lampa.Settings.create('kidsguard');
-                return;
-            }
-        } catch (e) {}
-        showLampaToast('Откройте Настройки → KidsGuard');
+        fullscreenView = '';
+        limitDrawer = null;
+        switchTab('settings');
     }
 
     function switchTab(tabId) {
@@ -2080,15 +2740,52 @@
             setChildLiveStream(false);
         }
         currentTab = tabId;
+        limitDrawer = null;
+        fullscreenView = '';
         if (tabId === 'pc') {
             requestPcSync();
-        } else if (tabId === 'apps' && state.child.apps.length === 0) {
-            sendChildCommand('REQUEST_APPS', '');
+        } else if (tabId === 'apps') {
+            if (state.child.apps.length === 0) {
+                sendChildCommand('REFRESH_APPS', '');
+            }
+        } else if (tabId === 'map') {
+            requestChildGpsNow();
         } else if (tabId === 'chat') {
             state.unreadAlerts = 0;
             updateHeadBadge();
         }
         renderDashboard('.kg-tab[data-tab="' + tabId + '"]');
+    }
+
+    function openFullscreenViewer(mode) {
+        fullscreenView = mode;
+        renderDashboard(null);
+    }
+
+    function openLimitDrawer(target, key, returnFocusKey) {
+        limitDrawer = {
+            target: target,
+            key: key || '',
+            returnFocusKey: returnFocusKey || ''
+        };
+        renderDashboard(null);
+    }
+
+    function createActionButton(parent, label, extraClass, focusKey, handler) {
+        var btn = document.createElement('div');
+        btn.className = 'kg-btn kg-focusable ' + (extraClass || '');
+        if (focusKey) btn.setAttribute('data-focus-key', focusKey);
+        btn.innerHTML = escapeHtml(label);
+        btn.kgAction = handler;
+        btn.onclick = function (ev) {
+            if (ev && ev.stopPropagation) ev.stopPropagation();
+            var now = nowMs();
+            if (now - lastActionAtMs < 180) return;
+            lastActionAtMs = now;
+            handler();
+        };
+        parent.appendChild(btn);
+        return btn;
     }
 
     function renderDashboard(preferredFocusSelector) {
@@ -2108,7 +2805,7 @@
             : (state.child.online ? (state.child.screenOn ? 'Ребёнок активен' : 'Режим ожидания') : 'Нет связи с телефоном');
 
         var html = '' +
-            '<div class="kg-panel">' +
+            '<div class="kg-panel" id="kg-panel-root">' +
                 '<div class="kg-topbar">' +
                     '<div class="kg-brand">' +
                         '<div class="kg-brand-icon">' + SHIELD_SVG + '</div>' +
@@ -2119,7 +2816,7 @@
                     '</div>' +
                     '<div class="kg-top-right">' +
                         '<div class="kg-status-chip ' + childChipClass + '">' + escapeHtml(childChipText) + '</div>' +
-                        '<div class="kg-btn is-small kg-focusable" data-focus-key="btn-settings" id="kg-btn-settings">Настройки</div>' +
+                        '<div class="kg-btn is-small kg-focusable' + (currentTab === 'settings' ? ' is-primary' : '') + '" data-focus-key="btn-settings" id="kg-btn-settings">Настройки</div>' +
                         '<div class="kg-btn is-small kg-focusable" data-focus-key="btn-close" id="kg-btn-close">Закрыть</div>' +
                     '</div>' +
                 '</div>' +
@@ -2127,13 +2824,12 @@
                 '<div class="kg-body" id="kg-body"></div>' +
                 '<div class="kg-footer">' +
                     '<span>' + escapeHtml(brokerLabel) + '</span>' +
-                    '<span>KidsGuard Lampa v' + PLUGIN_VERSION + ' • Назад — выход</span>' +
+                    '<span>KidsGuard Lampa v' + PLUGIN_VERSION + ' • Назад — возврат / выход</span>' +
                 '</div>' +
             '</div>';
 
         activeOverlay.innerHTML = html;
 
-        // Top buttons
         var btnSettings = document.getElementById('kg-btn-settings');
         if (btnSettings) {
             btnSettings.kgAction = openKidsGuardSettings;
@@ -2145,14 +2841,15 @@
             btnClose.onclick = closeActiveOverlay;
         }
 
-        // Tabs
         var tabsContainer = document.getElementById('kg-tabs');
         var tabs = [
             { id: 'phone', label: 'Телефон' },
             { id: 'apps', label: 'Программы (' + state.child.apps.length + ')' },
             { id: 'screen', label: 'Экран' },
-            { id: 'pc', label: 'ПК Windows' },
-            { id: 'chat', label: 'Чат и Тревоги' + (state.events.length > 0 ? ' (' + state.events.length + ')' : '') }
+            { id: 'map', label: 'Карта' },
+            { id: 'pc', label: 'ПК Windows (' + state.pc.entries.length + ')' },
+            { id: 'chat', label: 'Чат и Тревоги' + (state.events.length > 0 ? ' (' + state.events.length + ')' : '') },
+            { id: 'settings', label: 'Настройки' }
         ];
         var ti;
         for (ti = 0; ti < tabs.length; ti++) {
@@ -2169,27 +2866,25 @@
             })(tabs[ti]);
         }
 
-        // Body content per tab
         var bodyEl = document.getElementById('kg-body');
         if (currentTab === 'phone') renderPhoneTab(bodyEl);
         else if (currentTab === 'apps') renderAppsTab(bodyEl);
         else if (currentTab === 'screen') renderScreenTab(bodyEl);
+        else if (currentTab === 'map') renderMapTab(bodyEl);
         else if (currentTab === 'pc') renderPcTab(bodyEl);
         else if (currentTab === 'chat') renderChatTab(bodyEl);
+        else if (currentTab === 'settings') renderSettingsTab(bodyEl);
+
+        var panelRoot = document.getElementById('kg-panel-root');
+        if (limitDrawer && panelRoot) {
+            renderLimitDrawerLayer(panelRoot);
+        }
+        if (fullscreenView && panelRoot) {
+            renderFullscreenLayer(panelRoot);
+        }
 
         var selector = preferredFocusSelector || (savedKey ? '[data-focus-key="' + savedKey + '"]' : null);
         collectFocusables(activeOverlay, selector);
-    }
-
-    function createActionButton(parent, label, extraClass, focusKey, handler) {
-        var btn = document.createElement('div');
-        btn.className = 'kg-btn kg-focusable ' + (extraClass || '');
-        if (focusKey) btn.setAttribute('data-focus-key', focusKey);
-        btn.innerHTML = escapeHtml(label);
-        btn.kgAction = handler;
-        btn.onclick = handler;
-        parent.appendChild(btn);
-        return btn;
     }
 
     function renderUnpairedEmpty(container) {
@@ -2209,9 +2904,10 @@
                 }
             });
         });
-        createActionButton(box, 'Открыть настройки KidsGuard', '', 'btn-open-cfg', openKidsGuardSettings);
+        createActionButton(box, 'Открыть настройки', '', 'btn-open-cfg', openKidsGuardSettings);
     }
 
+    // --- TAB 1: PHONE ---
     function renderPhoneTab(container) {
         if (!normalizeCode(getConfiguredChildCode())) {
             renderUnpairedEmpty(container);
@@ -2222,16 +2918,23 @@
         var batClass = ch.battery >= 0 && ch.battery <= 20 ? 'is-red' : (ch.battery >= 50 ? 'is-green' : '');
         var lockText = ch.isLocked ? 'ЗАБЛОКИРОВАН' : 'ОТКРЫТ';
         var lockClass = ch.isLocked ? 'is-red' : 'is-green';
+        var limitText = ch.dailyScreenLimitMinutes > 0 ? formatMinutesRu(ch.dailyScreenLimitMinutes) : 'Без лимита';
 
         container.innerHTML = '' +
             '<div class="kg-metrics-row">' +
                 '<div class="kg-metric"><div class="kg-metric-label">Статус телефона</div><div class="kg-metric-val ' + (ch.online ? 'is-green' : 'is-amber') + '">' + (ch.online ? (ch.screenOn ? 'Онлайн (активен)' : 'Онлайн (сон)') : 'Оффлайн') + '</div></div>' +
                 '<div class="kg-metric"><div class="kg-metric-label">Батарея</div><div class="kg-metric-val ' + batClass + '">' + escapeHtml(batText) + '</div></div>' +
                 '<div class="kg-metric"><div class="kg-metric-label">Блокировка</div><div class="kg-metric-val ' + lockClass + '">' + lockText + '</div></div>' +
+                '<div class="kg-metric"><div class="kg-metric-label">Дневной лимит</div><div class="kg-metric-val ' + (ch.dailyScreenLimitMinutes > 0 ? 'is-amber' : '') + '">' + escapeHtml(limitText) + '</div></div>' +
                 '<div class="kg-metric"><div class="kg-metric-label">Активное окно</div><div class="kg-metric-val">' + escapeHtml(ch.activeApp || '—') + '</div></div>' +
             '</div>' +
             '<div class="kg-actions-grid" id="kg-phone-actions"></div>' +
-            '<div style="font-size:14px; color:#94A3B8; font-variant-numeric:tabular-nums;">Последний контакт: ' + escapeHtml(formatAgo(ch.lastContactMs)) + (ch.pendingCmd ? ' • ' + escapeHtml(ch.pendingCmd) : '') + '</div>';
+            '<div style="font-size:14px; color:#94A3B8; font-variant-numeric:tabular-nums;">' +
+                'Последний контакт: ' + escapeHtml(formatAgo(ch.lastContactMs)) +
+                (ch.usedMinutesToday > 0 ? ' • Экран сегодня: ' + escapeHtml(formatMinutesRu(ch.usedMinutesToday)) : '') +
+                (ch.address ? ' • GPS: ' + escapeHtml(ch.address) : '') +
+                (ch.pendingCmd ? ' • ' + escapeHtml(ch.pendingCmd) : '') +
+            '</div>';
 
         var actions = document.getElementById('kg-phone-actions');
         createActionButton(
@@ -2241,11 +2944,17 @@
             'btn-phone-lock',
             function () { setChildScreenLock(!state.child.isLocked); }
         );
+        createActionButton(actions, 'Дневной лимит телефона', 'is-amber', 'btn-phone-limit', function () {
+            openLimitDrawer('phone_daily', '', 'btn-phone-limit');
+        });
         createActionButton(actions, 'Громкая сирена', 'is-amber', 'btn-phone-siren', triggerChildSiren);
         createActionButton(actions, 'Разбудить / Обновить', 'is-primary', 'btn-phone-wake', wakeAndRefreshChild);
         createActionButton(actions, 'Снимок экрана', '', 'btn-phone-shot', function () {
             switchTab('screen');
             requestChildScreenshot();
+        });
+        createActionButton(actions, 'Показать на карте', '', 'btn-phone-map', function () {
+            switchTab('map');
         });
         createActionButton(actions, 'Написать ребёнку', '', 'btn-phone-msg', function () {
             openLampaInput('Сообщение для ' + state.child.name, '', function (val) {
@@ -2254,54 +2963,97 @@
         });
     }
 
+    // --- TAB 2: ALL PHONE APPS (Blocked + Open + Limited, NO 60-app cap!) ---
     function renderAppsTab(container) {
         if (!normalizeCode(getConfiguredChildCode())) {
             renderUnpairedEmpty(container);
             return;
         }
+        var totalAll = state.child.apps.length;
+        var countBlocked = 0, countOpen = 0, countLimited = 0;
+        var i, app;
+        for (i = 0; i < totalAll; i++) {
+            app = state.child.apps[i];
+            if (app.isBlocked) countBlocked++;
+            else countOpen++;
+            if (app.dailyLimitMinutes > 0) countLimited++;
+        }
+
         container.innerHTML = '<div class="kg-actions-grid" id="kg-apps-toolbar"></div><div id="kg-apps-list"></div>';
         var tb = document.getElementById('kg-apps-toolbar');
-        createActionButton(tb, 'Все программы', state.child.appsFilter === 'all' ? 'is-primary is-small' : 'is-small', 'btn-apps-all', function () {
+        createActionButton(tb, 'Все (' + totalAll + ')', state.child.appsFilter === 'all' ? 'is-primary is-small' : 'is-small', 'btn-apps-all', function () {
             state.child.appsFilter = 'all';
             renderDashboard('[data-focus-key="btn-apps-all"]');
         });
-        createActionButton(tb, 'Только заблокированные', state.child.appsFilter === 'blocked' ? 'is-danger is-small' : 'is-small', 'btn-apps-blocked', function () {
+        createActionButton(tb, 'Заблокированные (' + countBlocked + ')', state.child.appsFilter === 'blocked' ? 'is-danger is-small' : 'is-small', 'btn-apps-blocked', function () {
             state.child.appsFilter = 'blocked';
             renderDashboard('[data-focus-key="btn-apps-blocked"]');
         });
-        createActionButton(tb, 'Обновить список', 'is-small', 'btn-apps-refresh', function () {
-            sendChildCommand('REQUEST_APPS', '');
-            showLampaToast('Запрошен список приложений ребёнка…');
+        createActionButton(tb, 'Открытые (' + countOpen + ')', state.child.appsFilter === 'open' ? 'is-success is-small' : 'is-small', 'btn-apps-open', function () {
+            state.child.appsFilter = 'open';
+            renderDashboard('[data-focus-key="btn-apps-open"]');
         });
+        createActionButton(tb, 'С лимитом (' + countLimited + ')', state.child.appsFilter === 'limited' ? 'is-amber is-small' : 'is-small', 'btn-apps-limited', function () {
+            state.child.appsFilter = 'limited';
+            renderDashboard('[data-focus-key="btn-apps-limited"]');
+        });
+        createActionButton(tb, state.child.appsSearch ? ('Поиск: ' + state.child.appsSearch) : 'Поиск программы', 'is-small', 'btn-apps-search', function () {
+            openLampaInput('Поиск приложения по названию', state.child.appsSearch, function (val) {
+                state.child.appsSearch = val;
+                renderDashboard('[data-focus-key="btn-apps-search"]');
+            });
+        });
+        if (state.child.appsSearch) {
+            createActionButton(tb, 'Сбросить поиск', 'is-small', 'btn-apps-clear-search', function () {
+                state.child.appsSearch = '';
+                renderDashboard('[data-focus-key="btn-apps-all"]');
+            });
+        }
+        createActionButton(tb, 'Обновить все программы', 'is-small', 'btn-apps-refresh', refreshChildApps);
 
         var listWrap = document.getElementById('kg-apps-list');
+        var q = trimStr(state.child.appsSearch).toLowerCase();
         var filtered = [];
-        var i;
-        for (i = 0; i < state.child.apps.length; i++) {
-            if (state.child.appsFilter === 'blocked' && !state.child.apps[i].isBlocked) continue;
-            filtered.push(state.child.apps[i]);
+        for (i = 0; i < totalAll; i++) {
+            app = state.child.apps[i];
+            if (state.child.appsFilter === 'blocked' && !app.isBlocked) continue;
+            if (state.child.appsFilter === 'open' && app.isBlocked) continue;
+            if (state.child.appsFilter === 'limited' && app.dailyLimitMinutes <= 0) continue;
+            if (q && app.appName.toLowerCase().indexOf(q) === -1 && app.packageName.toLowerCase().indexOf(q) === -1) continue;
+            filtered.push(app);
         }
 
         if (filtered.length === 0) {
-            listWrap.innerHTML = '<div class="kg-empty"><div class="kg-empty-title">Список приложений пуст</div><div>Нажмите «Обновить список», чтобы загрузить установленные программы с телефона ребёнка.</div></div>';
+            listWrap.innerHTML = '<div class="kg-empty"><div class="kg-empty-title">Программы не найдены</div><div>Нажмите «Обновить все программы», чтобы загрузить полный список с телефона ребёнка.</div></div>';
             return;
         }
 
         var listEl = document.createElement('div');
         listEl.className = 'kg-list';
-        var limit = Math.min(filtered.length, 60);
-        for (i = 0; i < limit; i++) {
-            (function (app) {
+        for (i = 0; i < filtered.length; i++) {
+            (function (item) {
                 var row = document.createElement('div');
                 row.className = 'kg-row kg-focusable';
-                row.setAttribute('data-focus-key', 'app-' + app.packageName);
+                var fKey = 'app-' + item.packageName;
+                row.setAttribute('data-focus-key', fKey);
+
+                var stateCls = item.isBlocked ? 'is-blocked' : (item.dailyLimitMinutes > 0 ? 'is-limited' : 'is-open');
+                var stateTxt = item.isBlocked
+                    ? 'ЗАБЛОКИРОВАНО'
+                    : (item.dailyLimitMinutes > 0 ? ('ЛИМИТ ' + item.dailyLimitMinutes + ' МИН') : 'ОТКРЫТО');
+                var subParts = [item.packageName];
+                if (item.usedMinutesToday > 0) subParts.push('Сегодня: ' + formatMinutesRu(item.usedMinutesToday));
+                if (item.dailyLimitMinutes > 0) subParts.push('Лимит: ' + formatMinutesRu(item.dailyLimitMinutes));
+
                 row.innerHTML = '' +
                     '<div class="kg-row-main">' +
-                        '<div class="kg-row-title">' + escapeHtml(app.appName) + '</div>' +
-                        '<div class="kg-row-sub">' + escapeHtml(app.packageName) + (app.usedMinutesToday > 0 ? ' • Сегодня: ' + app.usedMinutesToday + ' мин' : '') + '</div>' +
+                        '<div class="kg-row-title">' + escapeHtml(item.appName) + '</div>' +
+                        '<div class="kg-row-sub">' + escapeHtml(subParts.join(' • ')) + '</div>' +
                     '</div>' +
-                    '<div class="kg-row-state ' + (app.isBlocked ? 'is-blocked' : 'is-open') + '">' + (app.isBlocked ? 'ЗАБЛОКИРОВАНО' : 'РАЗРЕШЕНО') + '</div>';
-                var act = function () { toggleChildAppBlock(app.packageName); };
+                    '<div class="kg-row-right">' +
+                        '<div class="kg-row-state ' + stateCls + '">' + escapeHtml(stateTxt) + '</div>' +
+                    '</div>';
+                var act = function () { openLimitDrawer('phone_app', item.packageName, fKey); };
                 row.kgAction = act;
                 row.onclick = act;
                 listEl.appendChild(row);
@@ -2310,6 +3062,7 @@
         listWrap.appendChild(listEl);
     }
 
+    // --- TAB 3: CHILD PHONE SCREEN (+ Fullscreen Viewer) ---
     function renderScreenTab(container) {
         if (!normalizeCode(getConfiguredChildCode())) {
             renderUnpairedEmpty(container);
@@ -2318,10 +3071,10 @@
         var ch = state.child;
         container.innerHTML = '' +
             '<div class="kg-actions-grid" id="kg-screen-actions"></div>' +
-            '<div class="kg-screen-stage" id="kg-screen-stage"></div>' +
+            '<div class="kg-screen-stage kg-focusable" data-focus-key="btn-scr-stage" id="kg-screen-stage"></div>' +
             '<div style="font-size:13px; color:#94A3B8; margin-top:10px; font-variant-numeric:tabular-nums;">' +
                 (ch.screenReceivedAtMs > 0
-                    ? ('Кадр получен в ' + formatClock(ch.screenReceivedAtMs) + ' • Окно: ' + escapeHtml(ch.screenAppName))
+                    ? ('Кадр получен в ' + formatClock(ch.screenReceivedAtMs) + ' • Окно: ' + escapeHtml(ch.screenAppName) + ' • Нажмите OK на кадре или «На весь экран»')
                     : 'Нажмите «Сделать скриншот» или «Живой просмотр», чтобы увидеть экран телефона ребёнка.') +
             '</div>';
 
@@ -2334,6 +3087,9 @@
             'btn-scr-live',
             function () { setChildLiveStream(!state.child.liveStreamActive); }
         );
+        createActionButton(actions, 'На весь экран', 'is-primary', 'btn-scr-fs', function () {
+            openFullscreenViewer('child_screen');
+        });
         createActionButton(
             actions,
             ch.isLocked ? 'Разблокировать телефон' : 'Заблокировать телефон',
@@ -2346,21 +3102,198 @@
         if (ch.screenBase64) {
             var src = ch.screenBase64.indexOf('data:image') === 0 ? ch.screenBase64 : ('data:image/jpeg;base64,' + ch.screenBase64);
             stage.innerHTML = '<img class="kg-screen-img" src="' + src + '" alt="Экран телефона ребёнка" />';
+            var openFs = function () { openFullscreenViewer('child_screen'); };
+            stage.kgAction = openFs;
+            stage.onclick = openFs;
         } else {
-            stage.innerHTML = '<div class="kg-empty"><div class="kg-empty-title">Нет активного кадра</div><div>Экран ребёнка появится здесь сразу после получения скриншота.</div></div>';
+            stage.innerHTML = '<div class="kg-empty"><div class="kg-empty-title">Нет активного кадра</div><div>Нажмите «Сделать скриншот», чтобы получить изображение экрана телефона.</div></div>';
+            stage.kgAction = requestChildScreenshot;
+            stage.onclick = requestChildScreenshot;
         }
     }
 
+    // --- TAB 4: INTERACTIVE MAP (Scheme/Satellite + Address + History) ---
+    function renderTileMapInto(targetEl, widthPx, heightPx) {
+        var ch = state.child;
+        var hasPos = isValidGpsCoord(state.map.centerLat, state.map.centerLng) || isValidGpsCoord(ch.lat, ch.lng);
+        if (!hasPos) {
+            targetEl.innerHTML = '<div class="kg-empty"><div class="kg-empty-title">Координаты GPS ещё не получены</div><div>Нажмите «Обновить GPS», чтобы запросить текущее местоположение с телефона ребёнка.</div></div>';
+            return;
+        }
+        var cLat = isValidGpsCoord(state.map.centerLat, state.map.centerLng) ? state.map.centerLat : ch.lat;
+        var cLng = isValidGpsCoord(state.map.centerLat, state.map.centerLng) ? state.map.centerLng : ch.lng;
+        var z = Math.max(3, Math.min(18, state.map.zoom || 15));
+        var w = widthPx || 820;
+        var h = heightPx || 520;
+        var centerPx = MapMath.latLngToWorldPx(cLat, cLng, z);
+        var topLeftX = centerPx.x - w / 2;
+        var topLeftY = centerPx.y - h / 2;
+
+        var startTileX = Math.floor(topLeftX / 256);
+        var endTileX = Math.floor((topLeftX + w) / 256);
+        var startTileY = Math.floor(topLeftY / 256);
+        var endTileY = Math.floor((topLeftY + h) / 256);
+
+        var html = '<div class="kg-map-canvas">';
+        var tx, ty, tileUrl, leftPos, topPos;
+        for (ty = startTileY; ty <= endTileY; ty++) {
+            for (tx = startTileX; tx <= endTileX; tx++) {
+                tileUrl = MapMath.getTileUrl(state.map.layer, z, tx, ty);
+                if (!tileUrl) continue;
+                leftPos = Math.round(tx * 256 - topLeftX);
+                topPos = Math.round(ty * 256 - topLeftY);
+                html += '<img class="kg-map-tile" style="left:' + leftPos + 'px;top:' + topPos + 'px;" src="' + tileUrl + '" alt="" />';
+            }
+        }
+
+        // SVG overlay: route history polyline + historical pins + live Child pin
+        var svg = '<svg class="kg-map-svg" viewBox="0 0 ' + w + ' ' + h + '">';
+        var hist = ch.locationHistory || [];
+        var polyPoints = [];
+        var i, pt, pxy, px, py;
+        for (i = hist.length - 1; i >= 0; i--) {
+            pt = hist[i];
+            if (!isValidGpsCoord(pt.lat, pt.lng)) continue;
+            pxy = MapMath.latLngToWorldPx(pt.lat, pt.lng, z);
+            px = Math.round(pxy.x - topLeftX);
+            py = Math.round(pxy.y - topLeftY);
+            polyPoints.push(px + ',' + py);
+        }
+        if (polyPoints.length >= 2) {
+            svg += '<polyline points="' + polyPoints.join(' ') + '" fill="none" stroke="#38BDF8" stroke-width="4" stroke-opacity="0.88" stroke-linecap="round" stroke-linejoin="round" />';
+        }
+        for (i = 0; i < hist.length; i++) {
+            pt = hist[i];
+            if (!isValidGpsCoord(pt.lat, pt.lng)) continue;
+            pxy = MapMath.latLngToWorldPx(pt.lat, pt.lng, z);
+            px = Math.round(pxy.x - topLeftX);
+            py = Math.round(pxy.y - topLeftY);
+            if (px < -20 || px > w + 20 || py < -20 || py > h + 20) continue;
+            var isSel = i === state.map.selectedIdx;
+            svg += '<circle cx="' + px + '" cy="' + py + '" r="' + (isSel ? 9 : 5) + '" fill="' + (isSel ? '#F59E0B' : '#38BDF8') + '" stroke="#0F172A" stroke-width="2" />';
+        }
+        if (isValidGpsCoord(ch.lat, ch.lng)) {
+            var livePx = MapMath.latLngToWorldPx(ch.lat, ch.lng, z);
+            var lx = Math.round(livePx.x - topLeftX);
+            var ly = Math.round(livePx.y - topLeftY);
+            svg += '<circle cx="' + lx + '" cy="' + ly + '" r="18" fill="rgba(220,38,38,0.28)" />';
+            svg += '<circle cx="' + lx + '" cy="' + ly + '" r="9" fill="#DC2626" stroke="#FFFFFF" stroke-width="3" />';
+        }
+        svg += '</svg>';
+        html += svg;
+        html += '<div class="kg-map-overlay-tag">' + (state.map.layer === 'satellite' ? 'Спутник' : 'Схема') + ' • Масштаб ' + z + ' • ' + cLat.toFixed(5) + ', ' + cLng.toFixed(5) + '</div>';
+        html += '</div>';
+        targetEl.innerHTML = html;
+    }
+
+    function renderMapTab(container) {
+        if (!normalizeCode(getConfiguredChildCode())) {
+            renderUnpairedEmpty(container);
+            return;
+        }
+        var ch = state.child;
+        container.innerHTML = '' +
+            '<div class="kg-actions-grid" id="kg-map-toolbar"></div>' +
+            '<div class="kg-map-split">' +
+                '<div class="kg-map-col" id="kg-map-box"></div>' +
+                '<div class="kg-map-side">' +
+                    '<div class="kg-map-card">' +
+                        '<div class="kg-metric-label">Текущее местоположение</div>' +
+                        '<div style="font-size:16px; font-weight:700; color:#F8FAFC; line-height:1.35; margin-bottom:6px;">' + escapeHtml(ch.address || (isValidGpsCoord(ch.lat, ch.lng) ? (ch.lat.toFixed(5) + ', ' + ch.lng.toFixed(5)) : 'Ожидание GPS…')) + '</div>' +
+                        '<div style="font-size:13px; color:#94A3B8; font-variant-numeric:tabular-nums;">Обновлено: ' + escapeHtml(formatAgo(ch.locationUpdatedAtMs)) + ' • Точек истории: ' + ch.locationHistory.length + '</div>' +
+                    '</div>' +
+                    '<div class="kg-map-hist" id="kg-map-hist"></div>' +
+                '</div>' +
+            '</div>';
+
+        var tb = document.getElementById('kg-map-toolbar');
+        createActionButton(tb, state.map.layer === 'satellite' ? 'Слой: Спутник → Схема' : 'Слой: Схема → Спутник', 'is-primary is-small', 'btn-map-layer', function () {
+            state.map.layer = state.map.layer === 'satellite' ? 'scheme' : 'satellite';
+            renderDashboard('[data-focus-key="btn-map-layer"]');
+        });
+        createActionButton(tb, 'Приблизить (+)', 'is-small', 'btn-map-zin', function () {
+            state.map.zoom = Math.min(18, (state.map.zoom || 15) + 1);
+            renderDashboard('[data-focus-key="btn-map-zin"]');
+        });
+        createActionButton(tb, 'Отдалить (−)', 'is-small', 'btn-map-zout', function () {
+            state.map.zoom = Math.max(3, (state.map.zoom || 15) - 1);
+            renderDashboard('[data-focus-key="btn-map-zout"]');
+        });
+        createActionButton(tb, 'Центр на ребёнке', 'is-small', 'btn-map-center', function () {
+            if (isValidGpsCoord(state.child.lat, state.child.lng)) {
+                state.map.centerLat = state.child.lat;
+                state.map.centerLng = state.child.lng;
+                state.map.selectedIdx = -1;
+                renderDashboard('[data-focus-key="btn-map-center"]');
+            }
+        });
+        createActionButton(tb, 'Обновить GPS', 'is-success is-small', 'btn-map-gps', requestChildGpsNow);
+        createActionButton(tb, 'На весь экран', 'is-primary is-small', 'btn-map-fs', function () {
+            openFullscreenViewer('map');
+        });
+
+        var mapBox = document.getElementById('kg-map-box');
+        var boxW = (mapBox && mapBox.clientWidth > 200) ? mapBox.clientWidth : 820;
+        var boxH = (mapBox && mapBox.clientHeight > 200) ? mapBox.clientHeight : 500;
+        renderTileMapInto(mapBox, boxW, boxH);
+
+        var histWrap = document.getElementById('kg-map-hist');
+        if (ch.locationHistory.length === 0) {
+            histWrap.innerHTML = '<div class="kg-list"><div class="kg-empty" style="padding:20px 14px; font-size:14px;">История перемещений появится после получения точек GPS от телефона ребёнка.</div></div>';
+            return;
+        }
+        var list = document.createElement('div');
+        list.className = 'kg-list';
+        var i;
+        for (i = 0; i < ch.locationHistory.length; i++) {
+            (function (pt, idx) {
+                var row = document.createElement('div');
+                row.className = 'kg-row kg-focusable';
+                var fKey = 'maphist-' + idx;
+                row.setAttribute('data-focus-key', fKey);
+                row.innerHTML = '' +
+                    '<div class="kg-row-main">' +
+                        '<div class="kg-row-title">' + escapeHtml(pt.address) + '</div>' +
+                        '<div class="kg-row-sub">' + escapeHtml(formatShortTime(pt.ts) + ' • ' + pt.lat.toFixed(4) + ', ' + pt.lng.toFixed(4)) + '</div>' +
+                    '</div>' +
+                    (state.map.selectedIdx === idx ? '<div class="kg-row-state is-limited">ТОЧКА</div>' : '');
+                var act = function () {
+                    state.map.centerLat = pt.lat;
+                    state.map.centerLng = pt.lng;
+                    state.map.selectedIdx = idx;
+                    renderDashboard('[data-focus-key="' + fKey + '"]');
+                };
+                row.kgAction = act;
+                row.onclick = act;
+                list.appendChild(row);
+            })(ch.locationHistory[i], i);
+        }
+        histWrap.appendChild(list);
+    }
+
+    // --- TAB 5: WINDOWS PC (ALL Entries + Limits + Fullscreen PC Screen) ---
     function renderPcTab(container) {
         var pc = state.pc;
+        var totalPc = pc.entries.length;
+        var pcBlocked = 0, pcOpenOrLim = 0;
+        var i, ent;
+        for (i = 0; i < totalPc; i++) {
+            ent = pc.entries[i];
+            if (ent.enabled && ent.blocked) pcBlocked++;
+            else pcOpenOrLim++;
+        }
+
         container.innerHTML = '' +
             '<div class="kg-metrics-row">' +
                 '<div class="kg-metric"><div class="kg-metric-label">Windows ПК (' + escapeHtml(getConfiguredPcRoom()) + ')</div><div class="kg-metric-val ' + (pc.online ? 'is-green' : 'is-amber') + '">' + (pc.online ? escapeHtml(pc.pcName) : 'Оффлайн') + '</div></div>' +
                 '<div class="kg-metric"><div class="kg-metric-label">Полная блокировка ПК</div><div class="kg-metric-val ' + (pc.fullLocked ? 'is-red' : 'is-green') + '">' + (pc.fullLocked ? 'ЗАБЛОКИРОВАН' : 'РАЗРЕШЁН') + '</div></div>' +
-                '<div class="kg-metric"><div class="kg-metric-label">Активное окно / Пользователь</div><div class="kg-metric-val">' + escapeHtml((pc.activeUser ? pc.activeUser + ': ' : '') + (pc.activeWindow || '—')) + '</div></div>' +
+                '<div class="kg-metric"><div class="kg-metric-label">Лимит ПК</div><div class="kg-metric-val ' + (pc.fullLock.daily > 0 || pc.fullLock.from ? 'is-amber' : '') + '">' + escapeHtml(pc.fullLock.daily > 0 ? (pc.fullLock.daily + ' мин/день') : (pc.fullLock.from && pc.fullLock.to ? (pc.fullLock.from + '–' + pc.fullLock.to) : 'Без лимита')) + '</div></div>' +
+                '<div class="kg-metric"><div class="kg-metric-label">Активное окно</div><div class="kg-metric-val">' + escapeHtml((pc.activeUser ? pc.activeUser + ': ' : '') + (pc.activeWindow || '—')) + '</div></div>' +
             '</div>' +
-            (pc.authError ? '<div style="margin-bottom:14px; padding:10px 14px; border-radius:8px; background:rgba(220,38,38,0.16); border:1px solid rgba(220,38,38,0.45); color:#FCA5A5; font-size:14px;">Ошибка пароля панели ПК: ' + escapeHtml(pc.authError) + ' — проверьте пароль в Настройки → KidsGuard.</div>' : '') +
+            (pc.authError ? '<div style="margin-bottom:14px; padding:10px 14px; border-radius:8px; background:rgba(220,38,38,0.16); border:1px solid rgba(220,38,38,0.45); color:#FCA5A5; font-size:14px;">Ошибка пароля панели ПК: ' + escapeHtml(pc.authError) + ' — проверьте пароль во вкладке Настройки.</div>' : '') +
             '<div class="kg-actions-grid" id="kg-pc-actions"></div>' +
+            '<div id="kg-pc-screen-wrap"></div>' +
+            '<div class="kg-actions-grid" id="kg-pc-filters"></div>' +
             '<div id="kg-pc-content"></div>';
 
         var actions = document.getElementById('kg-pc-actions');
@@ -2371,57 +3304,108 @@
             'btn-pc-lock',
             togglePcFullLock
         );
+        createActionButton(actions, 'Лимит и расписание ПК', 'is-amber', 'btn-pc-full-limit', function () {
+            openLimitDrawer('pc_full', '', 'btn-pc-full-limit');
+        });
         createActionButton(actions, 'Снимок экрана ПК', 'is-primary', 'btn-pc-screen', requestPcScreen);
-        createActionButton(actions, 'Обновить статус ПК', '', 'btn-pc-sync', requestPcSync);
+        if (pc.screenBase64) {
+            createActionButton(actions, 'Экран ПК на весь экран', 'is-primary', 'btn-pc-screen-fs', function () {
+                openFullscreenViewer('pc_screen');
+            });
+        }
+        createActionButton(actions, 'Обновить ПК', '', 'btn-pc-sync', requestPcSync);
         createActionButton(actions, 'Сообщение на ПК', '', 'btn-pc-chat', function () {
             openLampaInput('Сообщение на экран Windows ПК', '', function (val) {
                 if (val) sendPcChat(val);
             });
         });
 
-        var content = document.getElementById('kg-pc-content');
-
+        var scrWrap = document.getElementById('kg-pc-screen-wrap');
         if (pc.screenBase64) {
             var src = pc.screenBase64.indexOf('data:image') === 0 ? pc.screenBase64 : ('data:image/jpeg;base64,' + pc.screenBase64);
             var scrBox = document.createElement('div');
-            scrBox.className = 'kg-screen-stage';
-            scrBox.style.marginBottom = '16px';
+            scrBox.className = 'kg-screen-stage kg-focusable';
+            scrBox.setAttribute('data-focus-key', 'btn-pc-stage');
+            scrBox.style.height = '280px';
             scrBox.style.minHeight = '220px';
-            scrBox.innerHTML = '<img class="kg-screen-img" style="max-height:300px;" src="' + src + '" alt="Экран ПК" />';
-            content.appendChild(scrBox);
+            scrBox.style.marginBottom = '16px';
+            scrBox.innerHTML = '<img class="kg-screen-img" src="' + src + '" alt="Экран ПК" />';
+            var openPcFs = function () { openFullscreenViewer('pc_screen'); };
+            scrBox.kgAction = openPcFs;
+            scrBox.onclick = openPcFs;
+            scrWrap.appendChild(scrBox);
         }
 
-        if (pc.entries.length === 0) {
-            var empty = document.createElement('div');
-            empty.className = 'kg-empty';
-            empty.innerHTML = '<div class="kg-empty-title">Правила ПК пока не получены</div><div>Убедитесь, что ПК включён и в «Настройки → KidsGuard» указан верный код комнаты (' + escapeHtml(getConfiguredPcRoom()) + ').</div>';
-            content.appendChild(empty);
+        var filtBox = document.getElementById('kg-pc-filters');
+        createActionButton(filtBox, 'Все программы/сайты (' + totalPc + ')', pc.entriesFilter === 'all' ? 'is-primary is-small' : 'is-small', 'btn-pc-f-all', function () {
+            state.pc.entriesFilter = 'all';
+            renderDashboard('[data-focus-key="btn-pc-f-all"]');
+        });
+        createActionButton(filtBox, 'Заблокированные (' + pcBlocked + ')', pc.entriesFilter === 'blocked' ? 'is-danger is-small' : 'is-small', 'btn-pc-f-blocked', function () {
+            state.pc.entriesFilter = 'blocked';
+            renderDashboard('[data-focus-key="btn-pc-f-blocked"]');
+        });
+        createActionButton(filtBox, 'Открытые / С лимитом (' + pcOpenOrLim + ')', pc.entriesFilter === 'open' ? 'is-success is-small' : 'is-small', 'btn-pc-f-open', function () {
+            state.pc.entriesFilter = 'open';
+            renderDashboard('[data-focus-key="btn-pc-f-open"]');
+        });
+
+        var content = document.getElementById('kg-pc-content');
+        var shown = [];
+        for (i = 0; i < totalPc; i++) {
+            ent = pc.entries[i];
+            var isBlk = ent.enabled && ent.blocked;
+            if (pc.entriesFilter === 'blocked' && !isBlk) continue;
+            if (pc.entriesFilter === 'open' && isBlk) continue;
+            shown.push(ent);
+        }
+
+        if (shown.length === 0) {
+            content.innerHTML = '<div class="kg-empty"><div class="kg-empty-title">Правила ПК пока не получены</div><div>Убедитесь, что ПК включён и во вкладке Настройки указан код комнаты (' + escapeHtml(getConfiguredPcRoom()) + ').</div></div>';
             return;
         }
 
         var listEl = document.createElement('div');
         listEl.className = 'kg-list';
-        var i;
-        for (i = 0; i < pc.entries.length; i++) {
-            (function (ent) {
+        for (i = 0; i < shown.length; i++) {
+            (function (item) {
                 var row = document.createElement('div');
                 row.className = 'kg-row kg-focusable';
-                row.setAttribute('data-focus-key', 'pcrule-' + ent.name);
+                var fKey = 'pcrule-' + item.name;
+                row.setAttribute('data-focus-key', fKey);
+
+                var lim = item.limit || {};
+                var hasLim = (lim.daily > 0) || (lim.total > 0) || (lim.from && lim.to);
+                var stCls = !item.enabled ? 'is-open' : (item.blocked ? 'is-blocked' : 'is-limited');
+                var stTxt = !item.enabled
+                    ? 'ОТКРЫТО'
+                    : (item.blocked ? 'ЗАБЛОКИРОВАНО' : (lim.from && lim.to ? ('ОКНО ' + lim.from + '–' + lim.to) : (lim.daily > 0 ? ('ЛИМИТ ' + lim.daily + ' МИН') : 'АКТИВНО')));
+
+                var subs = [];
+                if (item.todaySec > 0) subs.push('Сегодня: ' + formatMinutesRu(Math.floor(item.todaySec / 60)));
+                if (lim.daily > 0) subs.push('Лимит: ' + lim.daily + ' мин/день');
+                if (lim.from && lim.to) subs.push('Окно: ' + lim.from + '–' + lim.to);
+                if (item.text) subs.push(item.text);
+                if (subs.length === 0) subs.push(hasLim ? 'Настроен лимит' : (item.enabled ? 'Постоянная блокировка' : 'Доступ открыт полностью'));
+
                 row.innerHTML = '' +
                     '<div class="kg-row-main">' +
-                        '<div class="kg-row-title">' + escapeHtml(ent.name) + '</div>' +
-                        '<div class="kg-row-sub">' + escapeHtml(ent.text || (ent.enabled ? 'Правило активно' : 'Доступ открыт')) + '</div>' +
+                        '<div class="kg-row-title">' + escapeHtml(item.name) + '</div>' +
+                        '<div class="kg-row-sub">' + escapeHtml(subs.join(' • ')) + '</div>' +
                     '</div>' +
-                    '<div class="kg-row-state ' + (ent.enabled ? 'is-blocked' : 'is-open') + '">' + (ent.enabled ? 'ЗАБЛОКИРОВАНО' : 'ОТКРЫТО') + '</div>';
-                var act = function () { togglePcRule(ent.name); };
+                    '<div class="kg-row-right">' +
+                        '<div class="kg-row-state ' + stCls + '">' + escapeHtml(stTxt) + '</div>' +
+                    '</div>';
+                var act = function () { openLimitDrawer('pc_entry', item.name, fKey); };
                 row.kgAction = act;
                 row.onclick = act;
                 listEl.appendChild(row);
-            })(pc.entries[i]);
+            })(shown[i]);
         }
         content.appendChild(listEl);
     }
 
+    // --- TAB 6: CHAT & ALERTS ---
     function renderChatTab(container) {
         container.innerHTML = '' +
             '<div class="kg-actions-grid" id="kg-chat-custom"></div>' +
@@ -2478,8 +3462,491 @@
         wrap.appendChild(list);
     }
 
+    // --- TAB 7: BUILT-IN PROTECTED SETTINGS TAB (Masked Passwords & PIN, Never Exits Panel!) ---
+    function renderSettingsTab(container) {
+        var childCode = formatPairingCode(getConfiguredChildCode()) || 'Не задан';
+        var pcRoom = getConfiguredPcRoom();
+        var pcPwdMasked = maskSecret(getConfiguredPcPassword(), 'Не задан');
+        var tvPinMasked = maskSecret(getConfiguredTvPin(), 'Отключён');
+        var notyOn = isNotyEnabled();
+
+        container.innerHTML = '<div class="kg-list" id="kg-settings-list"></div>';
+        var list = document.getElementById('kg-settings-list');
+
+        function addSettingRow(focusKey, title, desc, badgeText, badgeCls, onSelect) {
+            var row = document.createElement('div');
+            row.className = 'kg-row kg-focusable';
+            row.setAttribute('data-focus-key', focusKey);
+            row.innerHTML = '' +
+                '<div class="kg-row-main">' +
+                    '<div class="kg-row-title">' + escapeHtml(title) + '</div>' +
+                    '<div class="kg-row-sub">' + escapeHtml(desc) + '</div>' +
+                '</div>' +
+                '<div class="kg-row-right"><div class="kg-row-state ' + (badgeCls || 'is-open') + '">' + escapeHtml(badgeText) + '</div></div>';
+            row.kgAction = onSelect;
+            row.onclick = onSelect;
+            list.appendChild(row);
+        }
+
+        addSettingRow(
+            'set-child-code',
+            'Код привязки телефона ребёнка',
+            '6 цифр из KidsGuard на телефоне ребёнка (например, 122-394)',
+            childCode,
+            normalizeCode(getConfiguredChildCode()) ? 'is-open' : 'is-limited',
+            function () {
+                openLampaInput('Код привязки телефона ребёнка', getConfiguredChildCode(), function (val) {
+                    setStorage(STORAGE_KEYS.CHILD_CODE, formatPairingCode(val));
+                    resubscribeAll();
+                    renderDashboard('[data-focus-key="set-child-code"]');
+                });
+            }
+        );
+
+        addSettingRow(
+            'set-pc-room',
+            'Код комнаты Windows ПК',
+            'Код подключения из KidsGuard Hosts Blocker (по умолчанию 101-701)',
+            pcRoom,
+            'is-open',
+            function () {
+                openLampaInput('Код комнаты Windows ПК', getConfiguredPcRoom(), function (val) {
+                    setStorage(STORAGE_KEYS.PC_ROOM, trimStr(val) || '101-701');
+                    resubscribeAll();
+                    renderDashboard('[data-focus-key="set-pc-room"]');
+                });
+            }
+        );
+
+        addSettingRow(
+            'set-pc-pass',
+            'Пароль панели Windows ПК (скрыт)',
+            'Используется для блокировки и лимитов на ПК — вводится и хранится скрыто',
+            pcPwdMasked,
+            getConfiguredPcPassword() ? 'is-open' : 'is-limited',
+            function () {
+                openLampaInput('Введите пароль панели Windows ПК', '', function (val) {
+                    setStorage(STORAGE_KEYS.PC_PASSWORD, trimStr(val));
+                    state.pc.authError = '';
+                    showLampaToast(val ? 'Пароль панели ПК обновлён (скрыт)' : 'Пароль панели ПК очищен');
+                    renderDashboard('[data-focus-key="set-pc-pass"]');
+                }, { password: true });
+            }
+        );
+
+        addSettingRow(
+            'set-tv-pin',
+            'PIN-код входа в KidsGuard на ТВ (скрыт)',
+            'Запрашивается 1 раз после запуска Lampa; введите пустое значение, чтобы отключить',
+            tvPinMasked,
+            getConfiguredTvPin() ? 'is-open' : 'is-limited',
+            function () {
+                openLampaInput('Новый PIN-код (пусто — отключить)', '', function (val) {
+                    var clean = trimStr(val);
+                    setStorage(STORAGE_KEYS.TV_PIN, clean);
+                    if (clean) pinUnlockedThisSession = true;
+                    showLampaToast(clean ? 'PIN-код обновлён (скрыт)' : 'PIN-защита отключена');
+                    renderDashboard('[data-focus-key="set-tv-pin"]');
+                }, { password: true });
+            }
+        );
+
+        addSettingRow(
+            'set-noty',
+            'Всплывающие уведомления SOS и чата',
+            'Показывать тревоги и сообщения ребёнка поверх фильмов в Lampa',
+            notyOn ? 'ВКЛЮЧЕНЫ' : 'ОТКЛЮЧЕНЫ',
+            notyOn ? 'is-open' : 'is-blocked',
+            function () {
+                setStorage(STORAGE_KEYS.NOTY_ENABLED, !notyOn);
+                renderDashboard('[data-focus-key="set-noty"]');
+            }
+        );
+
+        if (getConfiguredTvPin()) {
+            addSettingRow(
+                'set-lock-session',
+                'Заблокировать панель сейчас (сбросить PIN-сессию)',
+                'Сразу закрыть KidsGuard и потребовать ввод PIN при следующем открытии',
+                'ЗАБЛОКИРОВАТЬ',
+                'is-blocked',
+                lockPinSessionNow
+            );
+        }
+
+        var curSha = getLoadedCommitSha();
+        var shaLabel = curSha ? (' • #' + curSha.slice(0, 7)) : '';
+        var updBadge = state.updater.checking
+            ? 'ПРОВЕРКА…'
+            : (state.updater.hasUpdate ? 'ОБНОВИТЬ (ПЕРЕЗАПУСК)' : 'ПРОВЕРИТЬ');
+        var updClass = state.updater.checking
+            ? 'is-limited'
+            : (state.updater.hasUpdate ? 'is-open' : 'is-limited');
+
+        addSettingRow(
+            'set-plugin-update',
+            'Обновление плагина KidsGuard (v' + PLUGIN_VERSION + shaLabel + ')',
+            state.updater.statusText,
+            updBadge,
+            updClass,
+            function () {
+                if (state.updater.hasUpdate) {
+                    applyPluginUpdate();
+                } else {
+                    checkPluginUpdate(function () {
+                        renderDashboard('[data-focus-key="set-plugin-update"]');
+                    });
+                }
+            }
+        );
+    }
+
     // =========================================================================
-    // 10. LAMPA HOST INTEGRATION (Lampa.Head + Lampa.SettingsApi)
+    // 10. SUB-LAYERS: LIMIT EDITOR DRAWER & FULLSCREEN VIEWER
+    // =========================================================================
+
+    function renderLimitDrawerLayer(panelRoot) {
+        if (!limitDrawer) return;
+        var bg = document.createElement('div');
+        bg.className = 'kg-drawer-bg';
+        var box = document.createElement('div');
+        box.className = 'kg-drawer';
+        bg.appendChild(box);
+        panelRoot.appendChild(bg);
+
+        var closeDrawer = function () {
+            var retKey = limitDrawer ? limitDrawer.returnFocusKey : '';
+            limitDrawer = null;
+            renderDashboard(retKey ? ('[data-focus-key="' + retKey + '"]') : null);
+        };
+
+        if (limitDrawer.target === 'phone_app') {
+            var app = null, i;
+            for (i = 0; i < state.child.apps.length; i++) {
+                if (state.child.apps[i].packageName === limitDrawer.key) {
+                    app = state.child.apps[i];
+                    break;
+                }
+            }
+            if (!app) { closeDrawer(); return; }
+            box.innerHTML = '' +
+                '<div class="kg-drawer-title">' + escapeHtml(app.appName) + '</div>' +
+                '<div class="kg-drawer-sub">' + escapeHtml(app.packageName) + ' • Сегодня: ' + escapeHtml(formatMinutesRu(app.usedMinutesToday)) + ' • Текущий лимит: ' + (app.dailyLimitMinutes > 0 ? escapeHtml(formatMinutesRu(app.dailyLimitMinutes)) : 'Без лимита') + '</div>' +
+                '<div class="kg-drawer-sec">Доступ к программе</div>' +
+                '<div class="kg-actions-grid" id="kg-dr-access"></div>' +
+                '<div class="kg-drawer-sec">Дневной лимит времени (как на телефоне родителя)</div>' +
+                '<div class="kg-actions-grid" id="kg-dr-limits"></div>';
+
+            var acc = document.getElementById('kg-dr-access');
+            createActionButton(
+                acc,
+                app.isBlocked ? 'Разблокировать программу' : 'Заблокировать программу',
+                app.isBlocked ? 'is-success' : 'is-danger',
+                'dr-app-block',
+                function () {
+                    setChildAppBlock(app.packageName, !app.isBlocked);
+                    closeDrawer();
+                }
+            );
+            createActionButton(acc, 'Назад', 'is-small', 'dr-close', closeDrawer);
+
+            var lims = document.getElementById('kg-dr-limits');
+            var presets = [
+                { label: 'Без лимита', min: 0 },
+                { label: '15 мин', min: 15 },
+                { label: '30 мин', min: 30 },
+                { label: '60 мин', min: 60 },
+                { label: '120 мин', min: 120 }
+            ];
+            for (i = 0; i < presets.length; i++) {
+                (function (p) {
+                    createActionButton(lims, p.label, app.dailyLimitMinutes === p.min ? 'is-primary is-small' : 'is-small', 'dr-lim-' + p.min, function () {
+                        setChildAppLimit(app.packageName, p.min);
+                        closeDrawer();
+                    });
+                })(presets[i]);
+            }
+            createActionButton(lims, 'Своё значение (мин)…', 'is-amber is-small', 'dr-lim-custom', function () {
+                openLampaInput('Лимит минут в день для ' + app.appName + ' (0 — без лимита)', String(app.dailyLimitMinutes || ''), function (val) {
+                    var n = parseInt(val, 10);
+                    if (!isNaN(n) && n >= 0) {
+                        setChildAppLimit(app.packageName, n);
+                    }
+                    closeDrawer();
+                });
+            });
+            return;
+        }
+
+        if (limitDrawer.target === 'phone_daily') {
+            var curLim = state.child.dailyScreenLimitMinutes || 0;
+            box.innerHTML = '' +
+                '<div class="kg-drawer-title">Общий дневной лимит телефона</div>' +
+                '<div class="kg-drawer-sub">Текущий лимит: ' + (curLim > 0 ? escapeHtml(formatMinutesRu(curLim)) : 'Без лимита') + '</div>' +
+                '<div class="kg-actions-grid" id="kg-dr-daily"></div>';
+            var dBox = document.getElementById('kg-dr-daily');
+            var dPresets = [
+                { label: 'Без лимита', min: 0 },
+                { label: '60 мин (1 ч)', min: 60 },
+                { label: '90 мин (1.5 ч)', min: 90 },
+                { label: '120 мин (2 ч)', min: 120 },
+                { label: '180 мин (3 ч)', min: 180 },
+                { label: '240 мин (4 ч)', min: 240 }
+            ];
+            var di;
+            for (di = 0; di < dPresets.length; di++) {
+                (function (p) {
+                    createActionButton(dBox, p.label, curLim === p.min ? 'is-primary is-small' : 'is-small', 'dr-day-' + p.min, function () {
+                        setChildDailyScreenLimit(p.min);
+                        closeDrawer();
+                    });
+                })(dPresets[di]);
+            }
+            createActionButton(dBox, 'Своё значение (мин)…', 'is-amber is-small', 'dr-day-custom', function () {
+                openLampaInput('Общий лимит телефона в минутах (0 — снять)', String(curLim || ''), function (val) {
+                    var n = parseInt(val, 10);
+                    if (!isNaN(n) && n >= 0) setChildDailyScreenLimit(n);
+                    closeDrawer();
+                });
+            });
+            createActionButton(dBox, 'Назад', 'is-small', 'dr-close', closeDrawer);
+            return;
+        }
+
+        if (limitDrawer.target === 'pc_entry') {
+            var ent = findPcEntry(limitDrawer.key);
+            if (!ent) { closeDrawer(); return; }
+            var lim = ent.limit || {};
+            box.innerHTML = '' +
+                '<div class="kg-drawer-title">ПК: ' + escapeHtml(ent.name) + '</div>' +
+                '<div class="kg-drawer-sub">Сегодня: ' + escapeHtml(formatMinutesRu(Math.floor((ent.todaySec || 0) / 60))) +
+                    ' • Лимит: ' + (lim.daily > 0 ? (lim.daily + ' мин/день') : 'нет') +
+                    (lim.from && lim.to ? (' • Окно: ' + escapeHtml(lim.from + '–' + lim.to)) : '') +
+                '</div>' +
+                '<div class="kg-drawer-sec">Режим блокировки</div>' +
+                '<div class="kg-actions-grid" id="kg-dr-pc-mode"></div>' +
+                '<div class="kg-drawer-sec">Быстро разрешить на время (авто-окно с текущего часа)</div>' +
+                '<div class="kg-actions-grid" id="kg-dr-pc-hours"></div>' +
+                '<div class="kg-drawer-sec">Дневной лимит минут и расписание</div>' +
+                '<div class="kg-actions-grid" id="kg-dr-pc-lims"></div>';
+
+            var pm = document.getElementById('kg-dr-pc-mode');
+            createActionButton(pm, 'Открыть полностью', 'is-success is-small', 'dr-pc-open', function () {
+                setPcEntryOpenCompletely(ent.name);
+                closeDrawer();
+            });
+            createActionButton(pm, 'Заблокировать постоянно', 'is-danger is-small', 'dr-pc-block', function () {
+                setPcEntryBlockedPermanently(ent.name);
+                closeDrawer();
+            });
+            createActionButton(pm, 'Назад', 'is-small', 'dr-close', closeDrawer);
+
+            var ph = document.getElementById('kg-dr-pc-hours');
+            var hrs = [1, 2, 3];
+            var hi;
+            for (hi = 0; hi < hrs.length; hi++) {
+                (function (h) {
+                    createActionButton(ph, 'Разрешить +' + h + ' ч', 'is-primary is-small', 'dr-pc-h-' + h, function () {
+                        allowPcEntryForHours(ent.name, h);
+                        closeDrawer();
+                    });
+                })(hrs[hi]);
+            }
+
+            var pl = document.getElementById('kg-dr-pc-lims');
+            var pcMins = [15, 30, 60, 120];
+            var pi;
+            for (pi = 0; pi < pcMins.length; pi++) {
+                (function (m) {
+                    createActionButton(pl, m + ' мин/день', lim.daily === m ? 'is-amber is-small' : 'is-small', 'dr-pc-m-' + m, function () {
+                        setPcEntryLimit(ent.name, m, lim.total || 0, lim.from || '', lim.to || '');
+                        closeDrawer();
+                    });
+                })(pcMins[pi]);
+            }
+            createActionButton(pl, 'Свой лимит (мин)…', 'is-small', 'dr-pc-m-custom', function () {
+                openLampaInput('Лимит минут в день на ПК для ' + ent.name, String(lim.daily || ''), function (val) {
+                    var n = parseInt(val, 10);
+                    if (!isNaN(n) && n >= 0) {
+                        setPcEntryLimit(ent.name, n, lim.total || 0, lim.from || '', lim.to || '');
+                    }
+                    closeDrawer();
+                });
+            });
+            createActionButton(pl, 'Окно С (' + (lim.from || '—') + ')', 'is-small', 'dr-pc-from', function () {
+                openLampaInput('Разрешено С (ЧЧ:ММ, например 14:00)', lim.from || '', function (val) {
+                    var norm = normalizeHmTime(val);
+                    if (norm !== null) {
+                        setPcEntryLimit(ent.name, lim.daily || 0, lim.total || 0, norm, lim.to || '');
+                    } else {
+                        showLampaToast('Формат времени: ЧЧ:ММ (например, 14:00)');
+                    }
+                    closeDrawer();
+                });
+            });
+            createActionButton(pl, 'Окно До (' + (lim.to || '—') + ')', 'is-small', 'dr-pc-to', function () {
+                openLampaInput('Разрешено ДО (ЧЧ:ММ, например 18:00)', lim.to || '', function (val) {
+                    var norm = normalizeHmTime(val);
+                    if (norm !== null) {
+                        setPcEntryLimit(ent.name, lim.daily || 0, lim.total || 0, lim.from || '', norm);
+                    } else {
+                        showLampaToast('Формат времени: ЧЧ:ММ (например, 18:00)');
+                    }
+                    closeDrawer();
+                });
+            });
+            return;
+        }
+
+        if (limitDrawer.target === 'pc_full') {
+            var fl = state.pc.fullLock;
+            box.innerHTML = '' +
+                '<div class="kg-drawer-title">Лимит и расписание всего Windows ПК</div>' +
+                '<div class="kg-drawer-sub">Дневной лимит: ' + (fl.daily > 0 ? (fl.daily + ' мин') : 'без лимита') +
+                    ' • Окно доступа: ' + (fl.from && fl.to ? escapeHtml(fl.from + '–' + fl.to) : 'без окна') + '</div>' +
+                '<div class="kg-drawer-sec">Дневной лимит компьютера</div>' +
+                '<div class="kg-actions-grid" id="kg-dr-pcfull-mins"></div>' +
+                '<div class="kg-drawer-sec">Расписание доступа ПК</div>' +
+                '<div class="kg-actions-grid" id="kg-dr-pcfull-sched"></div>';
+
+            var fm = document.getElementById('kg-dr-pcfull-mins');
+            var fPresets = [
+                { label: 'Без лимита', min: 0 },
+                { label: '60 мин (1 ч)', min: 60 },
+                { label: '120 мин (2 ч)', min: 120 },
+                { label: '180 мин (3 ч)', min: 180 }
+            ];
+            var fi;
+            for (fi = 0; fi < fPresets.length; fi++) {
+                (function (p) {
+                    createActionButton(fm, p.label, fl.daily === p.min ? 'is-primary is-small' : 'is-small', 'dr-pcf-' + p.min, function () {
+                        savePcFullLockSchedule(p.min, fl.total || 0, fl.from || '', fl.to || '');
+                        closeDrawer();
+                    });
+                })(fPresets[fi]);
+            }
+            createActionButton(fm, 'Своё значение (мин)…', 'is-amber is-small', 'dr-pcf-custom', function () {
+                openLampaInput('Дневной лимит ПК в минутах (0 — снять)', String(fl.daily || ''), function (val) {
+                    var n = parseInt(val, 10);
+                    if (!isNaN(n) && n >= 0) savePcFullLockSchedule(n, fl.total || 0, fl.from || '', fl.to || '');
+                    closeDrawer();
+                });
+            });
+
+            var fs = document.getElementById('kg-dr-pcfull-sched');
+            createActionButton(fs, 'Окно С (' + (fl.from || '—') + ')', 'is-small', 'dr-pcf-from', function () {
+                openLampaInput('ПК разрешён С (ЧЧ:ММ)', fl.from || '', function (val) {
+                    var norm = normalizeHmTime(val);
+                    if (norm !== null) savePcFullLockSchedule(fl.daily || 0, fl.total || 0, norm, fl.to || '');
+                    closeDrawer();
+                });
+            });
+            createActionButton(fs, 'Окно До (' + (fl.to || '—') + ')', 'is-small', 'dr-pcf-to', function () {
+                openLampaInput('ПК разрешён ДО (ЧЧ:ММ)', fl.to || '', function (val) {
+                    var norm = normalizeHmTime(val);
+                    if (norm !== null) savePcFullLockSchedule(fl.daily || 0, fl.total || 0, fl.from || '', norm);
+                    closeDrawer();
+                });
+            });
+            createActionButton(fs, 'Назад', 'is-small', 'dr-close', closeDrawer);
+        }
+    }
+
+    function renderFullscreenLayer(panelRoot) {
+        var layer = document.createElement('div');
+        layer.className = 'kg-fs-layer';
+        layer.innerHTML = '' +
+            '<div class="kg-fs-stage" id="kg-fs-stage"></div>' +
+            '<div class="kg-fs-bar">' +
+                '<div class="kg-fs-meta" id="kg-fs-meta"></div>' +
+                '<div class="kg-fs-btns" id="kg-fs-btns"></div>' +
+            '</div>';
+        panelRoot.appendChild(layer);
+
+        var stage = document.getElementById('kg-fs-stage');
+        var meta = document.getElementById('kg-fs-meta');
+        var btns = document.getElementById('kg-fs-btns');
+        var exitFs = function () {
+            fullscreenView = '';
+            renderDashboard(null);
+        };
+
+        if (fullscreenView === 'child_screen') {
+            var ch = state.child;
+            meta.innerHTML = escapeHtml(ch.name + ' • ' + (ch.screenAppName || 'Экран телефона') + (ch.screenReceivedAtMs ? (' • ' + formatClock(ch.screenReceivedAtMs)) : ''));
+            if (ch.screenBase64) {
+                var src = ch.screenBase64.indexOf('data:image') === 0 ? ch.screenBase64 : ('data:image/jpeg;base64,' + ch.screenBase64);
+                stage.innerHTML = '<img class="' + (fullscreenFit === 'cover' ? 'kg-fs-img-cover' : 'kg-fs-img-contain') + '" src="' + src + '" alt="Экран телефона" />';
+            } else {
+                stage.innerHTML = '<div class="kg-empty"><div class="kg-empty-title">Ожидание кадра…</div><div>Нажмите «Обновить кадр» или «Живой поток».</div></div>';
+            }
+            createActionButton(btns, 'Обновить кадр', 'is-primary is-small', 'fs-shot', requestChildScreenshot);
+            createActionButton(btns, ch.liveStreamActive ? 'Стоп поток' : 'Живой поток', ch.liveStreamActive ? 'is-danger is-small' : 'is-success is-small', 'fs-live', function () {
+                setChildLiveStream(!state.child.liveStreamActive);
+            });
+            createActionButton(btns, ch.isLocked ? 'Разблокировать' : 'Заблокировать', ch.isLocked ? 'is-success is-small' : 'is-danger is-small', 'fs-lock', function () {
+                setChildScreenLock(!state.child.isLocked);
+            });
+            createActionButton(btns, fullscreenFit === 'cover' ? 'По размеру' : 'Заполнить', 'is-small', 'fs-fit', function () {
+                fullscreenFit = fullscreenFit === 'cover' ? 'contain' : 'cover';
+                renderDashboard('[data-focus-key="fs-fit"]');
+            });
+            createActionButton(btns, 'Назад', 'is-small', 'fs-exit', exitFs);
+            return;
+        }
+
+        if (fullscreenView === 'pc_screen') {
+            var pc = state.pc;
+            meta.innerHTML = escapeHtml(pc.pcName + (pc.activeWindow ? (' • ' + pc.activeWindow) : '') + (pc.screenReceivedAtMs ? (' • ' + formatClock(pc.screenReceivedAtMs)) : ''));
+            if (pc.screenBase64) {
+                var psrc = pc.screenBase64.indexOf('data:image') === 0 ? pc.screenBase64 : ('data:image/jpeg;base64,' + pc.screenBase64);
+                stage.innerHTML = '<img class="' + (fullscreenFit === 'cover' ? 'kg-fs-img-cover' : 'kg-fs-img-contain') + '" src="' + psrc + '" alt="Экран ПК" />';
+            } else {
+                stage.innerHTML = '<div class="kg-empty"><div class="kg-empty-title">Ожидание кадра ПК…</div></div>';
+            }
+            createActionButton(btns, 'Обновить кадр ПК', 'is-primary is-small', 'fs-pc-shot', requestPcScreen);
+            createActionButton(btns, pc.fullLocked ? 'Разблокировать ПК' : 'Заблокировать ПК', pc.fullLocked ? 'is-success is-small' : 'is-danger is-small', 'fs-pc-lock', togglePcFullLock);
+            createActionButton(btns, fullscreenFit === 'cover' ? 'По размеру' : 'Заполнить', 'is-small', 'fs-fit', function () {
+                fullscreenFit = fullscreenFit === 'cover' ? 'contain' : 'cover';
+                renderDashboard('[data-focus-key="fs-fit"]');
+            });
+            createActionButton(btns, 'Назад', 'is-small', 'fs-exit', exitFs);
+            return;
+        }
+
+        if (fullscreenView === 'map') {
+            var mch = state.child;
+            meta.innerHTML = escapeHtml((mch.address || 'Карта GPS') + ' • Обновлено: ' + formatAgo(mch.locationUpdatedAtMs));
+            var fw = (typeof window !== 'undefined' && window.innerWidth > 300) ? window.innerWidth : 1280;
+            var fh = (typeof window !== 'undefined' && window.innerHeight > 300) ? (window.innerHeight - 76) : 644;
+            renderTileMapInto(stage, fw, fh);
+            createActionButton(btns, state.map.layer === 'satellite' ? 'Схема' : 'Спутник', 'is-primary is-small', 'fs-map-layer', function () {
+                state.map.layer = state.map.layer === 'satellite' ? 'scheme' : 'satellite';
+                renderDashboard('[data-focus-key="fs-map-layer"]');
+            });
+            createActionButton(btns, '+', 'is-small', 'fs-map-zin', function () {
+                state.map.zoom = Math.min(18, (state.map.zoom || 15) + 1);
+                renderDashboard('[data-focus-key="fs-map-zin"]');
+            });
+            createActionButton(btns, '−', 'is-small', 'fs-map-zout', function () {
+                state.map.zoom = Math.max(3, (state.map.zoom || 15) - 1);
+                renderDashboard('[data-focus-key="fs-map-zout"]');
+            });
+            createActionButton(btns, 'Центр', 'is-small', 'fs-map-center', function () {
+                if (isValidGpsCoord(state.child.lat, state.child.lng)) {
+                    state.map.centerLat = state.child.lat;
+                    state.map.centerLng = state.child.lng;
+                    state.map.selectedIdx = -1;
+                    renderDashboard('[data-focus-key="fs-map-center"]');
+                }
+            });
+            createActionButton(btns, 'Обновить GPS', 'is-success is-small', 'fs-map-gps', requestChildGpsNow);
+            createActionButton(btns, 'Назад', 'is-small', 'fs-exit', exitFs);
+        }
+    }
+
+    // =========================================================================
+    // 11. LAMPA HOST INTEGRATION (Lampa.Head + Masked Lampa.SettingsApi)
     // =========================================================================
 
     function updateHeadBadge() {
@@ -2513,8 +3980,6 @@
             openEntryFlow();
         };
 
-        // Lampa Head converts clicks/taps/OK into 'hover:enter' on .selector elements;
-        // binding BOTH hover:enter and click caused double-trigger flash-close!
         if (root.$ && typeof root.$ === 'function') {
             try {
                 root.$(btn).on('hover:enter', openHandler);
@@ -2576,37 +4041,41 @@
                 }
             });
 
+            // Protected button (NEVER prints Windows PC password in plain text inside Lampa Settings!)
             api.addParam({
                 component: 'kidsguard',
                 param: {
-                    name: STORAGE_KEYS.PC_PASSWORD,
-                    type: 'input',
-                    values: '',
-                    default: ''
+                    name: 'kidsguard_pc_password_masked',
+                    type: 'button'
                 },
                 field: {
-                    name: 'Пароль панели Windows ПК',
-                    description: 'Пароль для изменения правил и полной блокировки ПК'
+                    name: 'Пароль панели Windows ПК (скрыт)',
+                    description: 'Нажмите OK для скрытого ввода пароля (сам пароль никогда не показывается)'
                 },
-                onChange: function (val) {
-                    setStorage(STORAGE_KEYS.PC_PASSWORD, trimStr(val));
+                onChange: function () {
+                    openLampaInput('Пароль панели Windows ПК', '', function (val) {
+                        setStorage(STORAGE_KEYS.PC_PASSWORD, trimStr(val));
+                        showLampaToast(val ? 'Пароль панели ПК сохранён (скрыт)' : 'Пароль панели ПК очищен');
+                    }, { password: true });
                 }
             });
 
+            // Protected button (NEVER prints TV PIN in plain text inside Lampa Settings!)
             api.addParam({
                 component: 'kidsguard',
                 param: {
-                    name: STORAGE_KEYS.TV_PIN,
-                    type: 'input',
-                    values: '',
-                    default: '0000'
+                    name: 'kidsguard_tv_pin_masked',
+                    type: 'button'
                 },
                 field: {
-                    name: 'PIN-код входа в панель на ТВ',
-                    description: 'Защита от ребёнка (по умолчанию 0000; оставьте пустым, чтобы отключить)'
+                    name: 'PIN-код входа в панель (скрыт)',
+                    description: 'Запрашивается 1 раз за сессию Lampa; нажмите OK, чтобы изменить скрыто'
                 },
-                onChange: function (val) {
-                    setStorage(STORAGE_KEYS.TV_PIN, trimStr(val));
+                onChange: function () {
+                    openLampaInput('Новый PIN-код (пусто — отключить)', '', function (val) {
+                        setStorage(STORAGE_KEYS.TV_PIN, trimStr(val));
+                        showLampaToast(val ? 'PIN-код сохранён (скрыт)' : 'PIN-защита отключена');
+                    }, { password: true });
                 }
             });
 
@@ -2630,8 +4099,8 @@
                     type: 'button'
                 },
                 field: {
-                    name: 'Открыть панель KidsGuard сейчас',
-                    description: 'Быстрый переход к управлению телефоном ребёнка и Windows ПК'
+                    name: 'Открыть полноэкранную панель KidsGuard',
+                    description: 'Управление телефоном, программами, лимитами, картой и Windows ПК'
                 },
                 onChange: function () {
                     openEntryFlow();
@@ -2649,7 +4118,7 @@
                     type: 'other',
                     version: PLUGIN_VERSION,
                     name: 'KidsGuard Parent',
-                    description: 'Родительский контроль телефона ребёнка и Windows ПК прямо с пульта Lampa',
+                    description: 'Полноэкранный родительский контроль: телефон, лимиты, карта и Windows ПК',
                     component: 'kidsguard'
                 });
             }
@@ -2680,7 +4149,6 @@
         registerLampaSettings();
         mountHeadButton();
 
-        // Retry head button mount briefly if DOM head renders slightly later on slow Smart TVs
         setTimeout(mountHeadButton, 1500);
         setTimeout(mountHeadButton, 4000);
 
@@ -2694,7 +4162,6 @@
         startMqttEngine();
     }
 
-    // Boot hook for Lampa TV / Web
     if (typeof window !== 'undefined' && root.Lampa) {
         if (!window[PLUGIN_ID]) {
             window[PLUGIN_ID] = true;
@@ -2712,22 +4179,44 @@
         }
     }
 
-    // Expose testable API for Node.js verification and debugging
     var exported = {
         VERSION: PLUGIN_VERSION,
         TOPIC_V34: TOPIC_V34,
         TOPIC_V33: TOPIC_V33,
         MqttCodec: MqttCodec,
+        MapMath: MapMath,
         utf8Encode: utf8Encode,
         utf8Decode: utf8Decode,
         normalizeCode: normalizeCode,
         formatPairingCode: formatPairingCode,
+        maskSecret: maskSecret,
+        normalizeHmTime: normalizeHmTime,
+        computeQuickAllowWindow: computeQuickAllowWindow,
         state: state,
         openPanel: openEntryFlow,
+        openSettings: openKidsGuardSettings,
+        openFullscreen: openFullscreenViewer,
+        handleBack: handlePanelBack,
+        lockSession: lockPinSessionNow,
         handleIncomingMqtt: handleIncomingMqtt,
         setChildScreenLock: setChildScreenLock,
+        setChildAppBlock: setChildAppBlock,
+        setChildAppLimit: setChildAppLimit,
+        setChildDailyScreenLimit: setChildDailyScreenLimit,
+        allowPcEntryForHours: allowPcEntryForHours,
+        setPcEntryLimit: setPcEntryLimit,
+        setPcEntryOpenCompletely: setPcEntryOpenCompletely,
+        setPcEntryBlockedPermanently: setPcEntryBlockedPermanently,
+        savePcFullLockSchedule: savePcFullLockSchedule,
         sendPcCommand: sendPcCommand,
-        initPlugin: initPlugin
+        initPlugin: initPlugin,
+        checkPluginUpdate: checkPluginUpdate,
+        applyPluginUpdate: applyPluginUpdate,
+        isPinUnlocked: function () { return pinUnlockedThisSession; },
+        submitPinForTest: function (digits) {
+            var i;
+            for (i = 0; i < digits.length; i++) handlePinDigit(digits.charAt(i));
+        }
     };
 
     if (typeof module !== 'undefined' && module.exports) {
