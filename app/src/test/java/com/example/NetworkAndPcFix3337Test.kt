@@ -645,4 +645,67 @@ class NetworkAndPcFix3337Test {
       )
     )
   }
+
+  @Test
+  fun offlineRecoveryGuardsDetectSilentZombieWanAndPreventLostWakeup() {
+    // 1. Epoch guard prevents lost-wakeup race when signalNetworkWake() fires before loop enters wait
+    assertTrue(DirectP2pSocketEngine.shouldReturnImmediatelyForEpoch(observedEpoch = 5L, currentEpoch = 6L))
+    assertFalse(DirectP2pSocketEngine.shouldReturnImmediatelyForEpoch(observedEpoch = 6L, currentEpoch = 6L))
+
+    // 2. Open socket with stale inbound timestamp (>4 min silent after 2-3h offline / Doze) is NOT healthy
+    val now = 1_797_000_000_000L
+    assertTrue(
+      DirectP2pSocketEngine.isWanConnectionHealthy(
+        hasOpenSocket = true,
+        lastInboundMs = now - 60_000L,
+        nowMs = now,
+        maxSilentMs = 240_000L
+      )
+    )
+    assertFalse(
+      DirectP2pSocketEngine.isWanConnectionHealthy(
+        hasOpenSocket = true,
+        lastInboundMs = now - 300_000L,
+        nowMs = now,
+        maxSilentMs = 240_000L
+      )
+    )
+    assertFalse(
+      DirectP2pSocketEngine.isWanConnectionHealthy(
+        hasOpenSocket = false,
+        lastInboundMs = now - 5_000L,
+        nowMs = now,
+        maxSilentMs = 240_000L
+      )
+    )
+
+    // 3. Watchdog must NOT skip wake work if socket boolean is true but WAN is silent/zombie or CHILD_PONG is stale
+    assertTrue(
+      com.example.receiver.KidsGuardWatchdogReceiver.shouldSkipWatchdogWakeWork(
+        bgServiceRunning = true,
+        socketsAlive = true,
+        lockNeedsRepair = false,
+        wanHealthy = true,
+        pongFresh = true
+      )
+    )
+    assertFalse(
+      com.example.receiver.KidsGuardWatchdogReceiver.shouldSkipWatchdogWakeWork(
+        bgServiceRunning = true,
+        socketsAlive = true,
+        lockNeedsRepair = false,
+        wanHealthy = false,
+        pongFresh = true
+      )
+    )
+    assertFalse(
+      com.example.receiver.KidsGuardWatchdogReceiver.shouldSkipWatchdogWakeWork(
+        bgServiceRunning = true,
+        socketsAlive = true,
+        lockNeedsRepair = false,
+        wanHealthy = true,
+        pongFresh = false
+      )
+    )
+  }
 }

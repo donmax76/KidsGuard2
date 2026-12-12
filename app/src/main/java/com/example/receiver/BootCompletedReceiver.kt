@@ -297,7 +297,7 @@ class BootCompletedReceiver : BroadcastReceiver() {
               context = appContext,
               role = "CHILD",
               childId = childId,
-              allowMobileData = bootChild?.allowMobileData ?: false,
+              allowMobileData = bootChild?.allowMobileData ?: bootCfg.allowMobileData,
               familyId = config?.familyId.orEmpty(),
               permanentHardwareRole = "CHILD",
               masterPin = config?.parentMasterPin

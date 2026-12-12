@@ -4,10 +4,11 @@
   "version": "3.3.37-pro.1",
   "type": "module",
   "scripts": {
-    "dev": "python3 server.py",
-    "start": "python3 server.py",
+    "dev": "node server.mjs",
+    "start": "node server.mjs",
     "build": "echo 'Build complete'",
-    "preview": "python3 server.py"
+    "preview": "node server.mjs",
+    "lint": "npx tsc --noEmit && node --check server.mjs && python3 -m py_compile server.py sync_server.py"
   },
   "dependencies": {
 

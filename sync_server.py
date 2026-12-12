@@ -9,8 +9,8 @@ import secrets
 import urllib.parse
 import urllib.request
 
-PORT = 3000
-DIRECTORY = "/app/applet"
+PORT = int(os.environ.get("KIDSGUARD_PORT") or 3000)
+DIRECTORY = os.path.dirname(os.path.abspath(__file__)) or "/app/applet"
 SYNC_FILE = os.path.join(DIRECTORY, "sync_data.json")
 
 BROKERS = [("broker.hivemq.com", 1883), ("broker.emqx.io", 1883)]

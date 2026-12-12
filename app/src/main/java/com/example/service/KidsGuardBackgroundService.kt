@@ -897,13 +897,23 @@ class KidsGuardBackgroundService : Service() {
             if (activeChildId > 0) {
               com.example.data.cloud.DirectP2pSocketEngine.startEngine("CHILD", activeChildId)
             }
-            val p2pStatus = com.example.data.cloud.DirectP2pSocketEngine.status.value
-            val isConnectedNow = p2pStatus.isGlobalTcpSocketConnected || p2pStatus.isLanSocketConnected
-            if (!isConnectedNow && com.example.data.cloud.DirectP2pSocketEngine.isChildNetworkAllowedNow()) {
-              com.example.data.cloud.DirectP2pSocketEngine.ensureConnectedAndWake()
-            }
-            if (activeChildId > 0 && isConnectedNow) {
-              com.example.data.cloud.RealtimeCloudRelay.publishChildPong(activeChildId)
+            if (com.example.data.cloud.DirectP2pSocketEngine.isChildNetworkAllowedNow()) {
+              val wanHealthy = com.example.data.cloud.DirectP2pSocketEngine.hasHealthyLiveWan(maxSilentMs = 240_000L)
+              if (!wanHealthy) {
+                com.example.data.cloud.DirectP2pSocketEngine.probeOrReconnectWanForWake(
+                  maxProbeWaitMs = 3_500L,
+                  maxReconnectWaitMs = 8_000L
+                )
+              }
+              if (activeChildId > 0 && com.example.data.cloud.DirectP2pSocketEngine.hasHealthyLiveWan()) {
+                com.example.data.cloud.RealtimeCloudRelay.publishChildPong(activeChildId)
+              }
+            } else {
+              val bootCfgNow = com.example.util.BootPrefs.load(applicationContext)
+              KidsGuardBootJobService.scheduleWaitForNetworkReturn(
+                applicationContext,
+                wifiOnly = !bootCfgNow.allowMobileData
+              )
             }
           } catch (_: Exception) {}
           delay(if (screenInteractive) 150_000L else 300_000L)

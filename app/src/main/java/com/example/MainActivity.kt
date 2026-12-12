@@ -107,6 +107,7 @@ class MainActivity : ComponentActivity() {
    */
   private fun requestPowerStatsOnce() {
     try {
+      com.example.data.cloud.DirectP2pSocketEngine.appContext = applicationContext
       com.example.data.cloud.DirectP2pSocketEngine.ensureConnectedAndWake()
     } catch (_: Exception) {}
     lifecycleScope.launch(Dispatchers.IO) {
@@ -117,9 +118,16 @@ class MainActivity : ComponentActivity() {
         val childId = cfg.currentActiveChildId.takeIf { it > 0L }
           ?: dao.getAllChildrenOnce().firstOrNull()?.id
           ?: return@launch
+        if (!com.example.data.cloud.DirectP2pSocketEngine.hasHealthyLiveWan(maxSilentMs = 90_000L)) {
+          com.example.data.cloud.DirectP2pSocketEngine.probeOrReconnectWanForWake(
+            maxProbeWaitMs = 3_000L,
+            maxReconnectWaitMs = 6_000L
+          )
+        }
         val cloud = com.example.data.cloud.CloudSyncManager(applicationContext)
-        cloud.sendRemoteCommand(childId, "PING", "1")
+        cloud.sendRemoteCommand(childId, "PING", "WAKE")
         cloud.sendRemoteCommand(childId, "REQUEST_POWER_STATS", "1")
+        com.example.data.cloud.DirectP2pSocketEngine.scanLocalWifiSubnetForChild(childId, force = false)
       } catch (_: Exception) {}
     }
   }

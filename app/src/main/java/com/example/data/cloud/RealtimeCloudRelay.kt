@@ -2353,7 +2353,7 @@ object RealtimeCloudRelay {
       put("ts", System.currentTimeMillis())
       put("live", true)
     }
-    DirectP2pSocketEngine.publishTcpSocketPacket(
+    val sentState = DirectP2pSocketEngine.publishTcpSocketPacket(
       topic = "${DirectP2pSocketEngine.TOPIC_STATE}/$targetId",
       json = json,
       retain = false
@@ -2361,11 +2361,14 @@ object RealtimeCloudRelay {
     val retainedPongJson = JSONObject(json.toString()).apply {
       put("live", false)
     }
-    DirectP2pSocketEngine.publishTcpSocketPacket(
+    val sentRetained = DirectP2pSocketEngine.publishTcpSocketPacket(
       topic = "${DirectP2pSocketEngine.TOPIC_DATA}/pong_$targetId",
       json = retainedPongJson,
       retain = true
     )
+    if (sentState || sentRetained) {
+      DirectP2pSocketEngine.markChildPongPublishedNow()
+    }
     val isChildScreenOn = DirectP2pSocketEngine.appContext?.let {
       com.example.util.DeviceUsageTracker.isInteractive(it)
     } ?: true

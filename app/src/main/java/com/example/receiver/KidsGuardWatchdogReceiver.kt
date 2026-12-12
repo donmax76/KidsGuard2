@@ -39,17 +39,31 @@ class KidsGuardWatchdogReceiver : BroadcastReceiver() {
     if (!isChild) return
 
     val screenInteractive = com.example.util.DeviceUsageTracker.isInteractive(appContext)
-    // Ультра-экономный Doze-сторож: раз в 15 минут в глубоком сне и раз в 10 минут при активном экране
+    // Надёжный Doze-сторож: 5 минут при активном экране и 7 минут в сне (укладывается в 18-минутный онлайн-порог даже при переносе Doze)
     scheduleWatchdog(appContext, if (screenInteractive) INTERVAL_SCREEN_ON_MS else INTERVAL_SCREEN_OFF_MS)
 
+    DirectP2pSocketEngine.appContext = appContext
+    DirectP2pSocketEngine.setAllowMobileData(boot.allowMobileData)
+    val hasNet = DirectP2pSocketEngine.isChildNetworkAllowedNow()
     val status = DirectP2pSocketEngine.status.value
     val socketsAlive = status.isGlobalTcpSocketConnected || status.isLanSocketConnected
+    val wanHealthy = DirectP2pSocketEngine.hasHealthyLiveWan(maxSilentMs = 240_000L)
+    val pongFresh = DirectP2pSocketEngine.isRecentChildPongFresh(maxAgeMs = 8L * 60L * 1000L)
     val lockNeedsRepair = BootPrefs.isDeviceLocked(appContext) &&
       !(KidsGuardAccessibilityService.isTotalLockOverlayShowing() || LockOverlayService.isShowingTotalLockOverlay)
     val bgServiceRunning = KidsGuardBackgroundService.isRunning
 
-    // Если служба жива, сокет подключён и блокировка в порядке — НЕ берём WakeLock и не будим CPU/радио!
-    if (shouldSkipWatchdogWakeWork(bgServiceRunning, socketsAlive, lockNeedsRepair)) {
+    if (!hasNet) {
+      // Если интернета сейчас нет — всегда держим взведённым системный триггер ожидания возврата сети.
+      com.example.service.KidsGuardBootJobService.scheduleWaitForNetworkReturn(
+        appContext,
+        wifiOnly = !boot.allowMobileData
+      )
+      if (bgServiceRunning && !lockNeedsRepair) {
+        return
+      }
+    } else if (shouldSkipWatchdogWakeWork(bgServiceRunning, socketsAlive, lockNeedsRepair, wanHealthy, pongFresh)) {
+      // Если служба жива, WAN подтверждён свежим трафиком, CHILD_PONG свежий и блокировка в порядке — не будим CPU/радио!
       return
     }
 
@@ -61,18 +75,15 @@ class KidsGuardWatchdogReceiver : BroadcastReceiver() {
         val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
         wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "KidsGuard:WatchdogPulse")?.apply {
           setReferenceCounted(false)
-          // Короткий WakeLock (макс 2.2 сек, снимается сразу в finally!)
-          acquire(2_200L)
+          // Короткий WakeLock (макс 12 сек, снимается сразу в finally!) для реального PINGRESP/CONNACK после Doze/офлайна
+          acquire(12_000L)
         }
 
         DirectP2pSocketEngine.appContext = appContext
         DirectP2pSocketEngine.setAllowMobileData(boot.allowMobileData)
         DirectP2pSocketEngine.startEngine("CHILD", childId)
-        if (!socketsAlive) {
-          DirectP2pSocketEngine.ensureConnectedAndWake()
-        }
 
-        // Держим персистентный JobScheduler всегда активным (переживает разряд до 0%)
+        // Держим персистентный JobScheduler всегда активным (переживает разряд до 0% и долгий офлайн)
         com.example.service.KidsGuardBootJobService.schedulePeriodic(appContext)
 
         // Поднимаем фоновую службу только если её реально остановил OEM
@@ -95,10 +106,28 @@ class KidsGuardWatchdogReceiver : BroadcastReceiver() {
           )
         }
 
-        if (!socketsAlive) {
-          delay(450L)
-          RealtimeCloudRelay.publishChildPong(childId)
+        var wanReady = false
+        if (DirectP2pSocketEngine.isChildNetworkAllowedNow()) {
+          wanReady = DirectP2pSocketEngine.probeOrReconnectWanForWake(
+            forceResetFirst = !socketsAlive && !wanHealthy,
+            maxProbeWaitMs = 4_000L,
+            maxReconnectWaitMs = 7_000L
+          )
+          if (wanReady) {
+            RealtimeCloudRelay.publishChildPong(childId)
+          } else {
+            com.example.service.KidsGuardBootJobService.scheduleWaitForNetworkReturn(
+              appContext,
+              wifiOnly = !boot.allowMobileData
+            )
+          }
+        } else {
+          com.example.service.KidsGuardBootJobService.scheduleWaitForNetworkReturn(
+            appContext,
+            wifiOnly = !boot.allowMobileData
+          )
         }
+
         if (KidsGuardAccessibilityService.instance == null) {
           com.example.util.DeviceSecurityPermissionHelper.restoreAccessibilityServiceAfterOta(appContext)
           if (KidsGuardAccessibilityService.instance == null && screenInteractive) {
@@ -116,7 +145,10 @@ class KidsGuardWatchdogReceiver : BroadcastReceiver() {
             )
           }
         }
-        Log.d(TAG, "Watchdog recovery complete for childId=$childId (socketsAlive=$socketsAlive)")
+        Log.d(
+          TAG,
+          "Watchdog recovery complete for childId=$childId (socketsAlive=$socketsAlive, wanHealthy=$wanHealthy, pongFresh=$pongFresh, wanReady=$wanReady)"
+        )
       } catch (e: Exception) {
         Log.e(TAG, "Watchdog pulse error: ${e.message}")
       } finally {
@@ -133,16 +165,18 @@ class KidsGuardWatchdogReceiver : BroadcastReceiver() {
   companion object {
     const val ACTION_WATCHDOG_PULSE = "com.example.kidsguard.ACTION_WATCHDOG_PULSE"
     private const val REQUEST_CODE = 34082
-    private const val INTERVAL_SCREEN_ON_MS = 10L * 60L * 1000L  // 10 минут при активном экране
-    private const val INTERVAL_SCREEN_OFF_MS = 15L * 60L * 1000L // 15 минут при выключенном экране (Doze)
+    private const val INTERVAL_SCREEN_ON_MS = 5L * 60L * 1000L   // 5 минут при активном экране
+    private const val INTERVAL_SCREEN_OFF_MS = 7L * 60L * 1000L  // 7 минут при выключенном экране (Doze)
     private const val INTERVAL_MS = INTERVAL_SCREEN_OFF_MS
 
     internal fun shouldSkipWatchdogWakeWork(
       bgServiceRunning: Boolean,
       socketsAlive: Boolean,
-      lockNeedsRepair: Boolean
+      lockNeedsRepair: Boolean,
+      wanHealthy: Boolean = true,
+      pongFresh: Boolean = true
     ): Boolean {
-      return bgServiceRunning && socketsAlive && !lockNeedsRepair
+      return bgServiceRunning && socketsAlive && wanHealthy && pongFresh && !lockNeedsRepair
     }
 
     fun scheduleWatchdog(context: Context, delayMs: Long = INTERVAL_MS) {

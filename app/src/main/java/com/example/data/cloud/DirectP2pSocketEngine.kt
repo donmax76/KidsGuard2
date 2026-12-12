@@ -256,20 +256,29 @@ object DirectP2pSocketEngine {
 
   private val vpsHttpClient: OkHttpClient by lazy { buildResilientOkHttpClient(null) }
   private val publicWssDefaultClient: OkHttpClient by lazy { buildResilientOkHttpClient(null) }
-  @Volatile private var cachedWifiBoundClientHandle: Long = -1L
-  @Volatile private var cachedWifiBoundClient: OkHttpClient? = null
+  @Volatile private var cachedNetworkBoundClientHandle: Long = -1L
+  @Volatile private var cachedNetworkBoundClient: OkHttpClient? = null
 
-  private fun getPublicWssClient(wifiNetwork: Network?): OkHttpClient {
-    if (wifiNetwork == null) return publicWssDefaultClient
-    val handle = try { wifiNetwork.networkHandle } catch (_: Exception) { -1L }
-    val existing = cachedWifiBoundClient
-    if (existing != null && handle != -1L && cachedWifiBoundClientHandle == handle) {
+  private fun getPublicWssClient(targetNetwork: Network?): OkHttpClient {
+    if (targetNetwork == null) return publicWssDefaultClient
+    val handle = try { targetNetwork.networkHandle } catch (_: Exception) { -1L }
+    val existing = cachedNetworkBoundClient
+    if (existing != null && handle != -1L && cachedNetworkBoundClientHandle == handle) {
       return existing
     }
-    val fresh = buildResilientOkHttpClient(wifiNetwork)
-    cachedWifiBoundClientHandle = handle
-    cachedWifiBoundClient = fresh
+    try { existing?.connectionPool?.evictAll() } catch (_: Exception) {}
+    val fresh = buildResilientOkHttpClient(targetNetwork)
+    cachedNetworkBoundClientHandle = handle
+    cachedNetworkBoundClient = fresh
     return fresh
+  }
+
+  private fun evictAllHttpConnectionPools() {
+    try { publicWssDefaultClient.connectionPool.evictAll() } catch (_: Exception) {}
+    try { vpsHttpClient.connectionPool.evictAll() } catch (_: Exception) {}
+    try { cachedNetworkBoundClient?.connectionPool?.evictAll() } catch (_: Exception) {}
+    cachedNetworkBoundClientHandle = -1L
+    cachedNetworkBoundClient = null
   }
 
   fun getConnectedWanSummary(): String {
@@ -349,6 +358,8 @@ object DirectP2pSocketEngine {
   private var lastKnownWifiIp: String = ""
 
   private var networkMonitorCallback: ConnectivityManager.NetworkCallback? = null
+  private var defaultNetworkCallback: ConnectivityManager.NetworkCallback? = null
+  @Volatile private var lastUnhealthyResetTriggerMs: Long = 0L
 
   @Volatile
   private var isStarted = false
@@ -597,6 +608,43 @@ object DirectP2pSocketEngine {
     }
   }
 
+  /**
+   * Актуальная интернет-сеть ОС (с приоритетом активной валидированной сети Wi-Fi/4G).
+   * Используется после долгого офлайна, чтобы новые TCP/WSS сокеты и DNS шли строго по свежему маршруту.
+   */
+  private fun currentActiveInternetNetwork(): Network? {
+    val ctx = appContext ?: return null
+    val cm = ctx.getSystemService(android.content.Context.CONNECTIVITY_SERVICE)
+      as? ConnectivityManager ?: return null
+    val active = cm.activeNetwork
+    if (active != null) {
+      val caps = cm.getNetworkCapabilities(active)
+      if (caps != null &&
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+      ) {
+        return active
+      }
+    }
+    val all = cm.allNetworks
+    val anyValidated = all.firstOrNull { n ->
+      val caps = cm.getNetworkCapabilities(n) ?: return@firstOrNull false
+      caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }
+    if (anyValidated != null) return anyValidated
+    if (active != null) {
+      val caps = cm.getNetworkCapabilities(active)
+      if (caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+        return active
+      }
+    }
+    return all.firstOrNull { n ->
+      val caps = cm.getNetworkCapabilities(n) ?: return@firstOrNull false
+      caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+  }
+
   private fun refreshNetworkState() {
     val ctx = appContext ?: return
     val cm = ctx.getSystemService(android.content.Context.CONNECTIVITY_SERVICE)
@@ -659,8 +707,14 @@ object DirectP2pSocketEngine {
     prev.complete(Unit)
   }
 
-  private suspend fun awaitNetworkWakeOrDelay(timeoutMs: Long) {
+  internal fun shouldReturnImmediatelyForEpoch(observedEpoch: Long, currentEpoch: Long): Boolean {
+    return observedEpoch >= 0L && currentEpoch != observedEpoch
+  }
+
+  private suspend fun awaitNetworkWakeOrDelay(timeoutMs: Long, observedEpoch: Long = -1L) {
+    if (shouldReturnImmediatelyForEpoch(observedEpoch, networkEpoch.get())) return
     val sig = networkWakeSignal.get()
+    if (shouldReturnImmediatelyForEpoch(observedEpoch, networkEpoch.get())) return
     kotlinx.coroutines.withTimeoutOrNull(timeoutMs) {
       sig.await()
     }
@@ -698,15 +752,14 @@ object DirectP2pSocketEngine {
    */
   fun forceResetAllTransports(reason: String = "manual") {
     val now = System.currentTimeMillis()
-    if (reason == "validated_transition" && (now - lastForceResetAtMs) < 2_500L && hasAnyPrimaryWanConnected()) {
+    if (reason == "validated_transition" && (now - lastForceResetAtMs) < 2_500L && hasHealthyLiveWan()) {
       signalNetworkWake()
       return
     }
     lastForceResetAtMs = now
     Log.d(TAG, "forceResetAllTransports(reason=$reason, role=$currentRole)")
-    // Сбрасываем кэш Wi-Fi-привязанного OkHttpClient, чтобы взять новый Network + DNS
-    cachedWifiBoundClientHandle = -1L
-    cachedWifiBoundClient = null
+    // Очищаем все пулы OkHttp и кэш сетевых клиентов, чтобы после 2-12ч офлайна взять новый Network + свежий DNS!
+    evictAllHttpConnectionPools()
 
     // v3.3.37 Pro 7: Всегда освобождаем аренду WAN-канала ребёнка при сбросе транспортов,
     // чтобы возврат из офлайна в домашний Wi-Fi никогда не упирался в залипший lease!
@@ -765,6 +818,36 @@ object DirectP2pSocketEngine {
   @Volatile
   private var lastAnyWanInboundMs: Long = 0L
 
+  @Volatile
+  private var lastChildPongPublishedMs: Long = 0L
+
+  fun markWanInboundNow(nowMs: Long = System.currentTimeMillis()) {
+    lastAnyWanInboundMs = nowMs
+  }
+
+  fun markChildPongPublishedNow(nowMs: Long = System.currentTimeMillis()) {
+    lastChildPongPublishedMs = nowMs
+  }
+
+  internal fun isWanConnectionHealthy(
+    hasOpenSocket: Boolean,
+    lastInboundMs: Long,
+    nowMs: Long,
+    maxSilentMs: Long = 240_000L
+  ): Boolean {
+    if (!hasOpenSocket) return false
+    if (lastInboundMs <= 0L) return false
+    val silentMs = nowMs - lastInboundMs
+    return silentMs in 0L..maxSilentMs
+  }
+
+  fun isRecentChildPongFresh(maxAgeMs: Long = 8L * 60L * 1000L): Boolean {
+    val ts = lastChildPongPublishedMs
+    if (ts <= 0L) return false
+    val age = System.currentTimeMillis() - ts
+    return age in 0L..maxAgeMs
+  }
+
   internal fun isMqttSocketZombie(
     lastInboundMs: Long,
     pingSentAtMs: Long,
@@ -774,6 +857,55 @@ object DirectP2pSocketEngine {
     if (pingSentAtMs <= 0L) return false
     if (lastInboundMs >= pingSentAtMs) return false
     return (nowMs - pingSentAtMs) >= timeoutMs
+  }
+
+  /**
+   * Активная Doze-устойчивая проверка реальной проходимости WAN-сокета с коротким ожиданием PINGRESP.
+   * Если открытый сокет молчит (зомби после сна/смены NAT/2-3ч офлайна) — рвёт его, переподключается
+   * через актуальную сеть ОС и ждёт реального CONNACK до maxReconnectWaitMs.
+   */
+  suspend fun probeOrReconnectWanForWake(
+    forceResetFirst: Boolean = false,
+    maxProbeWaitMs: Long = 4_500L,
+    maxReconnectWaitMs: Long = 10_000L
+  ): Boolean {
+    if (!childNetworkAllowed()) {
+      return false
+    }
+    if (forceResetFirst) {
+      forceResetAllTransports("wake_force_reset")
+    } else if (hasAnyPrimaryWanConnected()) {
+      val pingSentAt = System.currentTimeMillis()
+      ensureConnectedAndWake(forceHardReset = false)
+      val probeDeadline = pingSentAt + maxProbeWaitMs
+      while (System.currentTimeMillis() < probeDeadline) {
+        if (hasAnyPrimaryWanConnected() && lastAnyWanInboundMs >= pingSentAt) {
+          return true
+        }
+        if (!hasAnyPrimaryWanConnected()) break
+        delay(250L)
+      }
+      if (!hasAnyPrimaryWanConnected() || lastAnyWanInboundMs < pingSentAt) {
+        Log.w(TAG, "probeOrReconnectWanForWake: zombie/silent WAN detected after ${maxProbeWaitMs}ms -> hard reset")
+        forceResetAllTransports("probe_zombie_reset")
+      } else {
+        return true
+      }
+    } else {
+      evictAllHttpConnectionPools()
+      ensureConnectedAndWake(forceHardReset = false)
+    }
+
+    val reconnectStartAt = System.currentTimeMillis()
+    val reconnectDeadline = reconnectStartAt + maxReconnectWaitMs
+    while (System.currentTimeMillis() < reconnectDeadline) {
+      if (!childNetworkAllowed()) return false
+      if (hasAnyPrimaryWanConnected() && lastAnyWanInboundMs >= reconnectStartAt - 1_500L) {
+        return true
+      }
+      delay(300L)
+    }
+    return hasHealthyLiveWan()
   }
 
   fun ensureConnectedAndWake(forceHardReset: Boolean = false) {
@@ -847,15 +979,17 @@ object DirectP2pSocketEngine {
         }
       }
     }
-    // v3.3.37 Pro 5: Проверка на «зомби»-сокет при пробуждении телефона ребёнка или смене Wi-Fi/4G!
-    // Если брокер не ответил PINGRESP в течение 10 с после пинга — рвём зависший сокет и переподключаемся.
-    if (sentAnyWakePing && currentRole == "CHILD") {
+    // v3.3.37 Pro 10: Проверка на «зомби»-сокет для ОБЕИХ ролей (и CHILD, и PARENT)!
+    // Если брокер не ответил PINGRESP после пробуждения — рвём зависший сокет и переподключаемся начисто.
+    if (sentAnyWakePing) {
+      val zombieWaitMs = if (currentRole == "CHILD") 10_000L else 6_500L
+      val zombieThresholdMs = if (currentRole == "CHILD") 9_500L else 6_000L
       scope.launch(Dispatchers.IO) {
-        delay(10_000L)
+        delay(zombieWaitMs)
         if (hasAnyPrimaryWanConnected() &&
-          isMqttSocketZombie(lastAnyWanInboundMs, wakePingSentAt, System.currentTimeMillis(), timeoutMs = 9_500L)
+          isMqttSocketZombie(lastAnyWanInboundMs, wakePingSentAt, System.currentTimeMillis(), timeoutMs = zombieThresholdMs)
         ) {
-          Log.w(TAG, "Zombie WAN socket detected on child wake (no PINGRESP in 10s) — forcing clean reconnect")
+          Log.w(TAG, "Zombie WAN socket detected on $currentRole wake (no PINGRESP in ${zombieWaitMs}ms) — forcing clean reconnect")
           forceResetAllTransports("zombie_wake_no_pingresp")
         }
       }
@@ -937,21 +1071,70 @@ object DirectP2pSocketEngine {
     }
     com.example.service.KidsGuardBootJobService.schedulePeriodic(ctx)
     broadcastImmediateChildOnlinePresence()
-    // Контрольный второй импульс через 3.5 с + проверка, что WAN реально поднялся после офлайна
+    // Контрольная проверка через 2 с и 6 с: дожидаемся реального CONNACK (не просто открытого сокета) и шлём CHILD_PONG
     scope.launch {
       delay(1_500L)
       if (childNetworkAllowed() && hasWifi) {
         sendSingleChildLanBeaconNow()
       }
-      delay(2_500L)
+      delay(1_500L)
       if (childNetworkAllowed()) {
-        if (!hasAnyPrimaryWanConnected()) {
-          forceResetAllTransports("recovery_verify_empty_wan")
-          delay(1_800L)
+        val ok = probeOrReconnectWanForWake(
+          forceResetFirst = !hasHealthyLiveWan(maxSilentMs = 120_000L),
+          maxProbeWaitMs = 3_500L,
+          maxReconnectWaitMs = 8_000L
+        )
+        if (ok) {
+          broadcastImmediateChildOnlinePresence()
+        } else {
+          com.example.service.KidsGuardBootJobService.scheduleWaitForNetworkReturn(
+            ctx,
+            wifiOnly = !allowMobileData
+          )
         }
-        broadcastImmediateChildOnlinePresence()
       }
     }
+  }
+
+  private fun handleNetworkBecameAvailableOrRouted(
+    ctx: android.content.Context,
+    cm: ConnectivityManager,
+    network: Network,
+    source: String
+  ) {
+    val wasAny = hasAnyNetwork
+    val wasWifi = hasWifi
+    refreshNetworkState()
+    val handle = try { network.networkHandle } catch (_: Exception) { -1L }
+    val caps = try { cm.getNetworkCapabilities(network) } catch (_: Exception) { null }
+    val isWifiNet = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+    val newWifiIp = wifiIpv4().orEmpty()
+    val networkSwitched = (handle != -1L && lastActiveNetworkHandle != -1L && handle != lastActiveNetworkHandle) ||
+      (isWifiNet && handle != -1L && lastWifiNetworkHandle != -1L && handle != lastWifiNetworkHandle) ||
+      (newWifiIp.isNotBlank() && lastKnownWifiIp.isNotBlank() && newWifiIp != lastKnownWifiIp)
+    if (handle != -1L) lastActiveNetworkHandle = handle
+    if (isWifiNet && handle != -1L) lastWifiNetworkHandle = handle
+    if (newWifiIp.isNotBlank()) lastKnownWifiIp = newWifiIp
+
+    val wanUnhealthy = !hasHealthyLiveWan(maxSilentMs = 120_000L)
+    if ((!wasAny && hasAnyNetwork) || (!wasWifi && hasWifi) || networkSwitched || wanUnhealthy) {
+      com.example.util.DeviceControlDebugger.logEvent(
+        if (networkSwitched) "СМЕНА_СЕТИ" else "СЕТЬ_ВОССТАНОВЛЕНА",
+        "Сеть активна [$source] (Wi-Fi=$hasWifi, ValidWifi=$hasValidatedWifi, 4G=$hasCellular, IP=$newWifiIp, unhealthy=$wanUnhealthy, роль=$currentRole)",
+        "SUCCESS",
+        if (currentRole == "CHILD") "CHILD" else "PARENT"
+      )
+      forceResetAllTransports(
+        when {
+          networkSwitched -> "${source}_switched"
+          wanUnhealthy -> "${source}_unhealthy"
+          else -> "${source}_restored"
+        }
+      )
+    } else {
+      ensureConnectedAndWake()
+    }
+    triggerChildNetworkRecoveryActions(ctx)
   }
 
   private fun startNetworkMonitor() {
@@ -961,33 +1144,7 @@ object DirectP2pSocketEngine {
     if (networkMonitorCallback != null) return
     val cb = object : ConnectivityManager.NetworkCallback() {
       override fun onAvailable(network: Network) {
-        val wasAny = hasAnyNetwork
-        val wasWifi = hasWifi
-        refreshNetworkState()
-        val handle = try { network.networkHandle } catch (_: Exception) { -1L }
-        val caps = try { cm.getNetworkCapabilities(network) } catch (_: Exception) { null }
-        val isWifiNet = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
-        val newWifiIp = wifiIpv4().orEmpty()
-        val networkSwitched = (handle != -1L && lastActiveNetworkHandle != -1L && handle != lastActiveNetworkHandle) ||
-          (isWifiNet && handle != -1L && lastWifiNetworkHandle != -1L && handle != lastWifiNetworkHandle) ||
-          (newWifiIp.isNotBlank() && lastKnownWifiIp.isNotBlank() && newWifiIp != lastKnownWifiIp)
-        if (handle != -1L) lastActiveNetworkHandle = handle
-        if (isWifiNet && handle != -1L) lastWifiNetworkHandle = handle
-        if (newWifiIp.isNotBlank()) lastKnownWifiIp = newWifiIp
-
-        if ((!wasAny && hasAnyNetwork) || (!wasWifi && hasWifi) || networkSwitched) {
-          com.example.util.DeviceControlDebugger.logEvent(
-            if (networkSwitched) "СМЕНА_СЕТИ" else "СЕТЬ_ВОССТАНОВЛЕНА",
-            "Сеть активна (Wi-Fi=$hasWifi, ValidWifi=$hasValidatedWifi, 4G=$hasCellular, IP=$newWifiIp, роль=$currentRole)",
-            "SUCCESS",
-            if (currentRole == "CHILD") "CHILD" else "PARENT"
-          )
-          // Полный чистый сброс старых сокетов и призрачного LAN при возврате из офлайна или смене подсети!
-          forceResetAllTransports(if (networkSwitched) "network_switched" else "network_restored")
-        } else {
-          ensureConnectedAndWake()
-        }
-        triggerChildNetworkRecoveryActions(ctx)
+        handleNetworkBecameAvailableOrRouted(ctx, cm, network, "net_avail")
       }
 
       override fun onLost(network: Network) {
@@ -1002,18 +1159,19 @@ object DirectP2pSocketEngine {
           )
           forceResetAllTransports("network_lost")
           if (currentRole == "CHILD") {
-            // Планируем персистентную задачу ядра Android без 90с дедлайна:
-            // как только ребёнок поймает новый Wi-Fi (даже через 40 мин или 8 часов), ОС сама разбудит KidsGuard!
+            // Планируем персистентную задачу ядра Android без 90с дедлайна + Doze-сторож:
+            // как только ребёнок поймает домашний Wi-Fi или 4G (даже через 2-12 часов), ОС сама разбудит KidsGuard!
             com.example.service.KidsGuardBootJobService.scheduleWaitForNetworkReturn(
               ctx,
               wifiOnly = !allowMobileData
             )
+            com.example.receiver.KidsGuardWatchdogReceiver.scheduleWatchdog(ctx)
           }
         } else {
-          // Например, пропал домашний Wi-Fi, но остался 4G — закрываем призрачный LAN и будим WAN
           if (!hasWifi) {
             closeAllLanSockets()
           }
+          evictAllHttpConnectionPools()
           signalNetworkWake()
         }
       }
@@ -1022,25 +1180,35 @@ object DirectP2pSocketEngine {
         val wasValidAny = hasValidatedAny
         val wasValidWifi = hasValidatedWifi
         refreshNetworkState()
-        // Критично для новой Wi-Fi сети: onAvailable приходит ДО DHCP/проверки интернета,
-        // а реальный выход в интернет появляется только когда NET_CAPABILITY_VALIDATED меняется false -> true!
         val becameValidated = (!wasValidAny && hasValidatedAny) || (!wasValidWifi && hasValidatedWifi)
-        if (becameValidated) {
+        val validatedNow = hasValidatedAny || hasValidatedWifi
+        val nowMs = System.currentTimeMillis()
+        val wanUnhealthy = validatedNow && !hasHealthyLiveWan(maxSilentMs = 120_000L) && (nowMs - lastUnhealthyResetTriggerMs) > 6_000L
+        if (becameValidated || wanUnhealthy) {
+          if (wanUnhealthy) lastUnhealthyResetTriggerMs = nowMs
           val newWifiIp = wifiIpv4().orEmpty()
           if (newWifiIp.isNotBlank()) lastKnownWifiIp = newWifiIp
           com.example.util.DeviceControlDebugger.logEvent(
             "ИНТЕРНЕТ_ПОДТВЕРЖДЁН",
-            "Сеть прошла валидацию (ValidWifi=$hasValidatedWifi, ValidAny=$hasValidatedAny, IP=$newWifiIp, роль=$currentRole)",
+            "Сеть прошла валидацию (ValidWifi=$hasValidatedWifi, ValidAny=$hasValidatedAny, IP=$newWifiIp, unhealthy=$wanUnhealthy, роль=$currentRole)",
             "SUCCESS",
             if (currentRole == "CHILD") "CHILD" else "PARENT"
           )
-          val hasAliveWan = globalTcpOuts.isNotEmpty() || publicWssSockets.isNotEmpty() || (vpsEnabled && vpsConnected)
-          if (!hasAliveWan) {
+          if (!hasHealthyLiveWan(maxSilentMs = 120_000L)) {
             forceResetAllTransports("validated_transition")
           } else {
             signalNetworkWake()
             ensureConnectedAndWake()
           }
+          triggerChildNetworkRecoveryActions(ctx)
+        }
+      }
+
+      override fun onLinkPropertiesChanged(network: Network, linkProperties: android.net.LinkProperties) {
+        val newWifiIp = wifiIpv4().orEmpty()
+        if (newWifiIp.isNotBlank() && lastKnownWifiIp.isNotBlank() && newWifiIp != lastKnownWifiIp) {
+          lastKnownWifiIp = newWifiIp
+          forceResetAllTransports("link_ip_changed")
           triggerChildNetworkRecoveryActions(ctx)
         }
       }
@@ -1055,6 +1223,45 @@ object DirectP2pSocketEngine {
       lastKnownWifiIp = wifiIpv4().orEmpty()
     } catch (_: Exception) {
       refreshNetworkState()
+    }
+
+    // v3.3.37 Pro 10: Авторитетный DefaultNetworkCallback (Android 7+):
+    // срабатывает ровно в тот момент, когда ОС реально переключила системную таблицу маршрутизации
+    // на новый домашний Wi-Fi или мобильную сеть (после 2-12ч офлайна)!
+    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N && defaultNetworkCallback == null) {
+      val defCb = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+          handleNetworkBecameAvailableOrRouted(ctx, cm, network, "default_net")
+        }
+
+        override fun onLost(network: Network) {
+          refreshNetworkState()
+          if (!childNetworkAllowed() || !hasAnyNetwork) {
+            forceResetAllTransports("default_net_lost")
+            if (currentRole == "CHILD") {
+              com.example.service.KidsGuardBootJobService.scheduleWaitForNetworkReturn(
+                ctx,
+                wifiOnly = !allowMobileData
+              )
+            }
+          }
+        }
+
+        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+          val isValid = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+          refreshNetworkState()
+          val nowMs = System.currentTimeMillis()
+          if (isValid && !hasHealthyLiveWan(maxSilentMs = 120_000L) && (nowMs - lastUnhealthyResetTriggerMs) > 6_000L) {
+            lastUnhealthyResetTriggerMs = nowMs
+            forceResetAllTransports("default_net_validated")
+            triggerChildNetworkRecoveryActions(ctx)
+          }
+        }
+      }
+      try {
+        cm.registerDefaultNetworkCallback(defCb)
+        defaultNetworkCallback = defCb
+      } catch (_: Exception) {}
     }
   }
 
@@ -2117,7 +2324,14 @@ object DirectP2pSocketEngine {
     return publicWssSockets.isNotEmpty() || globalTcpOuts.isNotEmpty() || (vpsEnabled && vpsConnected)
   }
 
-  fun hasHealthyLiveWan(): Boolean = hasAnyPrimaryWanConnected()
+  fun hasHealthyLiveWan(maxSilentMs: Long = 240_000L): Boolean {
+    return isWanConnectionHealthy(
+      hasOpenSocket = hasAnyPrimaryWanConnected(),
+      lastInboundMs = lastAnyWanInboundMs,
+      nowMs = System.currentTimeMillis(),
+      maxSilentMs = maxSilentMs
+    )
+  }
 
   private fun startGlobalBinaryTcpSocketLoop() {
     // Энергосберегающий режим «Основной + Резервный» (Primary + Failover):
@@ -2145,18 +2359,20 @@ object DirectP2pSocketEngine {
       delay(2_200L + brokerIndex * 2_000L)
     }
     while (isActive) {
+      val loopEpoch = networkEpoch.get()
       // В офлайне или без Wi-Fi (в режиме «Только Wi-Fi») ТИХО СПИМ по сигналу без 2-секундного шторма!
       if (!childNetworkAllowed()) {
         retryDelayMs = 1_500L
-        awaitNetworkWakeOrDelay(180_000L)
+        awaitNetworkWakeOrDelay(180_000L, observedEpoch = loopEpoch)
         continue
       }
-      // Pro.92: Строго ОДИН WAN-канал на телефоне ребёнка — без параллельной гонки брокеров!
+      // Pro.92 + Pro.10: Строго ОДИН WAN-канал на ребёнке, но без 10-минутного зависания если живых сокетов 0!
       if (currentRole == "CHILD") {
         val sleepMode = isChildInLowPowerSleep()
         if (!tryAcquireChildWanLease(leaseId, priority)) {
           retryDelayMs = 1_500L
-          awaitNetworkWakeOrDelay(if (sleepMode) 600_000L else 180_000L)
+          val standbyWaitMs = if (activeChildWanSocketCount() == 0) 6_000L else if (sleepMode) 180_000L else 60_000L
+          awaitNetworkWakeOrDelay(standbyWaitMs, observedEpoch = loopEpoch)
           continue
         }
       }
@@ -2164,21 +2380,22 @@ object DirectP2pSocketEngine {
       var out: BufferedOutputStream? = null
       val epochBeforeTry = networkEpoch.get()
       try {
-        val wifiOnlyNet = if (currentRole == "CHILD" && !allowMobileData) currentWifiNetwork() else null
-        if (currentRole == "CHILD" && !allowMobileData && wifiOnlyNet == null) {
+        val targetNet = if (currentRole == "CHILD" && !allowMobileData) currentWifiNetwork() else currentActiveInternetNetwork()
+        if (currentRole == "CHILD" && !allowMobileData && targetNet == null) {
           releaseChildWanLease(leaseId, wakeFailover = false)
-          awaitNetworkWakeOrDelay(10_000L)
+          awaitNetworkWakeOrDelay(10_000L, observedEpoch = loopEpoch)
           continue
         }
-        // В режиме «Только Wi-Fi» и сокет, и DNS-запрос идут строго через объект Network новой Wi-Fi сети!
-        val targetAddr: InetSocketAddress = if (wifiOnlyNet != null) {
+        // Привязываем TCP-сокет и DNS строго к актуальному объекту Network ОС, чтобы после 2-12ч офлайна
+        // соединение не зависало на устаревшем системном маршруте!
+        val targetAddr: InetSocketAddress = if (targetNet != null) {
           sock = try {
-            wifiOnlyNet.socketFactory.createSocket() as Socket
+            targetNet.socketFactory.createSocket() as Socket
           } catch (_: Exception) {
-            Socket().also { try { wifiOnlyNet.bindSocket(it) } catch (_: Exception) {} }
+            Socket().also { try { targetNet.bindSocket(it) } catch (_: Exception) {} }
           }
           val resolved = try {
-            val allAddrs = wifiOnlyNet.getAllByName(host)
+            val allAddrs = targetNet.getAllByName(host)
             allAddrs.firstOrNull { it is Inet4Address } ?: allAddrs.firstOrNull()
           } catch (_: Exception) {
             null
@@ -2353,7 +2570,7 @@ object DirectP2pSocketEngine {
       }
       val jitter = (0..600).random().toLong()
       val epochBeforeWait = networkEpoch.get()
-      awaitNetworkWakeOrDelay(retryDelayMs + jitter)
+      awaitNetworkWakeOrDelay(retryDelayMs + jitter, observedEpoch = epochBeforeWait)
       retryDelayMs = if (networkEpoch.get() != epochBeforeWait) 1_500L else (retryDelayMs * 2L).coerceAtMost(30_000L)
     }
   }
@@ -2386,28 +2603,30 @@ object DirectP2pSocketEngine {
       if (initialStaggerMs > 0L) delay(initialStaggerMs)
     }
     while (isActive) {
+      val loopEpoch = networkEpoch.get()
       if (!childNetworkAllowed()) {
         retryDelayMs = 2_000L
-        awaitNetworkWakeOrDelay(180_000L)
+        awaitNetworkWakeOrDelay(180_000L, observedEpoch = loopEpoch)
         continue
       }
-      // Pro.92: Строго ОДИН активный WAN-канал на телефоне ребёнка — резервы спят до обрыва основного!
+      // Pro.92 + Pro.10: Строго ОДИН активный WAN-канал на ребёнке, но без 10-минутного сна когда активных сокетов 0!
       if (currentRole == "CHILD") {
         if (!tryAcquireChildWanLease(leaseId, priority)) {
           retryDelayMs = 2_000L
-          awaitNetworkWakeOrDelay(if (isChildInLowPowerSleep()) 600_000L else 180_000L)
+          val standbyWaitMs = if (activeChildWanSocketCount() == 0) 6_000L else if (isChildInLowPowerSleep()) 180_000L else 60_000L
+          awaitNetworkWakeOrDelay(standbyWaitMs, observedEpoch = loopEpoch)
           continue
         }
       }
       val epochBeforeTry = networkEpoch.get()
-      val wifiOnlyNet = if (currentRole == "CHILD" && !allowMobileData) currentWifiNetwork() else null
-      if (currentRole == "CHILD" && !allowMobileData && wifiOnlyNet == null) {
+      val targetNet = if (currentRole == "CHILD" && !allowMobileData) currentWifiNetwork() else currentActiveInternetNetwork()
+      if (currentRole == "CHILD" && !allowMobileData && targetNet == null) {
         releaseChildWanLease(leaseId, wakeFailover = false)
-        awaitNetworkWakeOrDelay(10_000L)
+        awaitNetworkWakeOrDelay(10_000L, observedEpoch = loopEpoch)
         continue
       }
 
-      val client = getPublicWssClient(wifiOnlyNet)
+      val client = getPublicWssClient(targetNet)
       val clientId = "kg_wss_${UUID.randomUUID().toString().take(10)}"
       val request = Request.Builder()
         .url(url)
@@ -2577,7 +2796,7 @@ object DirectP2pSocketEngine {
       }
       val jitter = (0..700).random().toLong()
       val epochBeforeWait = networkEpoch.get()
-      awaitNetworkWakeOrDelay(retryDelayMs + jitter)
+      awaitNetworkWakeOrDelay(retryDelayMs + jitter, observedEpoch = epochBeforeWait)
       retryDelayMs = if (networkEpoch.get() != epochBeforeWait) 2_000L else (retryDelayMs * 2L).coerceAtMost(30_000L)
     }
   }
@@ -2998,6 +3217,7 @@ object DirectP2pSocketEngine {
     vpsConnecting = false
     val firstActivation = !vpsConnected
     vpsConnected = true
+    markWanInboundNow()
     if (currentRole == "CHILD") {
       enforceSingleChildWanSocket(keepVps = true)
     }
@@ -3195,11 +3415,13 @@ object DirectP2pSocketEngine {
       }
 
       val activeInp = DataInputStream(BufferedInputStream(sock.getInputStream()))
+      markWanInboundNow()
       while (scope.isActive && vpsEnabled && sock.isConnected && !sock.isClosed) {
         val header = activeInp.readUnsignedByte()
         val remLen = readRemainingLength(activeInp)
         val payloadBytes = ByteArray(remLen)
         activeInp.readFully(payloadBytes)
+        markWanInboundNow()
         val packetType = (header and 0xF0) shr 4
         if (packetType == 3 && remLen >= 2) {
           val topicLen = ((payloadBytes[0].toInt() and 0xFF) shl 8) or (payloadBytes[1].toInt() and 0xFF)
@@ -3271,10 +3493,12 @@ object DirectP2pSocketEngine {
       }
 
       override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+        markWanInboundNow()
         handleVpsMqttPacket(bytes.toByteArray(), url, vpsAssembler)
       }
 
       override fun onMessage(webSocket: WebSocket, text: String) {
+        markWanInboundNow()
         val trimmed = text.trim()
         if (trimmed.startsWith("{")) {
           handleIncomingJsonPacket("$TOPIC_STATE/vps_ws", trimmed, isFromLan = false, sourceBrokerLabel = "VPS")

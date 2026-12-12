@@ -46,11 +46,12 @@ class KidsGuardBootJobService : JobService() {
 
     activeWork?.cancel()
     activeWork = jobScope.launch {
+      var needsReschedule = false
       try {
         val childId = boot.childId.takeIf { it > 0L } ?: 1L
         Log.i(TAG, "Persisted JobScheduler wakeup (jobId=${params?.jobId}, childId=$childId)")
 
-        // 1. Всегда перепланируем 3-минутный AlarmManager-сторож и периодический Job
+        // 1. Всегда перепланируем Doze-сторож и периодический Job
         KidsGuardWatchdogReceiver.scheduleWatchdog(appContext)
         schedulePeriodic(appContext)
 
@@ -59,9 +60,6 @@ class KidsGuardBootJobService : JobService() {
         DirectP2pSocketEngine.appContext = appContext
         DirectP2pSocketEngine.setAllowMobileData(boot.allowMobileData)
         DirectP2pSocketEngine.startEngine("CHILD", childId)
-        DirectP2pSocketEngine.ensureConnectedAndWake(
-          forceHardReset = isNetReturnWake && !DirectP2pSocketEngine.hasHealthyLiveWan()
-        )
 
         // 3. Пытаемся поднять Foreground-службу (если система/MIUI разрешает — она продолжит держать сокеты 24/7)
         val fgsStarted = KidsGuardBackgroundService.start(appContext, childId, enableProjectionFgs = false)
@@ -83,14 +81,26 @@ class KidsGuardBootJobService : JobService() {
           }
         }
 
-        // 5. Пытаемся восстановить Accessibility и шлём честный статус + тревогу при сбросе MIUI
+        // 5. Пытаемся восстановить Accessibility
         DeviceSecurityPermissionHelper.restoreAccessibilityServiceAfterOta(appContext)
 
-        // Даём сокетам (TCP + TLS WSS + VPS) время на рукопожатие и шлём двойной CHILD_PONG
-        delay(1_500L)
-        RealtimeCloudRelay.publishChildPong(childId)
-        delay(2_500L)
-        RealtimeCloudRelay.publishChildPong(childId)
+        // 6. Держим задачу активной до реального PINGRESP/CONNACK (до 14с), чтобы Android Cached App Freezer
+        // не заморозил процесс посередине DNS/TLS рукопожатия после 2–8 часов офлайна!
+        val connectedOk = DirectP2pSocketEngine.probeOrReconnectWanForWake(
+          forceResetFirst = isNetReturnWake && !DirectP2pSocketEngine.hasHealthyLiveWan(maxSilentMs = 120_000L),
+          maxProbeWaitMs = 4_500L,
+          maxReconnectWaitMs = 14_000L
+        )
+        if (connectedOk) {
+          RealtimeCloudRelay.publishChildPong(childId)
+          delay(1_500L)
+          RealtimeCloudRelay.publishChildPong(childId)
+          Log.i(TAG, "JobScheduler WAN verified live & double CHILD_PONG sent (jobId=${params?.jobId}, childId=$childId)")
+        } else {
+          needsReschedule = true
+          scheduleWaitForNetworkReturn(appContext, wifiOnly = !boot.allowMobileData)
+          Log.w(TAG, "JobScheduler WAN not ready yet -> requesting OS reschedule (jobId=${params?.jobId}, childId=$childId)")
+        }
 
         // Если после паузы Accessibility всё ещё не привязана — уведомляем родителя (не чаще раза в 10 мин)
         val a11yLive = KidsGuardAccessibilityService.instance != null
@@ -115,9 +125,10 @@ class KidsGuardBootJobService : JobService() {
           )
         }
       } catch (e: Exception) {
+        needsReschedule = true
         Log.e(TAG, "KidsGuardBootJobService error: ${e.message}")
       } finally {
-        jobFinished(params, false)
+        jobFinished(params, needsReschedule)
       }
     }
     return true
