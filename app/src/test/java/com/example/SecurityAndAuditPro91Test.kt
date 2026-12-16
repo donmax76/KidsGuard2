@@ -265,9 +265,9 @@ class SecurityAndAuditPro91Test {
       )
     )
 
-    // 4. Редкие пинги во сне у ребёнка: раз в 3 минуты (180 с)
+    // 4. Wi-Fi NAT-безопасный пинг во сне у ребёнка: раз в 55 с (Pro 13)
     assertEquals(
-      180_000L,
+      55_000L,
       DirectP2pSocketEngine.computeChildPingIntervalMs(isChildRole = true, isScreenOff = true)
     )
   }

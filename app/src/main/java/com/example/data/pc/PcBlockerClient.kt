@@ -1189,7 +1189,27 @@ object PcBlockerClient {
     }
   }
 
-  /** Мгновенное входящее сообщение из чата на Windows ПК (пакет PC_CHAT). */
+  @Volatile
+  private var pcChatClearedAtMs: Long = 0L
+
+  private fun loadPcChatClearedAt(): Long {
+    if (pcChatClearedAtMs > 0L) return pcChatClearedAtMs
+    val saved = try {
+      pcPrefs()?.getLong("pc_chat_cleared_at", 0L) ?: 0L
+    } catch (_: Exception) { 0L }
+    if (saved > pcChatClearedAtMs) pcChatClearedAtMs = saved
+    return pcChatClearedAtMs
+  }
+
+  private fun savePcChatClearedAt(ts: Long) {
+    if (ts <= pcChatClearedAtMs) return
+    pcChatClearedAtMs = ts
+    try {
+      pcPrefs()?.edit()?.putLong("pc_chat_cleared_at", ts)?.apply()
+    } catch (_: Exception) {}
+  }
+
+  /** Мгновенное входящее сообщение или событие очистки из чата на Windows ПК (PC_CHAT / PC_CHAT_CLEAR). */
   fun ingestP2pChatJson(msg: JSONObject) {
     if (DirectP2pSocketEngine.currentRole == "CHILD") return
     loadPersistedPcIdentity()
@@ -1198,9 +1218,24 @@ object PcBlockerClient {
     if (!matchesConfiguredPc(msgCode, msgPcId)) return
     markPcContact()
     learnPcIdentity(msgCode, msgPcId)
+    val pktType = msg.optString("type", "").trim().uppercase()
+    if (pktType == "PC_CHAT_CLEAR") {
+      val clrTs = msg.optLong("cleared_at", msg.optLong("clearedAt", msg.optLong("ts", System.currentTimeMillis())))
+        .takeIf { it > 0L } ?: System.currentTimeMillis()
+      savePcChatClearedAt(clrTs)
+      val remaining = _state.value.chatMessages.filter { it.timestampMs > clrTs }
+      _state.value = _state.value.copy(
+        isOnline = true,
+        chatMessages = remaining
+      )
+      clearMirroredPcChatInFamilyRoom()
+      return
+    }
     val cmObj = msg.optJSONObject("message") ?: return
     val item = parsePcChatMessageObj(cmObj) ?: return
-    val merged = mergePcChatLists(_state.value.chatMessages, listOf(item))
+    val clearedCutoff = loadPcChatClearedAt()
+    if (clearedCutoff > 0L && item.timestampMs <= clearedCutoff) return
+    val merged = mergePcChatLists(_state.value.chatMessages, listOf(item), clearedAtMs = clearedCutoff)
     val trayVal = if (msg.has("chat_tray_enabled") && System.currentTimeMillis() >= optimisticChatTrayExpiryMs) {
       msg.optBoolean("chat_tray_enabled", _state.value.chatTrayEnabled)
     } else {
@@ -1227,12 +1262,37 @@ object PcBlockerClient {
     return PcChatMessage(id = id, sender = sender, user = user, text = txt, timestampMs = ts)
   }
 
-  private fun mergePcChatLists(existing: List<PcChatMessage>, incoming: List<PcChatMessage>): List<PcChatMessage> {
-    if (incoming.isEmpty()) return existing
+  internal fun mergePcChatLists(
+    existing: List<PcChatMessage>,
+    incoming: List<PcChatMessage>,
+    clearedAtMs: Long = 0L,
+    incomingAuthoritativeEmpty: Boolean = false
+  ): List<PcChatMessage> {
+    if (incomingAuthoritativeEmpty && incoming.isEmpty()) {
+      return existing.filter { clearedAtMs > 0L && it.timestampMs > clearedAtMs }
+    }
     val byId = LinkedHashMap<String, PcChatMessage>()
-    for (m in existing) byId[m.id] = m
-    for (m in incoming) byId[m.id] = m
+    for (m in existing) {
+      if (clearedAtMs <= 0L || m.timestampMs > clearedAtMs) {
+        byId[m.id] = m
+      }
+    }
+    for (m in incoming) {
+      if (clearedAtMs <= 0L || m.timestampMs > clearedAtMs) {
+        byId[m.id] = m
+      }
+    }
     return byId.values.sortedBy { it.timestampMs }.takeLast(80)
+  }
+
+  private fun clearMirroredPcChatInFamilyRoom() {
+    val ctx = DirectP2pSocketEngine.appContext ?: return
+    scope.launch {
+      try {
+        val dao = KidsGuardDatabase.getDatabase(ctx).kidsGuardDao()
+        dao.deletePcChatMessagesForChild(0L)
+      } catch (_: Exception) {}
+    }
   }
 
   private fun persistIncomingPcChatToFamilyRoom(items: List<PcChatMessage>) {
@@ -1937,7 +1997,7 @@ object PcBlockerClient {
     val isReadOnly = action == "/api/sync" || action == "/api/screen" ||
       action == "/api/screenshot_hd" || action == "/api/record_start" ||
       action == "/api/record_stop" || action == "/api/stream_start" || action == "/api/stream_stop" ||
-      action == "/api/chat/send" || action == "/api/chat/config"
+      action == "/api/chat/send" || action == "/api/chat/config" || action == "/api/chat/clear"
     val curState = _state.value
     if (!isReadOnly && !shouldAllowMutatingPcCommand(configuredPcId, codeExplicitlySet, curState.isOnline, curState.lastSyncMs)) {
       _state.value = curState.copy(
@@ -2113,6 +2173,39 @@ object PcBlockerClient {
             )
           } catch (_: Exception) {}
         }
+      }
+    }
+  }
+
+  /** Полная синхронная очистка чата с Windows ПК (у родителя и в окне чата на ПК ребёнка). */
+  fun clearPcChat(
+    alsoClearFamilyRoom: Boolean = true,
+    clearedAtMs: Long = System.currentTimeMillis()
+  ) {
+    loadPersistedPcIdentity()
+    val effectiveClearedAt = clearedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis()
+    savePcChatClearedAt(effectiveClearedAt)
+    ingestedPcChatIds.clear()
+    try {
+      pcPrefs()?.edit()?.remove("ingested_pc_chat_ids")?.apply()
+    } catch (_: Exception) {}
+    _state.value = _state.value.copy(
+      chatMessages = emptyList(),
+      statusMessage = "🗑️ Чат с ПК очищен у вас и на компьютере"
+    )
+    val data = JSONObject().apply {
+      put("cleared_at", effectiveClearedAt)
+    }
+    scope.launch {
+      try {
+        DirectP2pSocketEngine.ensureConnectedAndWake()
+      } catch (_: Exception) {}
+      sendP2pCommand("/api/chat/clear", data)
+      if (_state.value.isLanHttpAuthenticated) {
+        postLanAction("/api/chat/clear", data)
+      }
+      if (alsoClearFamilyRoom) {
+        clearMirroredPcChatInFamilyRoom()
       }
     }
   }
@@ -3032,11 +3125,21 @@ object PcBlockerClient {
       todayUsers.sumOf { u -> u.procs.sumOf { it.seconds } }
     }
 
+    val remoteChatClearedAt = msg.optLong("chat_cleared_at", 0L)
+    if (remoteChatClearedAt > loadPcChatClearedAt()) {
+      savePcChatClearedAt(remoteChatClearedAt)
+      clearMirroredPcChatInFamilyRoom()
+    }
+    val effectiveClearedAt = loadPcChatClearedAt()
     val incomingChatList = mutableListOf<PcChatMessage>()
     val chatArr = msg.optJSONArray("chat_messages")
     if (chatArr != null) {
       for (i in 0 until chatArr.length()) {
-        parsePcChatMessageObj(chatArr.optJSONObject(i))?.let { incomingChatList.add(it) }
+        parsePcChatMessageObj(chatArr.optJSONObject(i))?.let { parsedMsg ->
+          if (effectiveClearedAt <= 0L || parsedMsg.timestampMs > effectiveClearedAt) {
+            incomingChatList.add(parsedMsg)
+          }
+        }
       }
     }
     if (incomingChatList.any { it.sender.equals("PC", ignoreCase = true) }) {
@@ -3120,7 +3223,12 @@ object PcBlockerClient {
       lastScreenshotPath = shotPath.ifBlank { current.lastScreenshotPath },
       lastScreenshotAtMs = if (shotTs > 0L) shotTs else current.lastScreenshotAtMs,
       chatTrayEnabled = resolvedChatTray,
-      chatMessages = mergePcChatLists(current.chatMessages, incomingChatList),
+      chatMessages = mergePcChatLists(
+        existing = current.chatMessages,
+        incoming = incomingChatList,
+        clearedAtMs = effectiveClearedAt,
+        incomingAuthoritativeEmpty = (chatArr != null && incomingChatList.isEmpty() && remoteChatClearedAt > 0L)
+      ),
       pendingEntryNames = currentPendingEntryNames(),
       selfUpdate = parsedSelfUpdate,
       lastSyncMs = System.currentTimeMillis()

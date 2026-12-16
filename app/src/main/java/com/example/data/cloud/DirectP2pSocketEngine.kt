@@ -114,6 +114,12 @@ object DirectP2pSocketEngine {
     return norm.contains("EMQX") || norm.contains("HIVEMQ") || norm.contains("VPS")
   }
 
+  /**
+   * v3.3.37 Pro 14: Ребёнок подключается только к EMQX / HiveMQ / VPS (и никогда к test.mosquitto.org).
+   * Поэтому проверки здоровья WAN и автопробуждение на стороне родителя обязаны игнорировать Mosquitto!
+   */
+  internal fun isChildCompatibleBrokerLabel(label: String): Boolean = isPcCompatibleBrokerLabel(label)
+
   internal fun brokerFamilyOf(label: String): String {
     val norm = label.trim().uppercase()
     return when {
@@ -283,9 +289,15 @@ object DirectP2pSocketEngine {
 
   fun getConnectedWanSummary(): String {
     val labels = LinkedHashSet<String>()
+    if (vpsEnabled && vpsConnected) labels.add("VPS")
     for (lbl in activeWssBrokerLabels.values) labels.add(lbl)
     for (lbl in activeTcpBrokerLabels.values) labels.add(lbl)
     return if (labels.isEmpty()) activeP2pBrokerHost else labels.joinToString(", ")
+  }
+
+  fun getConnectedChildWanSummary(): String {
+    val labels = activeChildCompatibleBrokerLabels()
+    return if (labels.isEmpty()) "НЕТ (EMQX/HiveMQ не подключены)" else labels.joinToString(", ")
   }
 
   fun isVpsRelayConnected(): Boolean = vpsEnabled && vpsConnected
@@ -785,6 +797,14 @@ object DirectP2pSocketEngine {
     publicWssSockets.clear()
     activeWssBrokerLabels.clear()
     publicWssActiveByUrl.clear()
+    lastInboundByBrokerLabel.clear()
+    synchronized(childWanLeaseLock) {
+      activeChildWanLeaseOwner = null
+      activeChildWanLeasePriority = Int.MAX_VALUE
+      activeChildWanLeaseAcquiredMs = 0L
+      activeChildFamilyLeaseOwner.clear()
+      activeChildFamilyLeaseAcquiredMs.clear()
+    }
 
     closeAllLanSockets()
 
@@ -818,22 +838,70 @@ object DirectP2pSocketEngine {
   @Volatile
   private var lastAnyWanInboundMs: Long = 0L
 
+  // v3.3.37 Pro 14: По-брокерный учёт последнего живого входящего пакета / PINGRESP.
+  // Исключает маскировку мёртвых EMQX/HiveMQ живым Mosquitto на родителе и позволяет точечно сбрасывать зомби-сокеты!
+  private val lastInboundByBrokerLabel = ConcurrentHashMap<String, Long>()
+
   @Volatile
   private var lastChildPongPublishedMs: Long = 0L
 
-  fun markWanInboundNow(nowMs: Long = System.currentTimeMillis()) {
-    lastAnyWanInboundMs = nowMs
+  @Volatile
+  private var lastAutoOnlineAnnounceMs: Long = 0L
+
+  fun markWanInboundNow(nowMs: Long = System.currentTimeMillis(), brokerLabel: String = "") {
+    if (brokerLabel.isNotBlank()) {
+      lastInboundByBrokerLabel[brokerLabel] = nowMs
+      if (isChildCompatibleBrokerLabel(brokerLabel)) {
+        lastAnyWanInboundMs = nowMs
+      }
+    } else {
+      lastAnyWanInboundMs = nowMs
+    }
   }
 
   fun markChildPongPublishedNow(nowMs: Long = System.currentTimeMillis()) {
     lastChildPongPublishedMs = nowMs
   }
 
+  internal fun shouldAutoAnnounceChildOnlineOnConnect(
+    role: String,
+    childId: Long,
+    lastAnnounceMs: Long,
+    nowMs: Long,
+    minIntervalMs: Long = 5_000L
+  ): Boolean {
+    if (role != "CHILD" || childId <= 0L) return false
+    if (lastAnnounceMs <= 0L) return true
+    val elapsed = nowMs - lastAnnounceMs
+    return elapsed < 0L || elapsed >= minIntervalMs
+  }
+
+  private fun announceChildOnlineOnWanConnected(sourceLabel: String) {
+    val cid = thisDeviceBoundChildId.takeIf { it > 0L }
+      ?: appContext?.let { com.example.util.BootPrefs.load(it).childId.takeIf { id -> id > 0L } }
+      ?: 1L
+    val now = System.currentTimeMillis()
+    if (!shouldAutoAnnounceChildOnlineOnConnect(currentRole, cid, lastAutoOnlineAnnounceMs, now)) {
+      return
+    }
+    lastAutoOnlineAnnounceMs = now
+    scope.launch {
+      try {
+        delay(350L)
+        if (currentRole == "CHILD" && hasAnyChildCompatibleWanConnected()) {
+          RealtimeCloudRelay.hydrateCacheFromLocalDbIfEmpty()
+          RealtimeCloudRelay.publishChildPong(cid)
+          Log.d(TAG, "Auto-announced CHILD_PONG on $sourceLabel connect (childId=$cid)")
+        }
+      } catch (_: Exception) {}
+    }
+  }
+
   internal fun isWanConnectionHealthy(
     hasOpenSocket: Boolean,
     lastInboundMs: Long,
     nowMs: Long,
-    maxSilentMs: Long = 240_000L
+    maxSilentMs: Long = 95_000L
   ): Boolean {
     if (!hasOpenSocket) return false
     if (lastInboundMs <= 0L) return false
@@ -841,7 +909,47 @@ object DirectP2pSocketEngine {
     return silentMs in 0L..maxSilentMs
   }
 
-  fun isRecentChildPongFresh(maxAgeMs: Long = 8L * 60L * 1000L): Boolean {
+  /**
+   * v3.3.37 Pro 14: По-брокерная проверка здоровья child-совместимых WAN-каналов (EMQX / HiveMQ / VPS).
+   * Mosquitto:1883 полностью игнорируется и никогда не маскирует зависшие EMQX/HiveMQ!
+   */
+  internal fun isAnyChildCompatibleBrokerHealthy(
+    connectedLabels: Collection<String>,
+    lastInboundByLabel: Map<String, Long>,
+    nowMs: Long,
+    maxSilentMs: Long = 95_000L
+  ): Boolean {
+    for (lbl in connectedLabels) {
+      if (!isChildCompatibleBrokerLabel(lbl)) continue
+      val lastRx = lastInboundByLabel[lbl] ?: 0L
+      if (lastRx > 0L && (nowMs - lastRx) in 0L..maxSilentMs) return true
+    }
+    return false
+  }
+
+  /**
+   * Возвращает список подключённых child-совместимых брокеров, которые НЕ ответили на PINGREQ
+   * с момента pingSentAtMs (индивидуальное обнаружение «зомби-сокетов» без маскировки другими брокерами).
+   */
+  internal fun findSilentChildCompatibleBrokers(
+    connectedLabels: Collection<String>,
+    lastInboundByLabel: Map<String, Long>,
+    pingSentAtMs: Long
+  ): List<String> {
+    if (pingSentAtMs <= 0L) return emptyList()
+    return connectedLabels.filter { lbl ->
+      isChildCompatibleBrokerLabel(lbl) && (lastInboundByLabel[lbl] ?: 0L) < pingSentAtMs
+    }
+  }
+
+  fun dispatchCloudCommandToChild(childId: Long, command: String, payload: String) {
+    if (command.isBlank()) return
+    val cid = childId.takeIf { it > 0L } ?: thisDeviceBoundChildId.takeIf { it > 0L } ?: 1L
+    _incomingCommandsFlow.tryEmit(Triple(cid, command, payload))
+  }
+
+  fun isRecentChildPongFresh(maxAgeMs: Long = 5L * 60L * 1000L): Boolean {
+    if (FirestoreCloudBridge.isLastCloudPulseFresh(maxAgeMs)) return true
     val ts = lastChildPongPublishedMs
     if (ts <= 0L) return false
     val age = System.currentTimeMillis() - ts
@@ -860,9 +968,160 @@ object DirectP2pSocketEngine {
   }
 
   /**
-   * Активная Doze-устойчивая проверка реальной проходимости WAN-сокета с коротким ожиданием PINGRESP.
-   * Если открытый сокет молчит (зомби после сна/смены NAT/2-3ч офлайна) — рвёт его, переподключается
-   * через актуальную сеть ОС и ждёт реального CONNACK до maxReconnectWaitMs.
+   * v3.3.37 Pro 14: Точечный сброс только тех child-совместимых сокетов (EMQX/HiveMQ),
+   * которые не ответили на PINGREQ с момента pingSentAtMs. Живые сокеты при этом не трогаем!
+   */
+  private fun pruneSilentChildCompatibleSockets(pingSentAtMs: Long): Int {
+    val silentLabels = findSilentChildCompatibleBrokers(
+      connectedLabels = activeChildCompatibleBrokerLabels(),
+      lastInboundByLabel = lastInboundByBrokerLabel,
+      pingSentAtMs = pingSentAtMs
+    ).toSet()
+    if (silentLabels.isEmpty()) return 0
+    var pruned = 0
+    for ((ws, lbl) in activeWssBrokerLabels.entries.toList()) {
+      if (lbl in silentLabels) {
+        publicWssSockets.remove(ws)
+        activeWssBrokerLabels.remove(ws)
+        try { ws.cancel() } catch (_: Exception) {}
+        pruned++
+      }
+    }
+    for ((sock, lbl) in activeTcpBrokerLabels.entries.toList()) {
+      if (lbl in silentLabels) {
+        globalSockets.remove(sock)
+        activeTcpBrokerLabels.remove(sock)
+        try { sock.close() } catch (_: Exception) {}
+        pruned++
+      }
+    }
+    if (pruned > 0) {
+      Log.w(TAG, "Pruned $pruned silent zombie broker socket(s): $silentLabels — waking clean reconnect")
+      val stillGlobal = globalTcpOuts.isNotEmpty() || publicWssSockets.isNotEmpty() || (vpsEnabled && vpsConnected)
+      _status.value = _status.value.copy(
+        isGlobalTcpSocketConnected = stillGlobal,
+        activeTransportLabel = computeActiveTransportLabel(globalConnectedOverride = stillGlobal)
+      )
+      signalNetworkWake()
+    }
+    return pruned
+  }
+
+  /**
+   * v3.3.37 Pro 14: Лёгкий Doze-устойчивый пульс от AlarmManager (каждые 90с на ребёнке).
+   * - Если оба семейства (EMQX + HiveMQ или VPS) живы — шлёт PINGREQ и возвращается за ~150–400 мс (<0.5с CPU!).
+   * - Если одно из семейств молчит или отсутствует — точечно сбрасывает зомби и будит резерв без разрыва живого канала.
+   * - Если все каналы оборваны — переподключается начисто и ждёт реального CONNACK до maxReconnectWaitMs.
+   */
+  suspend fun performDozeKeepalivePulse(
+    maxProbeWaitMs: Long = 2_500L,
+    maxReconnectWaitMs: Long = 12_000L
+  ): Boolean {
+    if (!childNetworkAllowed()) return false
+    val connectedBefore = activeChildCompatibleBrokerLabels()
+    if (connectedBefore.isEmpty()) {
+      return probeOrReconnectWanForWake(
+        forceResetFirst = false,
+        maxProbeWaitMs = maxProbeWaitMs,
+        maxReconnectWaitMs = maxReconnectWaitMs
+      )
+    }
+
+    val pingSentAt = System.currentTimeMillis()
+    sendPingReqOnAllChildCompatibleSockets()
+    val probeDeadline = pingSentAt + maxProbeWaitMs
+    while (System.currentTimeMillis() < probeDeadline) {
+      val currentConnected = activeChildCompatibleBrokerLabels()
+      if (currentConnected.isEmpty()) break
+      val silent = findSilentChildCompatibleBrokers(currentConnected, lastInboundByBrokerLabel, pingSentAt)
+      if (silent.isEmpty()) {
+        // Все подключённые child-брокеры ответили PINGRESP! Если не хватает второго семейства — тихо разбудим его в фоне.
+        if (!vpsEnabled && activeChildBrokerFamilyCount() < MAX_CHILD_WAN_BROKER_FAMILIES) {
+          signalNetworkWake()
+        }
+        return true
+      }
+      delay(120L)
+    }
+
+    // Точечно вычищаем только молчащие зомби-брокеры (живой брокер остаётся работать!)
+    pruneSilentChildCompatibleSockets(pingSentAt)
+    val aliveAfterPrune = activeChildCompatibleBrokerLabels().filter { lbl ->
+      (lastInboundByBrokerLabel[lbl] ?: 0L) >= pingSentAt
+    }
+    if (aliveAfterPrune.isNotEmpty()) {
+      if (!vpsEnabled && activeChildBrokerFamilyCount() < MAX_CHILD_WAN_BROKER_FAMILIES) {
+        signalNetworkWake()
+      }
+      return true
+    }
+
+    // Ни один child-брокер не ответил — полный сброс и ожидание реального CONNACK
+    return probeOrReconnectWanForWake(
+      forceResetFirst = true,
+      maxProbeWaitMs = maxProbeWaitMs,
+      maxReconnectWaitMs = maxReconnectWaitMs
+    )
+  }
+
+  private fun sendPingReqOnAllChildCompatibleSockets(): Boolean {
+    var sentAny = false
+    if (vpsEnabled && vpsConnected) {
+      sentAny = true
+      try { vpsWebSocket?.send(ByteString.of(0xC0.toByte(), 0x00.toByte())) } catch (_: Exception) {}
+      vpsRawTcpOut?.let { rawOut ->
+        scope.launch(Dispatchers.IO) {
+          try {
+            synchronized(rawOut) {
+              rawOut.write(byteArrayOf(0xC0.toByte(), 0x00))
+              rawOut.flush()
+            }
+          } catch (_: Exception) {}
+        }
+      }
+    }
+    for (ws in publicWssSockets.toList()) {
+      val lbl = activeWssBrokerLabels[ws] ?: ""
+      if (!isChildCompatibleBrokerLabel(lbl)) continue
+      sentAny = true
+      try {
+        if (!ws.send(ByteString.of(0xC0.toByte(), 0x00.toByte()))) {
+          publicWssSockets.remove(ws)
+          activeWssBrokerLabels.remove(ws)
+          try { ws.cancel() } catch (_: Exception) {}
+          signalNetworkWake()
+        }
+      } catch (_: Exception) {
+        publicWssSockets.remove(ws)
+        activeWssBrokerLabels.remove(ws)
+        try { ws.cancel() } catch (_: Exception) {}
+        signalNetworkWake()
+      }
+    }
+    for (out in globalTcpOuts.toList()) {
+      val lbl = activeTcpOutBrokerLabels[out] ?: ""
+      if (!isChildCompatibleBrokerLabel(lbl)) continue
+      sentAny = true
+      scope.launch(Dispatchers.IO) {
+        try {
+          synchronized(out) {
+            out.write(byteArrayOf(0xC0.toByte(), 0x00))
+            out.flush()
+          }
+        } catch (_: Exception) {
+          globalTcpOuts.remove(out)
+          activeTcpOutBrokerLabels.remove(out)
+          wakeGlobalTcp()
+        }
+      }
+    }
+    return sentAny
+  }
+
+  /**
+   * Активная Doze-устойчивая проверка реальной проходимости child-совместимых WAN-сокетов (EMQX/HiveMQ/VPS)
+   * с коротким ожиданием PINGRESP. Mosquitto полностью исключён из проверки.
+   * Если какой-то сокет молчит — точечно рвёт его; если мертвы все — делает полный сброс и ждёт реального CONNACK.
    */
   suspend fun probeOrReconnectWanForWake(
     forceResetFirst: Boolean = false,
@@ -874,23 +1133,31 @@ object DirectP2pSocketEngine {
     }
     if (forceResetFirst) {
       forceResetAllTransports("wake_force_reset")
-    } else if (hasAnyPrimaryWanConnected()) {
+    } else if (hasAnyChildCompatibleWanConnected()) {
       val pingSentAt = System.currentTimeMillis()
       ensureConnectedAndWake(forceHardReset = false)
       val probeDeadline = pingSentAt + maxProbeWaitMs
       while (System.currentTimeMillis() < probeDeadline) {
-        if (hasAnyPrimaryWanConnected() && lastAnyWanInboundMs >= pingSentAt) {
+        val connected = activeChildCompatibleBrokerLabels()
+        if (connected.isEmpty()) break
+        val silent = findSilentChildCompatibleBrokers(connected, lastInboundByBrokerLabel, pingSentAt)
+        if (silent.isEmpty()) {
           return true
         }
-        if (!hasAnyPrimaryWanConnected()) break
-        delay(250L)
+        delay(200L)
       }
-      if (!hasAnyPrimaryWanConnected() || lastAnyWanInboundMs < pingSentAt) {
-        Log.w(TAG, "probeOrReconnectWanForWake: zombie/silent WAN detected after ${maxProbeWaitMs}ms -> hard reset")
-        forceResetAllTransports("probe_zombie_reset")
-      } else {
+      pruneSilentChildCompatibleSockets(pingSentAt)
+      val aliveNow = activeChildCompatibleBrokerLabels().any { lbl ->
+        (lastInboundByBrokerLabel[lbl] ?: 0L) >= pingSentAt
+      }
+      if (aliveNow) {
+        if (!vpsEnabled && activeChildBrokerFamilyCount() < MAX_CHILD_WAN_BROKER_FAMILIES) {
+          signalNetworkWake()
+        }
         return true
       }
+      Log.w(TAG, "probeOrReconnectWanForWake: all child-compatible WAN brokers silent after ${maxProbeWaitMs}ms -> hard reset")
+      forceResetAllTransports("probe_zombie_reset")
     } else {
       evictAllHttpConnectionPools()
       ensureConnectedAndWake(forceHardReset = false)
@@ -900,10 +1167,11 @@ object DirectP2pSocketEngine {
     val reconnectDeadline = reconnectStartAt + maxReconnectWaitMs
     while (System.currentTimeMillis() < reconnectDeadline) {
       if (!childNetworkAllowed()) return false
-      if (hasAnyPrimaryWanConnected() && lastAnyWanInboundMs >= reconnectStartAt - 1_500L) {
+      val connected = activeChildCompatibleBrokerLabels()
+      if (connected.any { lbl -> (lastInboundByBrokerLabel[lbl] ?: 0L) >= reconnectStartAt - 1_500L }) {
         return true
       }
-      delay(300L)
+      delay(250L)
     }
     return hasHealthyLiveWan()
   }
@@ -935,6 +1203,7 @@ object DirectP2pSocketEngine {
             }
           } catch (_: Exception) {
             globalTcpOuts.remove(out)
+            activeTcpOutBrokerLabels.remove(out)
             wakeGlobalTcp()
           }
         }
@@ -979,18 +1248,24 @@ object DirectP2pSocketEngine {
         }
       }
     }
-    // v3.3.37 Pro 10: Проверка на «зомби»-сокет для ОБЕИХ ролей (и CHILD, и PARENT)!
-    // Если брокер не ответил PINGRESP после пробуждения — рвём зависший сокет и переподключаемся начисто.
+    // Если на родителе или ребёнке не хватает одного из семейств (EMQX / HiveMQ) — сразу будим standby-циклы!
+    if (!vpsEnabled && activeChildBrokerFamilyCount() < MAX_CHILD_WAN_BROKER_FAMILIES) {
+      signalNetworkWake()
+    }
+    // v3.3.37 Pro 14: По-брокерная проверка на «зомби»-сокет (EMQX и HiveMQ проверяются раздельно, Mosquitto не мешает!).
     if (sentAnyWakePing) {
-      val zombieWaitMs = if (currentRole == "CHILD") 10_000L else 6_500L
-      val zombieThresholdMs = if (currentRole == "CHILD") 9_500L else 6_000L
+      val zombieWaitMs = if (currentRole == "CHILD") 10_000L else 6_000L
+      val zombieThresholdMs = if (currentRole == "CHILD") 9_500L else 5_500L
       scope.launch(Dispatchers.IO) {
         delay(zombieWaitMs)
-        if (hasAnyPrimaryWanConnected() &&
-          isMqttSocketZombie(lastAnyWanInboundMs, wakePingSentAt, System.currentTimeMillis(), timeoutMs = zombieThresholdMs)
-        ) {
-          Log.w(TAG, "Zombie WAN socket detected on $currentRole wake (no PINGRESP in ${zombieWaitMs}ms) — forcing clean reconnect")
-          forceResetAllTransports("zombie_wake_no_pingresp")
+        if (hasAnyChildCompatibleWanConnected()) {
+          val pruned = pruneSilentChildCompatibleSockets(wakePingSentAt)
+          if (!hasAnyChildCompatibleWanConnected() ||
+            (pruned == 0 && isMqttSocketZombie(lastAnyWanInboundMs, wakePingSentAt, System.currentTimeMillis(), timeoutMs = zombieThresholdMs))
+          ) {
+            Log.w(TAG, "Zombie WAN socket detected on $currentRole wake (no PINGRESP in ${zombieWaitMs}ms) — forcing clean reconnect")
+            forceResetAllTransports("zombie_wake_no_pingresp")
+          }
         }
       }
     }
@@ -2097,8 +2372,10 @@ object DirectP2pSocketEngine {
   internal fun computeChildPingIntervalMs(isChildRole: Boolean, isScreenOff: Boolean): Long {
     return when {
       !isChildRole -> 25_000L
-      isScreenOff -> 180_000L
-      else -> 45_000L
+      // v3.3.37 Pro 13: 55с при выключенном экране удерживает NAT-таблицу домашнего Wi-Fi роутера
+      // живой (роутеры часто рвут молчащие TCP-сессии через 60–120с) при расходе всего ~2 байта/мин!
+      isScreenOff -> 55_000L
+      else -> 40_000L
     }
   }
 
@@ -2115,11 +2392,18 @@ object DirectP2pSocketEngine {
     return !lanConnected
   }
 
-  // Pro.92 + v3.3.37 Pro 7: Строгий координатор ОДНОГО активного WAN-канала для ребёнка с защитой от залипания lease!
+  // v3.3.37 Pro 14: По-семейный координатор 2 независимых WAN-брокеров на ребёнке (EMQX + HiveMQ, макс. 2 канала)!
+  // Внутри каждого семейства держится строго 1 канал (приоритет TLS WSS, мгновенный failover на TCP:1883).
+  internal const val MAX_CHILD_WAN_BROKER_FAMILIES = 2
+  internal const val MQTT_KEEPALIVE_SECONDS = 240
+  internal const val TCP_READ_TIMEOUT_MS = 280_000
+
   private val childWanLeaseLock = Any()
   @Volatile private var activeChildWanLeaseOwner: String? = null
   @Volatile private var activeChildWanLeasePriority: Int = Int.MAX_VALUE
   @Volatile private var activeChildWanLeaseAcquiredMs: Long = 0L
+  private val activeChildFamilyLeaseOwner = ConcurrentHashMap<String, String>()
+  private val activeChildFamilyLeaseAcquiredMs = ConcurrentHashMap<String, Long>()
   internal val localProcessOriginId: String = UUID.randomUUID().toString().replace("-", "").take(8)
 
   internal fun shouldReclaimStaleChildWanLease(
@@ -2145,75 +2429,129 @@ object DirectP2pSocketEngine {
   ): Boolean {
     if (!isChildRole) return true
     if (vpsEnabledAndConnected && brokerPriority > 0) return false
-    if (activeChildWanCount >= 1) return false
+    if (activeChildWanCount >= MAX_CHILD_WAN_BROKER_FAMILIES) return false
     if (currentLeaseOwner != null && currentLeaseOwner != myLeaseId) return false
     return true
   }
 
-  private fun tryAcquireChildWanLease(leaseId: String, priority: Int): Boolean {
+  internal fun shouldAllowChildFamilyWanConnect(
+    isChildRole: Boolean,
+    brokerFamily: String,
+    activeSocketsInFamily: Int,
+    currentFamilyLeaseOwner: String?,
+    myLeaseId: String,
+    vpsEnabledAndConnected: Boolean
+  ): Boolean {
+    if (!isChildRole) return true
+    if (brokerFamily == "MOSQUITTO") return false
+    if (vpsEnabledAndConnected && brokerFamily != "VPS") return false
+    if (activeSocketsInFamily >= 1) return false
+    if (currentFamilyLeaseOwner != null && currentFamilyLeaseOwner != myLeaseId) return false
+    return true
+  }
+
+  private fun activeChildSocketsInFamily(family: String): Int {
+    if (family == "VPS") return if (vpsEnabled && vpsConnected) 1 else 0
+    var count = 0
+    for (lbl in activeWssBrokerLabels.values) {
+      if (brokerFamilyOf(lbl) == family) count++
+    }
+    for (lbl in activeTcpBrokerLabels.values) {
+      if (brokerFamilyOf(lbl) == family) count++
+    }
+    return count
+  }
+
+  private fun hasActiveWssInFamily(family: String): Boolean {
+    return activeWssBrokerLabels.values.any { brokerFamilyOf(it) == family }
+  }
+
+  private fun tryAcquireChildFamilyWanLease(family: String, leaseId: String): Boolean {
     if (currentRole != "CHILD") return true
     synchronized(childWanLeaseLock) {
       val now = System.currentTimeMillis()
-      val activeCount = activeChildWanSocketCount()
-      if (shouldReclaimStaleChildWanLease(activeChildWanLeaseOwner, activeChildWanLeaseAcquiredMs, now, activeCount)) {
-        activeChildWanLeaseOwner = null
-        activeChildWanLeasePriority = Int.MAX_VALUE
-        activeChildWanLeaseAcquiredMs = 0L
+      val activeInFamily = activeChildSocketsInFamily(family)
+      val currentOwner = activeChildFamilyLeaseOwner[family]
+      val acquiredAt = activeChildFamilyLeaseAcquiredMs[family] ?: 0L
+      if (shouldReclaimStaleChildWanLease(currentOwner, acquiredAt, now, activeInFamily)) {
+        activeChildFamilyLeaseOwner.remove(family)
+        activeChildFamilyLeaseAcquiredMs.remove(family)
       }
-      val allowed = shouldAllowChildWanConnect(
+      val allowed = shouldAllowChildFamilyWanConnect(
         isChildRole = true,
-        brokerPriority = priority,
-        activeChildWanCount = activeCount,
-        currentLeaseOwner = activeChildWanLeaseOwner,
+        brokerFamily = family,
+        activeSocketsInFamily = activeInFamily,
+        currentFamilyLeaseOwner = activeChildFamilyLeaseOwner[family],
         myLeaseId = leaseId,
         vpsEnabledAndConnected = vpsEnabled && vpsConnected
       )
       if (!allowed) return false
-      activeChildWanLeaseOwner = leaseId
-      activeChildWanLeasePriority = priority
-      activeChildWanLeaseAcquiredMs = now
+      activeChildFamilyLeaseOwner[family] = leaseId
+      activeChildFamilyLeaseAcquiredMs[family] = now
       return true
     }
   }
 
-  private fun releaseChildWanLease(leaseId: String, wakeFailover: Boolean = true) {
+  private fun releaseChildFamilyWanLease(family: String, leaseId: String, wakeFailover: Boolean = true) {
     var released = false
     synchronized(childWanLeaseLock) {
-      if (activeChildWanLeaseOwner == leaseId) {
-        activeChildWanLeaseOwner = null
-        activeChildWanLeasePriority = Int.MAX_VALUE
-        activeChildWanLeaseAcquiredMs = 0L
+      if (activeChildFamilyLeaseOwner[family] == leaseId) {
+        activeChildFamilyLeaseOwner.remove(family)
+        activeChildFamilyLeaseAcquiredMs.remove(family)
         released = true
       }
     }
-    if (released && wakeFailover && currentRole == "CHILD" && activeChildWanSocketCount() == 0) {
+    if (released && wakeFailover && currentRole == "CHILD" && activeChildSocketsInFamily(family) == 0) {
       signalNetworkWake()
     }
   }
 
   /**
-   * Гарантирует инвариант `activeChildWanSocketCount() <= 1` на телефоне ребёнка:
-   * закрывает любые дублирующие WAN-сокеты, если они успели открыться в гонке.
+   * Гарантирует инвариант: на телефоне ребёнка не более 1 сокета внутри каждого семейства (EMQX / HiveMQ)
+   * и максимум 2 активных облачных брокера одновременно (или 1 VPS, если он включён).
    */
-  private fun enforceSingleChildWanSocket(
+  private fun enforceChildFamilyWanSocket(
+    family: String = "",
     keepWs: WebSocket? = null,
     keepTcp: Socket? = null,
     keepVps: Boolean = false
   ) {
     if (currentRole != "CHILD") return
-    val keptWss = keepWs ?: if (!keepVps && keepTcp == null) publicWssSockets.firstOrNull() else null
-    for (ws in publicWssSockets.toList()) {
-      if (ws !== keptWss) {
+    if (keepVps) {
+      for (ws in publicWssSockets.toList()) {
         publicWssSockets.remove(ws)
         activeWssBrokerLabels.remove(ws)
-        try { ws.close(1000, "single_wan_child") } catch (_: Exception) {
+        try { ws.close(1000, "vps_primary_child") } catch (_: Exception) {
+          try { ws.cancel() } catch (_: Exception) {}
+        }
+      }
+      for (s in globalSockets.toList()) {
+        globalSockets.remove(s)
+        activeTcpBrokerLabels.remove(s)
+        try { s.close() } catch (_: Exception) {}
+      }
+      return
+    }
+    if (family.isBlank()) return
+    val keptWss = keepWs ?: if (keepTcp == null) {
+      publicWssSockets.firstOrNull { brokerFamilyOf(activeWssBrokerLabels[it] ?: "") == family }
+    } else null
+    for (ws in publicWssSockets.toList()) {
+      val lbl = activeWssBrokerLabels[ws] ?: ""
+      if (brokerFamilyOf(lbl) == family && ws !== keptWss) {
+        publicWssSockets.remove(ws)
+        activeWssBrokerLabels.remove(ws)
+        try { ws.close(1000, "single_per_family_child") } catch (_: Exception) {
           try { ws.cancel() } catch (_: Exception) {}
         }
       }
     }
-    val keptTcpSock = if (keepVps || keptWss != null) null else (keepTcp ?: globalSockets.firstOrNull())
+    val keptTcpSock = if (keptWss != null) null else (keepTcp ?: globalSockets.firstOrNull {
+      brokerFamilyOf(activeTcpBrokerLabels[it] ?: "") == family
+    })
     for (s in globalSockets.toList()) {
-      if (s !== keptTcpSock) {
+      val lbl = activeTcpBrokerLabels[s] ?: ""
+      if (brokerFamilyOf(lbl) == family && s !== keptTcpSock) {
         globalSockets.remove(s)
         activeTcpBrokerLabels.remove(s)
         try { s.close() } catch (_: Exception) {}
@@ -2289,7 +2627,8 @@ object DirectP2pSocketEngine {
       rawJson.contains("\"PC_STATE\"") ||
       rawJson.contains("\"PC_STREAM_FRAME\"") ||
       rawJson.contains("\"PC_SCREEN\"") ||
-      rawJson.contains("\"PC_CHAT\"")
+      rawJson.contains("\"PC_CHAT\"") ||
+      rawJson.contains("\"PC_CHAT_CLEAR\"")
     ) {
       return true
     }
@@ -2320,17 +2659,68 @@ object DirectP2pSocketEngine {
     return count
   }
 
+  fun activeChildCompatibleBrokerLabels(): Set<String> {
+    val labels = LinkedHashSet<String>()
+    if (vpsEnabled && vpsConnected) labels.add("VPS")
+    for (lbl in activeWssBrokerLabels.values) {
+      if (isChildCompatibleBrokerLabel(lbl)) labels.add(lbl)
+    }
+    for (lbl in activeTcpBrokerLabels.values) {
+      if (isChildCompatibleBrokerLabel(lbl)) labels.add(lbl)
+    }
+    return labels
+  }
+
+  fun activeChildBrokerFamilyCount(): Int {
+    val families = HashSet<String>()
+    for (lbl in activeChildCompatibleBrokerLabels()) {
+      families.add(brokerFamilyOf(lbl))
+    }
+    return families.size
+  }
+
+  fun hasAnyChildCompatibleWanConnected(): Boolean {
+    return activeChildCompatibleBrokerLabels().isNotEmpty()
+  }
+
   private fun hasAnyPrimaryWanConnected(): Boolean {
     return publicWssSockets.isNotEmpty() || globalTcpOuts.isNotEmpty() || (vpsEnabled && vpsConnected)
   }
 
-  fun hasHealthyLiveWan(maxSilentMs: Long = 240_000L): Boolean {
-    return isWanConnectionHealthy(
-      hasOpenSocket = hasAnyPrimaryWanConnected(),
+  fun hasHealthyChildCompatibleWan(maxSilentMs: Long = 95_000L): Boolean {
+    val connected = activeChildCompatibleBrokerLabels()
+    if (connected.isEmpty()) return false
+    val now = System.currentTimeMillis()
+    if (isAnyChildCompatibleBrokerHealthy(connected, lastInboundByBrokerLabel, now, maxSilentMs)) {
+      return true
+    }
+    return lastInboundByBrokerLabel.isEmpty() && isWanConnectionHealthy(
+      hasOpenSocket = true,
       lastInboundMs = lastAnyWanInboundMs,
-      nowMs = System.currentTimeMillis(),
+      nowMs = now,
       maxSilentMs = maxSilentMs
     )
+  }
+
+  fun areAllChildBrokerFamiliesHealthy(maxSilentMs: Long = 135_000L): Boolean {
+    if (vpsEnabled && vpsConnected) {
+      val vpsRx = lastInboundByBrokerLabel["VPS"] ?: lastAnyWanInboundMs
+      return vpsRx > 0L && (System.currentTimeMillis() - vpsRx) in 0L..maxSilentMs
+    }
+    val connected = activeChildCompatibleBrokerLabels()
+    val now = System.currentTimeMillis()
+    val healthyFamilies = HashSet<String>()
+    for (lbl in connected) {
+      val rx = lastInboundByBrokerLabel[lbl] ?: 0L
+      if (rx > 0L && (now - rx) in 0L..maxSilentMs) {
+        healthyFamilies.add(brokerFamilyOf(lbl))
+      }
+    }
+    return healthyFamilies.contains("EMQX") && healthyFamilies.contains("HIVEMQ")
+  }
+
+  fun hasHealthyLiveWan(maxSilentMs: Long = 95_000L): Boolean {
+    return hasHealthyChildCompatibleWan(maxSilentMs)
   }
 
   private fun startGlobalBinaryTcpSocketLoop() {
@@ -2352,11 +2742,11 @@ object DirectP2pSocketEngine {
     }
     var retryDelayMs = 1_500L
     val label = shortBrokerLabel("$host:$port")
+    val family = brokerFamilyOf(label)
     val leaseId = "tcp_${brokerIndex}_$host"
-    val priority = 2 + brokerIndex * 2 // EMQX:8084 = 1, EMQX:1883 = 2, HiveMQ:8884 = 3, HiveMQ:1883 = 4
-    // Ступенчатый старт на ребёнке: даём основному TLS EMQX:8084 (пробивает 4G/LTE) 2.2 с на подключение.
+    // Ступенчатый старт на ребёнке: даём TLS WSS (8084/8884) 2.5с на первичное подключение в каждом семействе.
     if (currentRole == "CHILD") {
-      delay(2_200L + brokerIndex * 2_000L)
+      delay(2_500L + brokerIndex * 1_200L)
     }
     while (isActive) {
       val loopEpoch = networkEpoch.get()
@@ -2366,12 +2756,12 @@ object DirectP2pSocketEngine {
         awaitNetworkWakeOrDelay(180_000L, observedEpoch = loopEpoch)
         continue
       }
-      // Pro.92 + Pro.10: Строго ОДИН WAN-канал на ребёнке, но без 10-минутного зависания если живых сокетов 0!
+      // v3.3.37 Pro 14: По-семейная аренда (1 канал в EMQX + 1 канал в HiveMQ = двойной резерв 24/7).
       if (currentRole == "CHILD") {
         val sleepMode = isChildInLowPowerSleep()
-        if (!tryAcquireChildWanLease(leaseId, priority)) {
+        if (!tryAcquireChildFamilyWanLease(family, leaseId)) {
           retryDelayMs = 1_500L
-          val standbyWaitMs = if (activeChildWanSocketCount() == 0) 6_000L else if (sleepMode) 180_000L else 60_000L
+          val standbyWaitMs = if (activeChildSocketsInFamily(family) == 0) 6_000L else if (sleepMode) 180_000L else 60_000L
           awaitNetworkWakeOrDelay(standbyWaitMs, observedEpoch = loopEpoch)
           continue
         }
@@ -2382,7 +2772,7 @@ object DirectP2pSocketEngine {
       try {
         val targetNet = if (currentRole == "CHILD" && !allowMobileData) currentWifiNetwork() else currentActiveInternetNetwork()
         if (currentRole == "CHILD" && !allowMobileData && targetNet == null) {
-          releaseChildWanLease(leaseId, wakeFailover = false)
+          releaseChildFamilyWanLease(family, leaseId, wakeFailover = false)
           awaitNetworkWakeOrDelay(10_000L, observedEpoch = loopEpoch)
           continue
         }
@@ -2421,20 +2811,21 @@ object DirectP2pSocketEngine {
 
         if ((connAckType and 0xF0) == 0x20) {
           retryDelayMs = 1_500L
-          // Таймаут чтения 330 с (синхронизирован с keepalive 300 с и ультра-экономными пингами 180 с во сне)
-          sock.soTimeout = 330_000
+          // v3.3.37 Pro 14: Таймаут чтения 280 с (синхронизирован с keepalive 240 с и Doze-пульсом каждые 90 с)
+          sock.soTimeout = TCP_READ_TIMEOUT_MS
           globalSockets.add(sock)
           globalTcpOuts.add(out)
           activeTcpOutBrokerLabels[out] = label
           activeTcpBrokerLabels[sock] = label
           if (currentRole == "CHILD") {
-            enforceSingleChildWanSocket(keepTcp = sock)
+            enforceChildFamilyWanSocket(family = family, keepTcp = sock)
           }
           activeP2pBrokerHost = "$host:$port"
           _status.value = _status.value.copy(
             isGlobalTcpSocketConnected = true,
             activeTransportLabel = computeActiveTransportLabel(globalConnectedOverride = true)
           )
+          announceChildOnlineOnWanConnected("TCP $host:$port")
           Log.d(TAG, "Connected persistent binary TCP socket to $host:$port")
           com.example.util.DeviceControlDebugger.logEvent(
             "P2P_БРОКЕР_ПОДКЛЮЧЕН",
@@ -2450,7 +2841,9 @@ object DirectP2pSocketEngine {
             if (isPcCompatibleBrokerLabel(label)) {
               try { com.example.data.pc.PcBlockerClient.onWanBrokerConnected(label) } catch (_: Exception) {}
             }
-            try { RealtimeCloudRelay.wakeKnownChildrenOnBrokerConnected(label) } catch (_: Exception) {}
+            if (isChildCompatibleBrokerLabel(label)) {
+              try { RealtimeCloudRelay.wakeKnownChildrenOnBrokerConnected(label) } catch (_: Exception) {}
+            }
           }
 
           // Выгрузка retained-пакетов без удаления активных команд и замков
@@ -2478,7 +2871,7 @@ object DirectP2pSocketEngine {
           }
 
           val lastTcpInboundMs = java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis())
-          lastAnyWanInboundMs = lastTcpInboundMs.get()
+          markWanInboundNow(lastTcpInboundMs.get(), label)
           val pingJob = launch {
             while (isActive && sock.isConnected && !sock.isClosed) {
               val pingDelayMs = computeChildPingIntervalMs(
@@ -2486,8 +2879,8 @@ object DirectP2pSocketEngine {
                 isScreenOff = isChildInLowPowerSleep()
               )
               delay(pingDelayMs)
-              // Если на телефоне ребёнка погас экран и уже жив WSS:443 — мягко закрываем лишний TCP-канал
-              if (currentRole == "CHILD" && isChildInLowPowerSleep() && (publicWssSockets.isNotEmpty() || (vpsEnabled && vpsConnected))) {
+              // Если на ребёнке погас экран и в ЭТОМ ЖЕ семействе уже жив TLS WSS (или VPS) — мягко закрываем лишний TCP-дубль
+              if (currentRole == "CHILD" && isChildInLowPowerSleep() && (hasActiveWssInFamily(family) || (vpsEnabled && vpsConnected))) {
                 try { sock.close() } catch (_: Exception) {}
                 break
               }
@@ -2519,7 +2912,7 @@ object DirectP2pSocketEngine {
               inp.readFully(payloadBytes)
               val rxNow = System.currentTimeMillis()
               lastTcpInboundMs.set(rxNow)
-              lastAnyWanInboundMs = rxNow
+              markWanInboundNow(rxNow, label)
 
               val packetType = (header and 0xF0) shr 4
               if (packetType == 3 && remLen >= 2) {
@@ -2557,7 +2950,7 @@ object DirectP2pSocketEngine {
           activeTcpBrokerLabels.remove(sock)
         }
         try { sock?.close() } catch (_: Exception) {}
-        releaseChildWanLease(leaseId, wakeFailover = true)
+        releaseChildFamilyWanLease(family, leaseId, wakeFailover = true)
         val stillGlobal = globalTcpOuts.isNotEmpty() || publicWssSockets.isNotEmpty() || (vpsEnabled && vpsConnected)
         _status.value = _status.value.copy(
           isGlobalTcpSocketConnected = stillGlobal,
@@ -2591,14 +2984,15 @@ object DirectP2pSocketEngine {
   private suspend fun CoroutineScope.runPublicWssLoop(url: String, brokerIndex: Int = 0) {
     var retryDelayMs = 2_000L
     val label = shortBrokerLabel(url)
+    val family = brokerFamilyOf(label)
     val leaseId = "wss_${brokerIndex}_$label"
-    val priority = 1 + brokerIndex * 2 // EMQX:8084 = 1, HiveMQ:8884 = 3
-    // Ступенчатый старт на ребёнке: primary EMQX:8084 идёт первым (после VPS если настроен), резерв HiveMQ ждёт 3.5 с!
+    // v3.3.37 Pro 14: На ребёнке оба независимых TLS-брокера (EMQX:8084 + HiveMQ:8884) подключаются параллельно
+    // с минимальным сдвигом 1.2с, обеспечивая 100% двойной резерв!
     if (currentRole == "CHILD") {
       val initialStaggerMs = when {
         brokerIndex == 0 && vpsEnabled -> 2_000L
         brokerIndex == 0 -> 0L
-        else -> 3_500L + brokerIndex * 1_500L
+        else -> 1_200L * brokerIndex
       }
       if (initialStaggerMs > 0L) delay(initialStaggerMs)
     }
@@ -2609,11 +3003,11 @@ object DirectP2pSocketEngine {
         awaitNetworkWakeOrDelay(180_000L, observedEpoch = loopEpoch)
         continue
       }
-      // Pro.92 + Pro.10: Строго ОДИН активный WAN-канал на ребёнке, но без 10-минутного сна когда активных сокетов 0!
+      // v3.3.37 Pro 14: По-семейная аренда (EMQX + HiveMQ одновременно, макс. 2 активных канала).
       if (currentRole == "CHILD") {
-        if (!tryAcquireChildWanLease(leaseId, priority)) {
+        if (!tryAcquireChildFamilyWanLease(family, leaseId)) {
           retryDelayMs = 2_000L
-          val standbyWaitMs = if (activeChildWanSocketCount() == 0) 6_000L else if (isChildInLowPowerSleep()) 180_000L else 60_000L
+          val standbyWaitMs = if (activeChildSocketsInFamily(family) == 0) 6_000L else if (isChildInLowPowerSleep()) 180_000L else 60_000L
           awaitNetworkWakeOrDelay(standbyWaitMs, observedEpoch = loopEpoch)
           continue
         }
@@ -2621,7 +3015,7 @@ object DirectP2pSocketEngine {
       val epochBeforeTry = networkEpoch.get()
       val targetNet = if (currentRole == "CHILD" && !allowMobileData) currentWifiNetwork() else currentActiveInternetNetwork()
       if (currentRole == "CHILD" && !allowMobileData && targetNet == null) {
-        releaseChildWanLease(leaseId, wakeFailover = false)
+        releaseChildFamilyWanLease(family, leaseId, wakeFailover = false)
         awaitNetworkWakeOrDelay(10_000L, observedEpoch = loopEpoch)
         continue
       }
@@ -2635,92 +3029,121 @@ object DirectP2pSocketEngine {
 
       val closedSignal = kotlinx.coroutines.CompletableDeferred<Unit>()
       val openedFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+      val connAckFlag = java.util.concurrent.atomic.AtomicBoolean(false)
       var pingJob: kotlinx.coroutines.Job? = null
+      var connAckWatchdog: kotlinx.coroutines.Job? = null
       var createdWs: WebSocket? = null
       val wsAssembler = MqttStreamAssembler()
-      val lastWssInboundMs = java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis())
+      val lastWssInboundMs = java.util.concurrent.atomic.AtomicLong(0L)
+
+      fun activateWssAfterRealConnAck(webSocket: WebSocket) {
+        if (!connAckFlag.compareAndSet(false, true)) return
+        connAckWatchdog?.cancel()
+        retryDelayMs = 2_000L
+        val ackNow = System.currentTimeMillis()
+        lastWssInboundMs.set(ackNow)
+        markWanInboundNow(ackNow, label)
+        publicWssActiveByUrl[url] = webSocket
+        if (!publicWssSockets.contains(webSocket)) {
+          publicWssSockets.add(webSocket)
+        }
+        activeWssBrokerLabels[webSocket] = label
+        if (currentRole == "CHILD") {
+          enforceChildFamilyWanSocket(family = family, keepWs = webSocket)
+        }
+        activeP2pBrokerHost = label
+        _status.value = _status.value.copy(
+          isGlobalTcpSocketConnected = true,
+          activeTransportLabel = computeActiveTransportLabel(globalConnectedOverride = true)
+        )
+        try {
+          webSocket.send(ByteString.of(*buildSubscribePacket(vpsSubscriptionTopics())))
+        } catch (_: Exception) {}
+        announceChildOnlineOnWanConnected("WSS $label")
+        Log.d(TAG, "Connected TLS WSS MQTT relay $label ($url) [CONNACK verified]")
+        com.example.util.DeviceControlDebugger.logEvent(
+          "WSS_КАНАЛ_ПОДКЛЮЧЕН",
+          "Защищённый TLS-канал $label подключён (роль: $currentRole) • Активные каналы: ${getConnectedWanSummary()}",
+          "SUCCESS",
+          "P2P"
+        )
+        if (currentRole != "CHILD") {
+          if (isPcCompatibleBrokerLabel(label)) {
+            try { com.example.data.pc.PcBlockerClient.onWanBrokerConnected(label) } catch (_: Exception) {}
+          }
+          if (isChildCompatibleBrokerLabel(label)) {
+            try { RealtimeCloudRelay.wakeKnownChildrenOnBrokerConnected(label) } catch (_: Exception) {}
+          }
+        }
+        scope.launch {
+          delay(200L)
+          for ((retTopic, retJson) in retainedPacketsOutbox) {
+            try {
+              webSocket.send(ByteString.of(*buildPublishPacket(retTopic, retJson, retain = true)))
+            } catch (_: Exception) {}
+          }
+          if (currentRole == "CHILD") {
+            broadcastImmediateChildOnlinePresence()
+          }
+        }
+        pingJob?.cancel()
+        pingJob = scope.launch {
+          while (isActive && publicWssSockets.contains(webSocket)) {
+            val pingDelayMs = computeChildPingIntervalMs(
+              isChildRole = currentRole == "CHILD",
+              isScreenOff = isChildInLowPowerSleep()
+            )
+            delay(pingDelayMs)
+            // v3.3.37 Pro 14: Не закрываем второй независимый брокер (HiveMQ:8884), он держит 24/7 резерв!
+            // Закрываем только если включился выделенный VPS.
+            if (currentRole == "CHILD" && vpsEnabled && vpsConnected) {
+              try { webSocket.close(1000, "vps_primary_active") } catch (_: Exception) {}
+              break
+            }
+            val pingSentAt = System.currentTimeMillis()
+            try {
+              if (!webSocket.send(ByteString.of(0xC0.toByte(), 0x00.toByte()))) {
+                try { webSocket.cancel() } catch (_: Exception) {}
+                closedSignal.complete(Unit)
+                break
+              }
+            } catch (_: Exception) {
+              try { webSocket.cancel() } catch (_: Exception) {}
+              closedSignal.complete(Unit)
+              break
+            }
+            // v3.3.37 Pro 5: PINGRESP-сторож от «зомби»-WebSocket!
+            // OkHttp send() возвращает true даже на мёртвом TCP после смены Wi-Fi/NAT — проверяем реальный ответ за 12 с!
+            delay(12_000L)
+            if (isMqttSocketZombie(lastWssInboundMs.get(), pingSentAt, System.currentTimeMillis(), timeoutMs = 11_500L)) {
+              Log.w(TAG, "WSS broker $label zombie (no PINGRESP in 12s) — cancelling to release lease & failover!")
+              try { webSocket.cancel() } catch (_: Exception) {}
+              closedSignal.complete(Unit)
+              break
+            }
+          }
+        }
+      }
 
       val listener = object : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
           openedFlag.set(true)
-          retryDelayMs = 2_000L
-          publicWssActiveByUrl[url] = webSocket
-          if (!publicWssSockets.contains(webSocket)) {
-            publicWssSockets.add(webSocket)
-          }
-          activeWssBrokerLabels[webSocket] = label
-          if (currentRole == "CHILD") {
-            enforceSingleChildWanSocket(keepWs = webSocket)
-          }
-          activeP2pBrokerHost = label
-          _status.value = _status.value.copy(
-            isGlobalTcpSocketConnected = true,
-            activeTransportLabel = computeActiveTransportLabel(globalConnectedOverride = true)
-          )
-          Log.d(TAG, "Connected TLS WSS MQTT relay $label ($url)")
-          com.example.util.DeviceControlDebugger.logEvent(
-            "WSS_КАНАЛ_ПОДКЛЮЧЕН",
-            "Защищённый TLS-канал $label подключён (роль: $currentRole) • Активные каналы: ${getConnectedWanSummary()}",
-            "SUCCESS",
-            "P2P"
-          )
+          // v3.3.37 Pro 13: Сначала отправляем только MQTT CONNECT и ждём НАСТОЯЩИЙ CONNACK (0x20),
+          // не подменяем lastAnyWanInboundMs и не шлём SUBSCRIBE/PUBLISH в неподтверждённую сессию!
           try {
             webSocket.send(ByteString.of(*buildMqttConnectPacket(clientId, null, null)))
-            webSocket.send(ByteString.of(*buildSubscribePacket(vpsSubscriptionTopics())))
-          } catch (_: Exception) {}
-          if (currentRole != "CHILD") {
-            if (isPcCompatibleBrokerLabel(label)) {
-              try { com.example.data.pc.PcBlockerClient.onWanBrokerConnected(label) } catch (_: Exception) {}
-            }
-            try { RealtimeCloudRelay.wakeKnownChildrenOnBrokerConnected(label) } catch (_: Exception) {}
+          } catch (_: Exception) {
+            try { webSocket.cancel() } catch (_: Exception) {}
+            closedSignal.complete(Unit)
+            return
           }
-          scope.launch {
-            delay(250L)
-            for ((retTopic, retJson) in retainedPacketsOutbox) {
-              try {
-                webSocket.send(ByteString.of(*buildPublishPacket(retTopic, retJson, retain = true)))
-              } catch (_: Exception) {}
-            }
-            if (currentRole == "CHILD") {
-              broadcastImmediateChildOnlinePresence()
-            }
-          }
-          val openedNow = System.currentTimeMillis()
-          lastWssInboundMs.set(openedNow)
-          lastAnyWanInboundMs = openedNow
-          pingJob?.cancel()
-          pingJob = scope.launch {
-            while (isActive && publicWssSockets.contains(webSocket)) {
-              val pingDelayMs = computeChildPingIntervalMs(
-                isChildRole = currentRole == "CHILD",
-                isScreenOff = isChildInLowPowerSleep()
-              )
-              delay(pingDelayMs)
-              if (currentRole == "CHILD" && brokerIndex > 0 && publicWssSockets.size > 1) {
-                try { webSocket.close(1000, "primary_active") } catch (_: Exception) {}
-                break
-              }
-              val pingSentAt = System.currentTimeMillis()
-              try {
-                if (!webSocket.send(ByteString.of(0xC0.toByte(), 0x00.toByte()))) {
-                  try { webSocket.cancel() } catch (_: Exception) {}
-                  closedSignal.complete(Unit)
-                  break
-                }
-              } catch (_: Exception) {
-                try { webSocket.cancel() } catch (_: Exception) {}
-                closedSignal.complete(Unit)
-                break
-              }
-              // v3.3.37 Pro 5: PINGRESP-сторож от «зомби»-WebSocket!
-              // OkHttp send() возвращает true даже на мёртвом TCP после смены Wi-Fi/NAT — проверяем реальный ответ за 12 с!
-              delay(12_000L)
-              if (isMqttSocketZombie(lastWssInboundMs.get(), pingSentAt, System.currentTimeMillis(), timeoutMs = 11_500L)) {
-                Log.w(TAG, "WSS broker $label zombie (no PINGRESP in 12s) — cancelling to release lease & failover!")
-                try { webSocket.cancel() } catch (_: Exception) {}
-                closedSignal.complete(Unit)
-                break
-              }
+          connAckWatchdog?.cancel()
+          connAckWatchdog = scope.launch {
+            delay(6_000L)
+            if (!connAckFlag.get() && !closedSignal.isCompleted) {
+              Log.w(TAG, "WSS broker $label did not return MQTT CONNACK in 6s — cancelling for failover")
+              try { webSocket.cancel() } catch (_: Exception) {}
+              closedSignal.complete(Unit)
             }
           }
         }
@@ -2728,8 +3151,13 @@ object DirectP2pSocketEngine {
         override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
           val rxNow = System.currentTimeMillis()
           lastWssInboundMs.set(rxNow)
-          lastAnyWanInboundMs = rxNow
-          handlePublicWssMqttPacket(bytes.toByteArray(), wsAssembler, sourceBrokerLabel = label)
+          markWanInboundNow(rxNow, label)
+          handlePublicWssMqttPacket(
+            bytes = bytes.toByteArray(),
+            assembler = wsAssembler,
+            sourceBrokerLabel = label,
+            onConnAck = { activateWssAfterRealConnAck(webSocket) }
+          )
         }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -2739,6 +3167,7 @@ object DirectP2pSocketEngine {
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
           wsAssembler.reset()
+          connAckWatchdog?.cancel()
           pingJob?.cancel()
           publicWssSockets.remove(webSocket)
           activeWssBrokerLabels.remove(webSocket)
@@ -2753,6 +3182,7 @@ object DirectP2pSocketEngine {
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
           wsAssembler.reset()
+          connAckWatchdog?.cancel()
           pingJob?.cancel()
           publicWssSockets.remove(webSocket)
           activeWssBrokerLabels.remove(webSocket)
@@ -2781,6 +3211,7 @@ object DirectP2pSocketEngine {
       } catch (_: Exception) {
       } finally {
         openWatchdog.cancel()
+        connAckWatchdog?.cancel()
         pingJob?.cancel()
         createdWs?.let { ws ->
           publicWssSockets.remove(ws)
@@ -2788,7 +3219,7 @@ object DirectP2pSocketEngine {
           publicWssActiveByUrl.remove(url, ws)
           try { ws.cancel() } catch (_: Exception) {}
         }
-        releaseChildWanLease(leaseId, wakeFailover = true)
+        releaseChildFamilyWanLease(family, leaseId, wakeFailover = true)
       }
 
       if (networkEpoch.get() != epochBeforeTry) {
@@ -2869,10 +3300,16 @@ object DirectP2pSocketEngine {
     }
   }
 
+  internal fun isMqttConnAckAccepted(headerByte: Int, payloadBytes: ByteArray): Boolean {
+    val packetType = (headerByte and 0xF0) shr 4
+    return packetType == 2 && payloadBytes.size >= 2 && (payloadBytes[1].toInt() and 0xFF) == 0
+  }
+
   private fun handlePublicWssMqttPacket(
     bytes: ByteArray,
     assembler: MqttStreamAssembler? = null,
-    sourceBrokerLabel: String = ""
+    sourceBrokerLabel: String = "",
+    onConnAck: (() -> Unit)? = null
   ) {
     try {
       if (bytes.isEmpty()) return
@@ -2880,6 +3317,10 @@ object DirectP2pSocketEngine {
       for ((header, payloadBytes) in packets) {
         val remLen = payloadBytes.size
         val packetType = (header and 0xF0) shr 4
+        if (isMqttConnAckAccepted(header, payloadBytes)) {
+          onConnAck?.invoke()
+          continue
+        }
         if (packetType == 3 && remLen >= 2) {
           val topicLen = ((payloadBytes[0].toInt() and 0xFF) shl 8) or (payloadBytes[1].toInt() and 0xFF)
           if (remLen >= 2 + topicLen) {
@@ -2937,8 +3378,8 @@ object DirectP2pSocketEngine {
     writeUtf8String(body, "MQTT")
     body.write(4) // Protocol level 4 (MQTT 3.1.1)
     body.write(0x02) // Clean session
-    body.write(0x01)
-    body.write(0x2C) // Keepalive 300s (0x012C — безопасно для ультра-экономных 180-секундных пингов в Doze!)
+    body.write((MQTT_KEEPALIVE_SECONDS shr 8) and 0xFF)
+    body.write(MQTT_KEEPALIVE_SECONDS and 0xFF) // Keepalive 240s (брокер ждёт 360с, Doze-будильник бьёт каждые 90с!)
     writeUtf8String(body, clientId)
     val bodyBytes = body.toByteArray()
 
@@ -2960,8 +3401,8 @@ object DirectP2pSocketEngine {
     if (!username.isNullOrEmpty()) flags = flags or 0x80
     if (!password.isNullOrEmpty()) flags = flags or 0x40
     body.write(flags)
-    body.write(0x01)
-    body.write(0x2C) // Keepalive 300s
+    body.write((MQTT_KEEPALIVE_SECONDS shr 8) and 0xFF)
+    body.write(MQTT_KEEPALIVE_SECONDS and 0xFF) // Keepalive 240s
     writeUtf8String(body, clientId)
     if (!username.isNullOrEmpty()) writeUtf8String(body, username)
     if (!password.isNullOrEmpty()) writeUtf8String(body, password)
@@ -3150,6 +3591,7 @@ object DirectP2pSocketEngine {
     val cleanCode = normalizePairingCode(pairingCode)
     return buildList {
       add("$TOPIC_CMD/$cid")
+      add("$TOPIC_CMD/update_$cid")
       add("$TOPIC_LOCK/$cid")
       add("$TOPIC_STATE/$cid")
       add("$TOPIC_STATE/pair_req")
@@ -3161,12 +3603,37 @@ object DirectP2pSocketEngine {
       add("$TOPIC_DATA/rules")
       if (cleanCode.length >= 6) {
         add("$TOPIC_CMD/code_$cleanCode")
+        add("$TOPIC_CMD/update_code_$cleanCode")
         add("$TOPIC_LOCK/code_$cleanCode")
         add("$TOPIC_STATE/code_$cleanCode")
         add("$TOPIC_DATA/policy_code_$cleanCode")
         add("$TOPIC_DATA/chat_code_$cleanCode")
       }
     }
+  }
+
+  internal fun shouldTriggerRetainedBrokerUpdate(
+    installedVersion: String,
+    targetVersion: String,
+    expiresAtMs: Long,
+    lastTriggeredVersion: String,
+    lastTriggeredAtMs: Long,
+    nowMs: Long = System.currentTimeMillis(),
+    minRetryIntervalMs: Long = 20L * 60L * 1000L
+  ): Boolean {
+    val cleanTarget = targetVersion.trim()
+    if (cleanTarget.isBlank()) return false
+    if (expiresAtMs > 0L && nowMs > expiresAtMs) return false
+    if (com.example.util.ApkUpdateInstaller.compareVersions(installedVersion, cleanTarget) >= 0) {
+      return false
+    }
+    if (lastTriggeredVersion.trim().equals(cleanTarget, ignoreCase = true) &&
+      lastTriggeredAtMs > 0L &&
+      (nowMs - lastTriggeredAtMs) in 0L until minRetryIntervalMs
+    ) {
+      return false
+    }
+    return true
   }
 
   private fun resubscribeChildExactTopics() {
@@ -3217,14 +3684,15 @@ object DirectP2pSocketEngine {
     vpsConnecting = false
     val firstActivation = !vpsConnected
     vpsConnected = true
-    markWanInboundNow()
+    markWanInboundNow(brokerLabel = "VPS")
     if (currentRole == "CHILD") {
-      enforceSingleChildWanSocket(keepVps = true)
+      enforceChildFamilyWanSocket(keepVps = true)
     }
     _status.value = _status.value.copy(
       isGlobalTcpSocketConnected = true,
       activeTransportLabel = computeActiveTransportLabel()
     )
+    announceChildOnlineOnWanConnected("VPS_WS")
     if (firstActivation) {
       com.example.util.DeviceControlDebugger.logEvent(
         "VPS_ПОДКЛЮЧЕН",
@@ -3375,10 +3843,12 @@ object DirectP2pSocketEngine {
       connectedOk = true
       vpsConnecting = false
       vpsConnected = true
+      markWanInboundNow()
       _status.value = _status.value.copy(
         isGlobalTcpSocketConnected = true,
         activeTransportLabel = computeActiveTransportLabel()
       )
+      announceChildOnlineOnWanConnected("VPS_TCP")
       com.example.util.DeviceControlDebugger.logEvent(
         "VPS_ПОДКЛЮЧЕН",
         "Приоритетный канал VPS (TCP $host:$port) успешно подключён • Активный канал: ${computeActiveTransportLabel()}",
@@ -3735,7 +4205,9 @@ object DirectP2pSocketEngine {
         }
       }
     }
-    return true
+    // Pro 15: Не возвращаем ложный true на мёртвом/зомби TCP-сокете — считаем доставку подтверждённой
+    // только если реально ушло по LAN/VPS/WSS или есть живой подтверждённый WAN-брокер!
+    return sent || vpsSent || wssSent || hasHealthyLiveWan(maxSilentMs = 95_000L)
   }
 
   /**
@@ -4052,7 +4524,7 @@ object DirectP2pSocketEngine {
               applyImmediateLockOrUnlockIfChild(localBound, locked)
             }
           }
-          type == "CMD" || topic.startsWith(TOPIC_CMD) || topic.endsWith("/cmd") || msg.has("command") -> {
+          type != "APP_UPDATE_PENDING" && (type == "CMD" || topic.startsWith(TOPIC_CMD) || topic.endsWith("/cmd") || msg.has("command")) -> {
             // Телефон РОДИТЕЛЯ сам отправляет команды в TOPIC_CMD и не должен принимать/логировать свои же эхо-пакеты!
             if (currentRole != "CHILD") return@launch
             val rawCid = msg.optLong("childId", topic.substringAfterLast("/").toLongOrNull() ?: 0L)
@@ -4245,6 +4717,55 @@ object DirectP2pSocketEngine {
               _incomingCommandsFlow.tryEmit(Triple(cid, cmd, payload))
             }
           }
+          type == "APP_UPDATE_PENDING" -> {
+            if (currentRole == "CHILD") {
+              val ctx = appContext
+              val targetVer = msg.optString("targetVersion", "").trim()
+              val targetUrl = msg.optString("downloadUrl", "").trim()
+              val expiresAtMs = msg.optLong("expiresAtMs", 0L)
+              val targetCode = normalizePairingCode(msg.optString("pairingCode", ""))
+              val myCode = normalizePairingCode(thisDeviceBoundPairingCode)
+              val codeOk = myCode.length < 6 || targetCode.length < 6 || myCode == targetCode
+              if (ctx != null && codeOk && targetUrl.isNotBlank()) {
+                val installedVer = com.example.util.AppVersionInfo.installedApkVersion(ctx)
+                val (lastTrigVer, lastTrigTs) = com.example.util.BootPrefs.getLastRetainedUpdateTriggered(ctx)
+                val targetCid = thisDeviceBoundChildId.takeIf { it > 0L }
+                  ?: msg.optLong("childId", 1L).takeIf { it > 0L }
+                  ?: 1L
+                if (targetVer.isNotBlank() &&
+                  com.example.util.ApkUpdateInstaller.compareVersions(installedVer, targetVer) >= 0
+                ) {
+                  // Ребёнок уже обновился до целевой версии — очищаем retained-топик на брокере
+                  clearRetainedTopic("$TOPIC_CMD/update_$targetCid")
+                  if (myCode.length >= 6) {
+                    clearRetainedTopic("$TOPIC_CMD/update_code_$myCode")
+                  }
+                } else if (shouldTriggerRetainedBrokerUpdate(
+                    installedVersion = installedVer,
+                    targetVersion = targetVer,
+                    expiresAtMs = expiresAtMs,
+                    lastTriggeredVersion = lastTrigVer,
+                    lastTriggeredAtMs = lastTrigTs,
+                    nowMs = now
+                  )) {
+                  com.example.util.BootPrefs.recordLastRetainedUpdateTriggered(ctx, targetVer, now)
+                  com.example.util.DeviceControlDebugger.logEvent(
+                    "OTA_АВТОПОДХВАТ",
+                    "Обнаружено отложенное обновление v$targetVer на брокере — автозагрузка запущена",
+                    "SUCCESS",
+                    "CHILD"
+                  )
+                  com.example.util.ApkUpdateInstaller.downloadAndInstallLatestApk(
+                    context = ctx,
+                    customUrl = targetUrl,
+                    isSilentChildUpdate = true,
+                    targetChildId = targetCid,
+                    targetVersionOverride = targetVer
+                  )
+                }
+              }
+            }
+          }
           type in listOf("CHILD_STATE", "CHILD_PATCH", "CHILD_PONG", "CHILD_OFFLINE", "CHILD_DELETE", "PAIR_LOOKUP_REQ") || topic.startsWith(TOPIC_STATE) -> {
             if (type == "PAIR_LOOKUP_REQ") {
               val reqIp = msg.optString("requesterIp", "")
@@ -4265,7 +4786,7 @@ object DirectP2pSocketEngine {
           type == "PC_SCREEN" || topic.contains("/pc_screen") -> {
             com.example.data.pc.PcBlockerClient.ingestP2pScreenJson(msg, sourceBrokerLabel)
           }
-          type == "PC_CHAT" || topic.contains("/pc_chat") -> {
+          type == "PC_CHAT" || type == "PC_CHAT_CLEAR" || topic.contains("/pc_chat") -> {
             com.example.data.pc.PcBlockerClient.ingestP2pChatJson(msg)
           }
           type == "POWER_STATS" -> {
@@ -4274,7 +4795,7 @@ object DirectP2pSocketEngine {
           type == "OFFLINE_HISTORY_BUNDLE" -> {
             _incomingOfflineBundlesFlow.tryEmit(msg)
           }
-          topic.startsWith(TOPIC_DATA) || type in listOf("LOC_HISTORY", "APPS_LIST", "APP_PATCH", "PARENT_POLICY_SYNC", "CHAT", "CHAT_READ", "CHAT_TYPING", "ALERT", "CHILD_DEBUG_LOGS", "RULES_LIST") -> {
+          topic.startsWith(TOPIC_DATA) || type in listOf("LOC_HISTORY", "APPS_LIST", "APP_PATCH", "PARENT_POLICY_SYNC", "CHAT", "CHAT_READ", "CHAT_TYPING", "CHAT_CLEAR", "ALERT", "CHILD_DEBUG_LOGS", "RULES_LIST") -> {
             RealtimeCloudRelay.ingestImmediateDataJson(msg)
             handleImmediateIncomingSosOrChatOnParent(msg, now)
           }

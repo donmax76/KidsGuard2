@@ -708,4 +708,302 @@ class NetworkAndPcFix3337Test {
       )
     )
   }
+
+  @Test
+  fun apkSignatureCompatibilityGuardRejectsMismatchedCerts() {
+    val prodCert = "95577acb8990b520a115309a55d4f7d9064aa45438f1d38ae44c98367df42948"
+    val staleCert = "c397d704b6efe98ea7375f99b885239e6a8ef7c819781ff7a7f4ee757e5c4704"
+    assertTrue(ApkUpdateInstaller.isApkSignatureCompatible(setOf(prodCert), setOf(prodCert)))
+    assertFalse(ApkUpdateInstaller.isApkSignatureCompatible(setOf(prodCert), setOf(staleCert)))
+    assertTrue(ApkUpdateInstaller.isApkSignatureCompatible(emptySet(), setOf(prodCert)))
+  }
+
+  @Test
+  fun autoOnlineOnConnectAndSafeBackgroundRecoveryGuards() {
+    val now = 1_797_100_000_000L
+    // Первый CONNACK ребёнка сразу публикует CHILD_PONG; повтор через 2с подавляется, через 6с снова разрешён
+    assertTrue(DirectP2pSocketEngine.shouldAutoAnnounceChildOnlineOnConnect("CHILD", 1L, 0L, now))
+    assertFalse(DirectP2pSocketEngine.shouldAutoAnnounceChildOnlineOnConnect("CHILD", 1L, now - 2_000L, now))
+    assertTrue(DirectP2pSocketEngine.shouldAutoAnnounceChildOnlineOnConnect("CHILD", 1L, now - 6_000L, now))
+    assertFalse(DirectP2pSocketEngine.shouldAutoAnnounceChildOnlineOnConnect("PARENT", 1L, 0L, now))
+
+    // После MY_PACKAGE_REPLACED / перезагрузки нельзя запрашивать MediaProjection FGS без токена
+    assertFalse(com.example.receiver.BootCompletedReceiver.shouldEnableProjectionOnBackgroundRecovery())
+  }
+
+  @Test
+  fun chatClearEpochGuardsAndAuthoritativeEmptyMerge() {
+    val clearedAt = 1_797_200_000_000L
+    val oldMsg = com.example.data.pc.PcChatMessage(
+      id = "pc_old",
+      sender = "PC",
+      user = "ChildPC",
+      text = "Старое сообщение",
+      timestampMs = clearedAt - 5_000L
+    )
+    val freshMsg = com.example.data.pc.PcChatMessage(
+      id = "pc_new",
+      sender = "PC",
+      user = "ChildPC",
+      text = "Новый ответ",
+      timestampMs = clearedAt + 2_000L
+    )
+    // Авторитетный пустой список от ПК после очистки стирает старые сообщения
+    val afterClear = PcBlockerClient.mergePcChatLists(
+      existing = listOf(oldMsg),
+      incoming = emptyList(),
+      clearedAtMs = clearedAt,
+      incomingAuthoritativeEmpty = true
+    )
+    assertTrue(afterClear.isEmpty())
+
+    // Старый снимок состояния с сообщением до clearedAt не воскрешает историю, а свежее сообщение проходит
+    val afterFresh = PcBlockerClient.mergePcChatLists(
+      existing = listOf(oldMsg),
+      incoming = listOf(oldMsg, freshMsg),
+      clearedAtMs = clearedAt,
+      incomingAuthoritativeEmpty = false
+    )
+    assertEquals(1, afterFresh.size)
+    assertEquals("pc_new", afterFresh.first().id)
+
+    // RealtimeCloudRelay фиксирует метку очистки и отфильтровывает кэш
+    RealtimeCloudRelay.recordChatClearedLocally(77L, clearedAt)
+    assertEquals(clearedAt, RealtimeCloudRelay.getChatClearedAt(77L))
+  }
+
+  @Test
+  fun pro13PostUpdateAutoOnlineConnAckAndWifiKeepaliveGuards() {
+    // 1. WSS MQTT CONNACK handshake строго проверяет заголовок 0x20 и код возврата 0x00
+    assertTrue(DirectP2pSocketEngine.isMqttConnAckAccepted(0x20, byteArrayOf(0x00, 0x00)))
+    assertFalse(DirectP2pSocketEngine.isMqttConnAckAccepted(0x20, byteArrayOf(0x00, 0x05)))
+    assertFalse(DirectP2pSocketEngine.isMqttConnAckAccepted(0x30, byteArrayOf(0x00, 0x00)))
+    assertFalse(DirectP2pSocketEngine.isMqttConnAckAccepted(0x20, byteArrayOf(0x00)))
+
+    // 2. Application.onCreate() не вызывает startForegroundService напрямую (Android 12-16 / MIUI safe)
+    assertFalse(KidsGuardApplication.shouldStartForegroundServiceFromApplicationOnCreate())
+
+    // 3. BootCompletedReceiver.goAsync() строго укладывается в безопасный предел (< 10 с BroadcastQueue ANR)
+    assertTrue(com.example.receiver.BootCompletedReceiver.MAX_RECEIVER_GO_ASYNC_MS in 1_000L..6_000L)
+
+    // 4. Home Wi-Fi NAT keepalive (55 с во сне, 40 с при экране, 95 с порог тишины WAN)
+    assertEquals(55_000L, DirectP2pSocketEngine.computeChildPingIntervalMs(isChildRole = true, isScreenOff = true))
+    assertEquals(40_000L, DirectP2pSocketEngine.computeChildPingIntervalMs(isChildRole = true, isScreenOff = false))
+    val now = 1_797_300_000_000L
+    assertTrue(DirectP2pSocketEngine.isWanConnectionHealthy(true, now - 80_000L, now))
+    assertFalse(DirectP2pSocketEngine.isWanConnectionHealthy(true, now - 100_000L, now))
+
+    // 5. Подписки ребёнка содержат топики отложенных обновлений update_<cid> и update_code_<code>
+    val childTopics = DirectP2pSocketEngine.buildChildSubscriptionTopics(2L, "122-394")
+    assertTrue(childTopics.contains("${DirectP2pSocketEngine.TOPIC_CMD}/update_2"))
+    assertTrue(childTopics.contains("${DirectP2pSocketEngine.TOPIC_CMD}/update_code_122394"))
+  }
+
+  @Test
+  fun pro13MiuiAutostartDetectorQuietLogsAndTwoLayerDeferredOta() {
+    // 1. Детектор заблокированного MIUI автозапуска после обновления APK
+    assertTrue(
+      com.example.util.BootPrefs.detectBlockedBackgroundUpdateStart(
+        previousSeenVersionCode = 10212,
+        currentVersionCode = 10213,
+        lastBackgroundStartVersionCode = 10212
+      )
+    )
+    assertFalse(
+      com.example.util.BootPrefs.detectBlockedBackgroundUpdateStart(
+        previousSeenVersionCode = 10212,
+        currentVersionCode = 10213,
+        lastBackgroundStartVersionCode = 10213
+      )
+    )
+    assertFalse(
+      com.example.util.BootPrefs.detectBlockedBackgroundUpdateStart(
+        previousSeenVersionCode = 0,
+        currentVersionCode = 10213,
+        lastBackgroundStartVersionCode = 0
+      )
+    )
+
+    // 2. Подавление шума в логах от рутинных retained-повторов (live=false)
+    assertFalse(RealtimeCloudRelay.shouldLogStaleTelemetryDrop(isLiveRealtime = false))
+    assertTrue(RealtimeCloudRelay.shouldLogStaleTelemetryDrop(isLiveRealtime = true))
+
+    // 3. Троттлинг повторной автодоставки отложенного обновления (2 мин)
+    val now = 1_797_300_000_000L
+    assertTrue(RealtimeCloudRelay.shouldRedispatchPendingUpdate(0L, now))
+    assertFalse(RealtimeCloudRelay.shouldRedispatchPendingUpdate(now - 30_000L, now))
+    assertTrue(RealtimeCloudRelay.shouldRedispatchPendingUpdate(now - 125_000L, now))
+
+    // 4. Слой 2: Retained APP_UPDATE_PENDING на брокере подхватывается только для более новой, неистёкшей версии
+    assertTrue(
+      DirectP2pSocketEngine.shouldTriggerRetainedBrokerUpdate(
+        installedVersion = "3.3.37 Pro 12",
+        targetVersion = "3.3.37 Pro 13",
+        expiresAtMs = now + 3600_000L,
+        lastTriggeredVersion = "",
+        lastTriggeredAtMs = 0L,
+        nowMs = now
+      )
+    )
+    // Уже установленная или более новая версия игнорируется
+    assertFalse(
+      DirectP2pSocketEngine.shouldTriggerRetainedBrokerUpdate(
+        installedVersion = "3.3.37 Pro 13",
+        targetVersion = "3.3.37 Pro 13",
+        expiresAtMs = now + 3600_000L,
+        lastTriggeredVersion = "",
+        lastTriggeredAtMs = 0L,
+        nowMs = now
+      )
+    )
+    // Истёкший TTL (старше 48ч) игнорируется
+    assertFalse(
+      DirectP2pSocketEngine.shouldTriggerRetainedBrokerUpdate(
+        installedVersion = "3.3.37 Pro 12",
+        targetVersion = "3.3.37 Pro 13",
+        expiresAtMs = now - 1_000L,
+        lastTriggeredVersion = "",
+        lastTriggeredAtMs = 0L,
+        nowMs = now
+      )
+    )
+    // Защита от повторного запуска в течение 20 минут для той же версии
+    assertFalse(
+      DirectP2pSocketEngine.shouldTriggerRetainedBrokerUpdate(
+        installedVersion = "3.3.37 Pro 12",
+        targetVersion = "3.3.37 Pro 13",
+        expiresAtMs = now + 3600_000L,
+        lastTriggeredVersion = "3.3.37 Pro 13",
+        lastTriggeredAtMs = now - 5L * 60_000L,
+        nowMs = now
+      )
+    )
+  }
+
+  @Test
+  fun pro14DozePulseDualBrokerAndParentMosquittoIsolationGuards() {
+    val now = 1_797_400_000_000L
+
+    // 1. MQTT KeepAlive = 240с (брокер ждёт 360с), TCP read timeout = 280с, Doze-пульс = 90с (4x запас!)
+    assertEquals(240, DirectP2pSocketEngine.MQTT_KEEPALIVE_SECONDS)
+    assertEquals(280_000, DirectP2pSocketEngine.TCP_READ_TIMEOUT_MS)
+    assertEquals(90_000L, com.example.receiver.KidsGuardWatchdogReceiver.INTERVAL_SCREEN_OFF_MS)
+    assertEquals(90_000L, com.example.receiver.KidsGuardWatchdogReceiver.INTERVAL_SCREEN_ON_MS)
+
+    // 2. По-семейная аренда на ребёнке: EMQX + HiveMQ разрешены одновременно (макс. 2 канала), Mosquitto запрещён,
+    // а внутри одного семейства второй дублирующий сокет не допускается.
+    assertTrue(
+      DirectP2pSocketEngine.shouldAllowChildFamilyWanConnect(
+        isChildRole = true,
+        brokerFamily = "EMQX",
+        activeSocketsInFamily = 0,
+        currentFamilyLeaseOwner = null,
+        myLeaseId = "wss_0_EMQX:8084",
+        vpsEnabledAndConnected = false
+      )
+    )
+    assertTrue(
+      DirectP2pSocketEngine.shouldAllowChildFamilyWanConnect(
+        isChildRole = true,
+        brokerFamily = "HIVEMQ",
+        activeSocketsInFamily = 0,
+        currentFamilyLeaseOwner = null,
+        myLeaseId = "wss_1_HiveMQ:8884",
+        vpsEnabledAndConnected = false
+      )
+    )
+    assertFalse(
+      DirectP2pSocketEngine.shouldAllowChildFamilyWanConnect(
+        isChildRole = true,
+        brokerFamily = "EMQX",
+        activeSocketsInFamily = 1,
+        currentFamilyLeaseOwner = null,
+        myLeaseId = "tcp_0_broker.emqx.io",
+        vpsEnabledAndConnected = false
+      )
+    )
+    assertFalse(
+      DirectP2pSocketEngine.shouldAllowChildFamilyWanConnect(
+        isChildRole = true,
+        brokerFamily = "MOSQUITTO",
+        activeSocketsInFamily = 0,
+        currentFamilyLeaseOwner = null,
+        myLeaseId = "tcp_2_test.mosquitto.org",
+        vpsEnabledAndConnected = false
+      )
+    )
+
+    // 3. На стороне Родителя живой Mosquitto:1883 НИКОГДА не маскирует мёртвые EMQX/HiveMQ!
+    assertFalse(
+      DirectP2pSocketEngine.isAnyChildCompatibleBrokerHealthy(
+        connectedLabels = listOf("Mosquitto:1883", "EMQX:8084", "HiveMQ:8884"),
+        lastInboundByLabel = mapOf(
+          "Mosquitto:1883" to (now - 1_000L),
+          "EMQX:8084" to (now - 300_000L),
+          "HiveMQ:8884" to (now - 300_000L)
+        ),
+        nowMs = now,
+        maxSilentMs = 95_000L
+      )
+    )
+    assertTrue(
+      DirectP2pSocketEngine.isAnyChildCompatibleBrokerHealthy(
+        connectedLabels = listOf("Mosquitto:1883", "EMQX:8084", "HiveMQ:8884"),
+        lastInboundByLabel = mapOf(
+          "Mosquitto:1883" to (now - 1_000L),
+          "EMQX:8084" to (now - 300_000L),
+          "HiveMQ:8884" to (now - 10_000L)
+        ),
+        nowMs = now,
+        maxSilentMs = 95_000L
+      )
+    )
+
+    // 4. Индивидуальный поиск «зомби-сокетов»: находит молчащий EMQX:8084 даже если HiveMQ:8884 и Mosquitto ответили!
+    val pingSentAt = now - 2_000L
+    val silent = DirectP2pSocketEngine.findSilentChildCompatibleBrokers(
+      connectedLabels = listOf("Mosquitto:1883", "EMQX:8084", "HiveMQ:8884"),
+      lastInboundByLabel = mapOf(
+        "Mosquitto:1883" to (now - 100L),
+        "EMQX:8084" to (pingSentAt - 45_000L),
+        "HiveMQ:8884" to (now - 500L)
+      ),
+      pingSentAtMs = pingSentAt
+    )
+    assertEquals(listOf("EMQX:8084"), silent)
+
+    // 5. wakeKnownChildrenOnBrokerConnected игнорирует Mosquitto и пропускает EMQX + HiveMQ независимо друг от друга!
+    assertFalse(
+      RealtimeCloudRelay.shouldWakeChildrenForConnectedBroker(
+        isChildRole = false,
+        brokerLabel = "Mosquitto:1883",
+        lastWakeForBrokerMs = 0L,
+        nowMs = now
+      )
+    )
+    assertTrue(
+      RealtimeCloudRelay.shouldWakeChildrenForConnectedBroker(
+        isChildRole = false,
+        brokerLabel = "EMQX:8084",
+        lastWakeForBrokerMs = 0L,
+        nowMs = now
+      )
+    )
+    assertTrue(
+      RealtimeCloudRelay.shouldWakeChildrenForConnectedBroker(
+        isChildRole = false,
+        brokerLabel = "HiveMQ:8884",
+        lastWakeForBrokerMs = 0L,
+        nowMs = now
+      )
+    )
+    assertFalse(
+      RealtimeCloudRelay.shouldWakeChildrenForConnectedBroker(
+        isChildRole = false,
+        brokerLabel = "EMQX:8084",
+        lastWakeForBrokerMs = now - 1_000L,
+        nowMs = now
+      )
+    )
+  }
 }

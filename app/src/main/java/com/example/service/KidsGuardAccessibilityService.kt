@@ -735,10 +735,10 @@ class KidsGuardAccessibilityService : AccessibilityService() {
         }
         Intent.ACTION_SCREEN_ON,
         Intent.ACTION_USER_PRESENT -> {
-          // Pro.94: 0 фоновых снимков при пробуждении экрана
+          // Pro 15: 0 фоновых снимков и 0 лишних всплывающих окон на телефоне ребёнка при разблокировке
           acquireShortWakeLockAndPulse(reason = "SCREEN_ON", captureScreenAfter = false)
           if (intent.action == Intent.ACTION_USER_PRESENT) {
-            com.example.util.ChildUpdatePromptOverlay.showIfPendingOnUnlock(applicationContext)
+            com.example.util.ChildUpdatePromptOverlay.clearPendingReadyUpdate(applicationContext)
           }
         }
         Intent.ACTION_POWER_CONNECTED,
@@ -786,16 +786,35 @@ class KidsGuardAccessibilityService : AccessibilityService() {
         activeChildId = cid
 
         com.example.data.cloud.DirectP2pSocketEngine.appContext = applicationContext
+        com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(bootCfg.allowMobileData)
         com.example.data.cloud.DirectP2pSocketEngine.startEngine("CHILD", cid)
-        com.example.data.cloud.DirectP2pSocketEngine.ensureConnectedAndWake()
+        if (!com.example.service.KidsGuardBackgroundService.isRunning) {
+          try {
+            com.example.service.KidsGuardBackgroundService.start(applicationContext, cid, enableProjectionFgs = false)
+          } catch (_: Exception) {}
+        }
+
+        if (com.example.data.cloud.DirectP2pSocketEngine.isChildNetworkAllowedNow()) {
+          if (!com.example.data.cloud.DirectP2pSocketEngine.hasHealthyLiveWan(maxSilentMs = 180_000L)) {
+            com.example.data.cloud.DirectP2pSocketEngine.probeOrReconnectWanForWake(
+              maxProbeWaitMs = 3_500L,
+              maxReconnectWaitMs = 8_000L
+            )
+          }
+          val batt = com.example.util.DeviceBatteryUtil.getAccurateBatteryPercentage(applicationContext)
+          if (batt in 1..100) {
+            dao.updateChildBattery(cid, batt)
+            CloudSyncManager(applicationContext).upsertBatteryLevel(cid, batt)
+          }
+          com.example.data.cloud.RealtimeCloudRelay.publishChildPong(cid)
+        } else {
+          com.example.service.KidsGuardBootJobService.scheduleWaitForNetworkReturn(
+            applicationContext,
+            wifiOnly = !bootCfg.allowMobileData
+          )
+        }
 
         val batt = com.example.util.DeviceBatteryUtil.getAccurateBatteryPercentage(applicationContext)
-        if (batt in 1..100) {
-          dao.updateChildBattery(cid, batt)
-          CloudSyncManager(applicationContext).upsertBatteryLevel(cid, batt)
-        }
-        com.example.data.cloud.RealtimeCloudRelay.publishChildPong(cid)
-
         val isInteractive = DeviceUsageTracker.isInteractive(applicationContext)
         if (!isInteractive) {
           val isCharging = com.example.util.AppEnergyMeter.isCharging(applicationContext)
@@ -860,16 +879,71 @@ class KidsGuardAccessibilityService : AccessibilityService() {
           enforceTotalLockFromService(com.example.util.BootPrefs.getDeviceLockReason(applicationContext))
         }
       }
-      if (!com.example.location.LiveLocationTracker.isEmulator() && isDeviceStorageUnlocked()) {
+      if (!com.example.location.LiveLocationTracker.isEmulator()) {
         try {
+          com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(bootCfg.allowMobileData)
+          if (bootCfg.pairingCode.length >= 6) {
+            com.example.data.cloud.DirectP2pSocketEngine.updateBoundPairingCode(bootCfg.pairingCode)
+          }
           com.example.data.cloud.DirectP2pSocketEngine.startEngine("CHILD", activeChildId)
-          KidsGuardDnsFilterVpnService.startOrSyncIfPrepared(applicationContext)
+          com.example.receiver.KidsGuardWatchdogReceiver.scheduleWatchdog(applicationContext)
+          KidsGuardBootJobService.scheduleAll(applicationContext)
+          if (!KidsGuardBackgroundService.isRunning) {
+            startBackgroundServiceFromAccessibility(activeChildId)
+          }
+          if (isDeviceStorageUnlocked()) {
+            KidsGuardDnsFilterVpnService.startOrSyncIfPrepared(applicationContext)
+          }
+          // Сразу проверяем реальную проходимость канала и отправляем CHILD_PONG (не дожидаясь открытия окна KidsGuard!)
+          val startCid = activeChildId
+          serviceScope.launch(Dispatchers.IO) {
+            try {
+              if (com.example.data.cloud.DirectP2pSocketEngine.isChildNetworkAllowedNow()) {
+                val ok = com.example.data.cloud.DirectP2pSocketEngine.probeOrReconnectWanForWake(
+                  forceResetFirst = false,
+                  maxProbeWaitMs = 3_500L,
+                  maxReconnectWaitMs = 9_000L
+                )
+                if (ok) {
+                  com.example.data.cloud.RealtimeCloudRelay.publishChildPong(startCid)
+                }
+              } else {
+                KidsGuardBootJobService.scheduleWaitForNetworkReturn(
+                  applicationContext,
+                  wifiOnly = !bootCfg.allowMobileData
+                )
+              }
+            } catch (_: Exception) {}
+          }
         } catch (_: Exception) {}
       }
     }
     registerScreenAndPowerWakeReceiver()
     observeSecurityAndCloud()
     startMinuteUsageTicking()
+  }
+
+  /**
+   * На Android 12–16 активная AccessibilityService имеет системное исключение для запуска
+   * Foreground-службы из фона (в отличие от BroadcastReceiver, который может получить
+   * ForegroundServiceStartNotAllowedException после обновления APK или при энергосбережении).
+   */
+  fun startBackgroundServiceFromAccessibility(childId: Long): Boolean {
+    return try {
+      val intent = Intent(this, KidsGuardBackgroundService::class.java).apply {
+        putExtra("CHILD_ID", childId)
+        putExtra("ENABLE_PROJECTION_FGS", false)
+      }
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        startForegroundService(intent)
+      } else {
+        startService(intent)
+      }
+      true
+    } catch (e: Exception) {
+      Log.w(TAG, "startBackgroundServiceFromAccessibility failed: ${e.message}")
+      false
+    }
   }
 
   private fun rebuildBlockedLabelsIndex() {
@@ -1102,7 +1176,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
   fun prepareForSilentUpdate() {
     serviceScope.launch(Dispatchers.Main) {
       hideLockOverlay()
-      startOtaAutoClickWatcher(15_000L)
+      startOtaAutoClickWatcher(25_000L)
     }
   }
 
@@ -1110,7 +1184,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
    * Запускает системное окно подтверждения установки PackageInstaller напрямую из привилегированного
    * контекста активной AccessibilityService (в обход ограничения Android 10–15 Background Activity Launch,
    * которое блокирует запуск Activity из BroadcastReceiver при закрытом приложении KidsGuard)
-   * и включает 15-секундный активный автокликер кнопки «Обновить» / «Установить».
+   * и включает 25-секундный активный автокликер кнопки «Обновить» / «Установить».
    */
   fun launchInstallerIntentFromAccessibility(installIntent: Intent): Boolean {
     return try {
@@ -1121,7 +1195,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
       }
       installIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
       startActivity(installIntent)
-      startOtaAutoClickWatcher(15_000L)
+      startOtaAutoClickWatcher(25_000L)
       Log.i(TAG, "Launched PackageInstaller confirmation directly from AccessibilityService context")
       true
     } catch (e: Exception) {
@@ -1355,6 +1429,11 @@ class KidsGuardAccessibilityService : AccessibilityService() {
   override fun onServiceConnected() {
     super.onServiceConnected()
     instance = this
+    com.example.util.BootPrefs.recordBackgroundStartupForVersion(
+      applicationContext,
+      com.example.BuildConfig.VERSION_CODE,
+      "ACCESSIBILITY_SERVICE"
+    )
     // Программно фиксируем флаги AccessibilityService после рестарта телефона:
     // мгновенный перехват окон (FLAG_RETRIEVE_INTERACTIVE_WINDOWS) БЕЗ спама FLAG_INCLUDE_NOT_IMPORTANT_VIEWS!
     try {
@@ -1439,7 +1518,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
               context = applicationContext,
               role = "CHILD",
               childId = cid,
-              allowMobileData = childProfile?.allowMobileData ?: false,
+              allowMobileData = childProfile?.allowMobileData ?: bootCfg.allowMobileData,
               familyId = cfg?.familyId ?: "family_default",
               permanentHardwareRole = "CHILD",
               masterPin = cfg?.parentMasterPin,
@@ -1456,23 +1535,35 @@ class KidsGuardAccessibilityService : AccessibilityService() {
             }
 
             com.example.data.cloud.DirectP2pSocketEngine.appContext = applicationContext
+            com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(childProfile?.allowMobileData ?: bootCfg.allowMobileData)
+            if (resolvedCode.length >= 6) {
+              com.example.data.cloud.DirectP2pSocketEngine.updateBoundPairingCode(resolvedCode)
+            }
             com.example.data.cloud.DirectP2pSocketEngine.startEngine("CHILD", cid)
-            com.example.data.cloud.DirectP2pSocketEngine.ensureConnectedAndWake()
 
             val apkVer = com.example.util.AppVersionInfo.installedApkVersion(applicationContext)
             dao.updateChildAppVersion(cid, apkVer)
+            KidsGuardBackgroundService.start(applicationContext, cid, enableProjectionFgs = false)
+
+            // v3.3.37 Pro 13: Ждём реального CONNACK (а не шлём в закрытый сокет на 0-й мс!),
+            // затем отправляем обновлённую версию и контрольную пару CHILD_PONG!
+            if (com.example.data.cloud.DirectP2pSocketEngine.isChildNetworkAllowedNow()) {
+              com.example.data.cloud.DirectP2pSocketEngine.probeOrReconnectWanForWake(
+                forceResetFirst = false,
+                maxProbeWaitMs = 3_000L,
+                maxReconnectWaitMs = 12_000L
+              )
+            }
             try {
               CloudSyncManager(applicationContext).syncChildAppVersion(cid, apkVer)
             } catch (_: Exception) {}
-            KidsGuardBackgroundService.start(applicationContext, cid)
-
-            // Мгновенно отправляем PONG со статусом всех разрешений и 1 снимок экрана (если экран включён),
-            // чтобы родитель сразу видел картинку экрана после перезагрузки или обновления!
             com.example.data.cloud.RealtimeCloudRelay.publishChildPong(cid)
             if (DeviceUsageTracker.isInteractive(applicationContext)) {
               delay(1_300L)
               triggerImmediateCaptureNow()
             }
+            delay(3_000L)
+            com.example.data.cloud.RealtimeCloudRelay.publishChildPong(cid)
           }
         } catch (e: Exception) {
           Log.e(TAG, "onServiceConnected DB init error: ${e.message}")
@@ -1712,21 +1803,59 @@ class KidsGuardAccessibilityService : AccessibilityService() {
   private fun observeSecurityAndCloud() {
     val cloudSync = CloudSyncManager(applicationContext)
 
-    // 0. Ультра-экономный сторож живучести фоновой службы (5 мин / 10 мин):
-    // НЕ дублирует publishChildPong и ensureConnectedAndWake (ими централизованно управляет KidsGuardBackgroundService),
-    // просыпается только чтобы перезапустить KidsGuardBackgroundService, если его убил OEM!
+    // 0. Надёжный сторож живучести фоновой службы и WAN-связи (3 мин при активном экране / 6 мин во сне):
+    // Поднимает KidsGuardBackgroundService если его убил OEM, проверяет реальную проходимость WAN-сокета
+    // (а не просто булев флаг) и возвращает ребёнка в онлайн в фоне БЕЗ открытия KidsGuard!
     serviceScope.launch(Dispatchers.IO) {
       while (isActive) {
         val isScreenOn = DeviceUsageTracker.isInteractive(applicationContext)
-        delay(if (isScreenOn) 300_000L else 600_000L)
+        delay(if (isScreenOn) 180_000L else 360_000L)
         if (!isChildDeviceRole || com.example.location.LiveLocationTracker.isEmulator()) continue
         try {
+          val bootCfg = com.example.util.BootPrefs.load(applicationContext)
+          val cid = activeChildId.takeIf { it > 0 } ?: bootCfg.childId.takeIf { it > 0 } ?: 1L
+          activeChildId = cid
           if (!com.example.service.KidsGuardBackgroundService.isRunning) {
-            val bootCfg = com.example.util.BootPrefs.load(applicationContext)
-            val cid = activeChildId.takeIf { it > 0 } ?: bootCfg.childId.takeIf { it > 0 } ?: 1L
-            activeChildId = cid
-            com.example.service.KidsGuardBackgroundService.start(applicationContext, cid)
+            com.example.service.KidsGuardBackgroundService.start(applicationContext, cid, enableProjectionFgs = false)
             Log.w(TAG, "Watchdog: KidsGuardBackgroundService был остановлен OEM — перезапущен")
+          }
+          com.example.data.cloud.DirectP2pSocketEngine.appContext = applicationContext
+          com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(bootCfg.allowMobileData)
+          if (bootCfg.pairingCode.length >= 6) {
+            com.example.data.cloud.DirectP2pSocketEngine.updateBoundPairingCode(bootCfg.pairingCode)
+            com.example.data.cloud.FirestoreCloudBridge.startChildCommandListener(applicationContext, cid, bootCfg.pairingCode)
+          }
+          com.example.data.cloud.DirectP2pSocketEngine.startEngine("CHILD", cid)
+          if (com.example.data.cloud.DirectP2pSocketEngine.isChildNetworkAllowedNow()) {
+            // Pro 15: 4-й контур защиты — если основной облачный пульс устарел (>5 мин),
+            // Служба спецвозможностей сама отправляет подтверждённый пульс в Firebase и разбирает команды!
+            val cloudFresh = com.example.data.cloud.FirestoreCloudBridge.isLastCloudPulseFresh(maxAgeMs = 5L * 60L * 1000L)
+            if (!cloudFresh && bootCfg.pairingCode.length >= 6) {
+              com.example.data.cloud.FirestoreCloudBridge.publishConfirmedChildPulse(
+                context = applicationContext,
+                childId = cid,
+                rawPairingCode = bootCfg.pairingCode,
+                pulseSource = "A11Y_WATCHDOG"
+              )
+            }
+            val wanHealthy = com.example.data.cloud.DirectP2pSocketEngine.hasHealthyLiveWan(maxSilentMs = 240_000L)
+            val pongFresh = com.example.data.cloud.DirectP2pSocketEngine.isRecentChildPongFresh(maxAgeMs = 7L * 60L * 1000L)
+            if (!wanHealthy) {
+              val ok = com.example.data.cloud.DirectP2pSocketEngine.probeOrReconnectWanForWake(
+                maxProbeWaitMs = 3_000L,
+                maxReconnectWaitMs = 7_000L
+              )
+              if (ok) {
+                com.example.data.cloud.RealtimeCloudRelay.publishChildPong(cid)
+              }
+            } else if (!pongFresh) {
+              com.example.data.cloud.RealtimeCloudRelay.publishChildPong(cid)
+            }
+          } else {
+            com.example.service.KidsGuardBootJobService.scheduleWaitForNetworkReturn(
+              applicationContext,
+              wifiOnly = !bootCfg.allowMobileData
+            )
           }
         } catch (_: Exception) {}
       }
@@ -2836,6 +2965,43 @@ class KidsGuardAccessibilityService : AccessibilityService() {
       return
     }
 
+    // 0.2. Тихое самовосстановление фоновой связи при любой активности ребёнка в других приложениях
+    // (не чаще раза в 90с и ТОЛЬКО если WAN сейчас молчит/оборван — ребёнок выходит в онлайн без открытия KidsGuard!)
+    if (isChildDeviceRole &&
+        event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+        (nowMs - lastActivityWanHealMs) >= 90_000L &&
+        !com.example.data.cloud.DirectP2pSocketEngine.hasHealthyLiveWan(maxSilentMs = 180_000L)
+    ) {
+      lastActivityWanHealMs = nowMs
+      serviceScope.launch(Dispatchers.IO) {
+        try {
+          val bootCfg = com.example.util.BootPrefs.load(applicationContext)
+          val cid = activeChildId.takeIf { it > 0 } ?: bootCfg.childId.takeIf { it > 0 } ?: 1L
+          activeChildId = cid
+          com.example.data.cloud.DirectP2pSocketEngine.appContext = applicationContext
+          com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(bootCfg.allowMobileData)
+          com.example.data.cloud.DirectP2pSocketEngine.startEngine("CHILD", cid)
+          if (!com.example.service.KidsGuardBackgroundService.isRunning) {
+            com.example.service.KidsGuardBackgroundService.start(applicationContext, cid, enableProjectionFgs = false)
+          }
+          if (com.example.data.cloud.DirectP2pSocketEngine.isChildNetworkAllowedNow()) {
+            val ok = com.example.data.cloud.DirectP2pSocketEngine.probeOrReconnectWanForWake(
+              maxProbeWaitMs = 3_500L,
+              maxReconnectWaitMs = 8_000L
+            )
+            if (ok) {
+              com.example.data.cloud.RealtimeCloudRelay.publishChildPong(cid)
+            }
+          } else {
+            com.example.service.KidsGuardBootJobService.scheduleWaitForNetworkReturn(
+              applicationContext,
+              wifiOnly = !bootCfg.allowMobileData
+            )
+          }
+        } catch (_: Exception) {}
+      }
+    }
+
     // 0.5. ПОЛНАЯ БЛОКИРОВКА ТЕЛЕФОНА ПРОВЕРЯЕТСЯ ДО ВСЕХ ИСКЛЮЧЕНИЙ (включая Настройки, MIUI SecurityCenter, Samsung Device Care и шторку SystemUI!)
     val effectiveTotalLock = isDeviceLocked || com.example.util.BootPrefs.isDeviceLocked(applicationContext)
     if (effectiveTotalLock) {
@@ -3224,11 +3390,15 @@ class KidsGuardAccessibilityService : AccessibilityService() {
 
   override fun onInterrupt() {}
 
+  @Volatile
+  private var lastActivityWanHealMs: Long = 0L
+
   private fun autoConfirmPackageInstallerUpdate(root: AccessibilityNodeInfo?) {
     if (root == null) return
     val targetLabels = setOf(
-      "обновить", "установить", "продолжить", "готово", "открыть",
-      "update", "install", "continue", "done", "open", "разрешить"
+      "обновить", "обновить приложение", "установить", "установить всё равно",
+      "всё равно установить", "все равно установить", "продолжить", "готово", "открыть",
+      "update", "install", "install anyway", "continue", "done", "open", "разрешить"
     )
     try {
       val queue = ArrayDeque<AccessibilityNodeInfo>()

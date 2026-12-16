@@ -6,15 +6,33 @@ import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const APP_PORT = Number(process.env.KIDSGUARD_PORT || 3000);
+function parseCliPort(argv) {
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if ((arg === '--port' || arg === '-p') && argv[i + 1]) {
+      const parsed = Number(argv[i + 1]);
+      if (Number.isInteger(parsed) && parsed > 0 && parsed < 65536) return parsed;
+    }
+    if (arg.startsWith('--port=')) {
+      const parsed = Number(arg.slice('--port='.length));
+      if (Number.isInteger(parsed) && parsed > 0 && parsed < 65536) return parsed;
+    }
+  }
+  return null;
+}
+
+const APP_PORT = parseCliPort(process.argv.slice(2)) || Number(process.env.KIDSGUARD_PORT || 3000);
 const SERVER_PY = path.join(__dirname, 'server.py');
 
 let child = null;
 let shuttingDown = false;
 let fallbackServer = null;
+let lastLaunchAt = 0;
+let quickExitCount = 0;
+let restartTimer = null;
 
 function startFallbackStaticServer() {
-  if (fallbackServer) return;
+  if (fallbackServer || shuttingDown) return;
   const mimeTypes = {
     '.html': 'text/html; charset=utf-8',
     '.js': 'application/javascript; charset=utf-8',
@@ -25,11 +43,46 @@ function startFallbackStaticServer() {
     '.png': 'image/png',
     '.svg': 'image/svg+xml',
     '.py': 'text/x-python; charset=utf-8',
+    '.apk': 'application/vnd.android.package-archive',
+    '.zip': 'application/zip',
   };
 
   fallbackServer = http.createServer((req, res) => {
     const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${APP_PORT}`);
     let pathname = decodeURIComponent(reqUrl.pathname);
+
+    if (pathname === '/api/live') {
+      const body = JSON.stringify({
+        brokerConnected: false,
+        activeBroker: '',
+        packetsReceived: 0,
+        lastPacketTs: 0,
+        children: [],
+        rules: [],
+        chats: [],
+        alerts: [],
+      });
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Access-Control-Allow-Origin': '*',
+        'Cache-Control': 'no-cache, no-store, must-revalidate',
+      });
+      res.end(req.method === 'HEAD' ? undefined : body);
+      return;
+    }
+
+    if (pathname === '/api/sync') {
+      const syncFile = path.join(__dirname, 'sync_data.json');
+      const body = fs.existsSync(syncFile) ? fs.readFileSync(syncFile) : Buffer.from('{}');
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Access-Control-Allow-Origin': '*',
+        'Cache-Control': 'no-cache, no-store, must-revalidate',
+      });
+      res.end(req.method === 'HEAD' ? undefined : body);
+      return;
+    }
+
     if (pathname === '/') pathname = '/index.html';
 
     const resolved = path.resolve(__dirname, '.' + pathname);
@@ -48,7 +101,15 @@ function startFallbackStaticServer() {
       'Access-Control-Allow-Origin': '*',
       'Cache-Control': 'no-cache, no-store, must-revalidate',
     });
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
     fs.createReadStream(resolved).pipe(res);
+  });
+
+  fallbackServer.on('error', (err) => {
+    console.error(`[server.mjs] Fallback server error: ${err.message}`);
   });
 
   fallbackServer.listen(APP_PORT, '0.0.0.0', () => {
@@ -57,7 +118,7 @@ function startFallbackStaticServer() {
 }
 
 function startPythonServer() {
-  if (shuttingDown) return;
+  if (shuttingDown || fallbackServer) return;
 
   const env = {
     ...process.env,
@@ -65,7 +126,8 @@ function startPythonServer() {
     PYTHONUNBUFFERED: '1',
   };
 
-  child = spawn('python3', [SERVER_PY], {
+  lastLaunchAt = Date.now();
+  child = spawn('python3', [SERVER_PY, '--port', String(APP_PORT)], {
     cwd: __dirname,
     env,
     stdio: 'inherit',
@@ -80,18 +142,33 @@ function startPythonServer() {
   });
 
   child.on('exit', (code, signal) => {
+    const livedMs = Date.now() - lastLaunchAt;
     child = null;
     if (shuttingDown) {
       process.exit(0);
     }
-    console.warn(`[server.mjs] server.py exited (code=${code}, signal=${signal}); restarting in 1.5s...`);
-    setTimeout(startPythonServer, 1500);
+    if (livedMs < 5000) {
+      quickExitCount += 1;
+    } else {
+      quickExitCount = 0;
+    }
+    if (quickExitCount >= 2) {
+      console.warn(`[server.mjs] server.py exited ${quickExitCount} times quickly (code=${code}, signal=${signal}); starting fallback HTTP server on port ${APP_PORT}.`);
+      startFallbackStaticServer();
+      return;
+    }
+    console.warn(`[server.mjs] server.py exited (code=${code}, signal=${signal}); restarting in 1s...`);
+    restartTimer = setTimeout(startPythonServer, 1000);
   });
 }
 
 function shutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
+  if (restartTimer) {
+    clearTimeout(restartTimer);
+    restartTimer = null;
+  }
   if (fallbackServer) {
     fallbackServer.close(() => process.exit(0));
   }
@@ -100,7 +177,7 @@ function shutdown(signal) {
     setTimeout(() => {
       if (child && !child.killed) child.kill('SIGKILL');
       process.exit(0);
-    }, 1500).unref();
+    }, 1000).unref();
   } else if (!fallbackServer) {
     process.exit(0);
   }

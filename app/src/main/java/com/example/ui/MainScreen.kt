@@ -664,6 +664,7 @@ fun MainScreen(viewModel: ParentControlViewModel = viewModel()) {
             isParentRole = true,
             onSendMessage = { viewModel.sendChatMessage(it) },
             onSendAttentionSignal = { viewModel.sendLoudAttentionSignal() },
+            onClearChat = { viewModel.clearChatHistory(clearPc = true) },
             onTriggerSilentUpdate = { viewModel.triggerRemoteSilentUpdate(it) },
             isRemoteUpdating = isRemoteUpdating
           )

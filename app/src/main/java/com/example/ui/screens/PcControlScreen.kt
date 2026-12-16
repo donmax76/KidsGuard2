@@ -1760,6 +1760,7 @@ fun PcControlScreen(
     item {
       var pcChatInput by rememberSaveable { mutableStateOf("") }
       var showAllPcChat by remember { mutableStateOf(false) }
+      var showClearPcChatConfirm by remember { mutableStateOf(false) }
       val pcChatList = pcState.chatMessages
       val visiblePcChat = remember(pcChatList, showAllPcChat) {
         if (showAllPcChat) pcChatList else pcChatList.takeLast(5)
@@ -1767,6 +1768,45 @@ fun PcControlScreen(
       val isLegacyPcScript = remember(pcState.pcScriptVersion) {
         val ver = pcState.pcScriptVersion.trim()
         ver.isNotBlank() && ver < "5.6"
+      }
+
+      if (showClearPcChatConfirm) {
+        AlertDialog(
+          onDismissRequest = { showClearPcChatConfirm = false },
+          containerColor = Slate900,
+          title = {
+            Text(
+              text = "Очистить чат с компьютером?",
+              color = Color.White,
+              fontWeight = FontWeight.Bold,
+              fontSize = 16.sp
+            )
+          },
+          text = {
+            Text(
+              text = "Переписка будет удалена сразу у вас и в окне чата на компьютере ребёнка.",
+              color = Slate200,
+              fontSize = 13.5.sp
+            )
+          },
+          confirmButton = {
+            Button(
+              onClick = {
+                showClearPcChatConfirm = false
+                PcBlockerClient.clearPcChat(alsoClearFamilyRoom = true)
+                Toast.makeText(context, "🗑️ Чат с ПК очищен у вас и на компьютере", Toast.LENGTH_SHORT).show()
+              },
+              colors = ButtonDefaults.buttonColors(containerColor = RoseLock)
+            ) {
+              Text("Очистить", color = Color.White, fontWeight = FontWeight.Bold)
+            }
+          },
+          dismissButton = {
+            TextButton(onClick = { showClearPcChatConfirm = false }) {
+              Text("Отмена", color = Slate400)
+            }
+          }
+        )
       }
 
       Card(
@@ -1807,16 +1847,36 @@ fun PcControlScreen(
               }
             }
             if (pcChatList.isNotEmpty()) {
-              Text(
-                text = "${pcChatList.size}",
-                color = CyanLight,
-                fontWeight = FontWeight.ExtraBold,
-                fontSize = 11.sp,
-                modifier = Modifier
-                  .clip(RoundedCornerShape(8.dp))
-                  .background(CyanContainer)
-                  .padding(horizontal = 8.dp, vertical = 3.dp)
-              )
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+              ) {
+                Text(
+                  text = "${pcChatList.size}",
+                  color = CyanLight,
+                  fontWeight = FontWeight.ExtraBold,
+                  fontSize = 11.sp,
+                  modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(CyanContainer)
+                    .padding(horizontal = 8.dp, vertical = 3.dp)
+                )
+                IconButton(
+                  onClick = { showClearPcChatConfirm = true },
+                  modifier = Modifier
+                    .size(30.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(RoseLock.copy(alpha = 0.16f))
+                    .testTag("pc_chat_clear_button")
+                ) {
+                  Icon(
+                    imageVector = Icons.Default.Delete,
+                    contentDescription = "Очистить чат с ПК",
+                    tint = RoseLock,
+                    modifier = Modifier.size(16.dp)
+                  )
+                }
+              }
             }
           }
 

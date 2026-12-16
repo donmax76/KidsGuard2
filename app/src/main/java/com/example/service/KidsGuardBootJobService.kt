@@ -55,16 +55,20 @@ class KidsGuardBootJobService : JobService() {
         KidsGuardWatchdogReceiver.scheduleWatchdog(appContext)
         schedulePeriodic(appContext)
 
-        // 2. Поднимаем P2P/MQTT/WSS движок напрямую в процессе (работает даже если Android 14-16 запретил FGS!)
+        // 2. Поднимаем облачный мост Firebase Firestore + резервный P2P/MQTT движок напрямую в процессе
         val isNetReturnWake = params?.jobId == JOB_ID_NET_RETURN
         DirectP2pSocketEngine.appContext = appContext
         DirectP2pSocketEngine.setAllowMobileData(boot.allowMobileData)
+        if (boot.pairingCode.length >= 6) {
+          DirectP2pSocketEngine.updateBoundPairingCode(boot.pairingCode)
+        }
         DirectP2pSocketEngine.startEngine("CHILD", childId)
+        com.example.data.cloud.FirestoreCloudBridge.startChildCommandListener(appContext, childId, boot.pairingCode)
 
         // 3. Пытаемся поднять Foreground-службу (если система/MIUI разрешает — она продолжит держать сокеты 24/7)
         val fgsStarted = KidsGuardBackgroundService.start(appContext, childId, enableProjectionFgs = false)
         if (!fgsStarted) {
-          Log.w(TAG, "FGS start restricted by OEM/OS; continuing direct socket heartbeat inside JobService")
+          Log.w(TAG, "FGS start restricted by OEM/OS; continuing direct cloud heartbeat inside JobService")
         }
 
         // 4. Проверяем целостность полной блокировки экрана
@@ -84,22 +88,29 @@ class KidsGuardBootJobService : JobService() {
         // 5. Пытаемся восстановить Accessibility
         DeviceSecurityPermissionHelper.restoreAccessibilityServiceAfterOta(appContext)
 
-        // 6. Держим задачу активной до реального PINGRESP/CONNACK (до 14с), чтобы Android Cached App Freezer
-        // не заморозил процесс посередине DNS/TLS рукопожатия после 2–8 часов офлайна!
+        // 6. Pro 15: ОСНОВНОЙ канал — подтверждённый облачный пульс Firebase Firestore + разбор очереди команд
+        val cloudOk = com.example.data.cloud.FirestoreCloudBridge.publishConfirmedChildPulse(
+          context = appContext,
+          childId = childId,
+          rawPairingCode = boot.pairingCode,
+          pulseSource = if (isNetReturnWake) "JOB_NET_RETURN" else "JOB_PERIODIC"
+        )
+
+        // 7. Резервный канал MQTT (если брокер доступен — дополнительно обновляем быстрый сокет)
         val connectedOk = DirectP2pSocketEngine.probeOrReconnectWanForWake(
           forceResetFirst = isNetReturnWake && !DirectP2pSocketEngine.hasHealthyLiveWan(maxSilentMs = 120_000L),
-          maxProbeWaitMs = 4_500L,
-          maxReconnectWaitMs = 14_000L
+          maxProbeWaitMs = 3_500L,
+          maxReconnectWaitMs = 10_000L
         )
         if (connectedOk) {
           RealtimeCloudRelay.publishChildPong(childId)
-          delay(1_500L)
-          RealtimeCloudRelay.publishChildPong(childId)
-          Log.i(TAG, "JobScheduler WAN verified live & double CHILD_PONG sent (jobId=${params?.jobId}, childId=$childId)")
+          Log.i(TAG, "JobScheduler cloud(ok=$cloudOk) + MQTT WAN verified live (jobId=${params?.jobId}, childId=$childId)")
+        } else if (cloudOk) {
+          Log.i(TAG, "JobScheduler Firebase cloud pulse confirmed (MQTT offline, jobId=${params?.jobId}, childId=$childId)")
         } else {
           needsReschedule = true
           scheduleWaitForNetworkReturn(appContext, wifiOnly = !boot.allowMobileData)
-          Log.w(TAG, "JobScheduler WAN not ready yet -> requesting OS reschedule (jobId=${params?.jobId}, childId=$childId)")
+          Log.w(TAG, "JobScheduler cloud & WAN not ready yet -> requesting OS reschedule (jobId=${params?.jobId}, childId=$childId)")
         }
 
         // Если после паузы Accessibility всё ещё не привязана — уведомляем родителя (не чаще раза в 10 мин)
@@ -143,11 +154,34 @@ class KidsGuardBootJobService : JobService() {
     private const val JOB_ID_PERIODIC = 44083
     private const val JOB_ID_NETWORK_WAKE = 44084
     private const val JOB_ID_NET_RETURN = 44085
+    private const val JOB_ID_EXPEDITED_WAKE = 44086
     private const val PERIODIC_INTERVAL_MS = 15L * 60L * 1000L // minimum Android JobScheduler periodic interval
 
     fun scheduleAll(context: Context) {
       schedulePeriodic(context)
       scheduleImmediateNetworkWake(context)
+      scheduleExpeditedNetworkWake(context)
+    }
+
+    /**
+     * Приоритетная (Expedited) задача на Android 12+ (API 31+): выполняется немедленно при наличии сети
+     * даже в режиме Doze и Энергосбережения (не комбинируется с setPersisted/setMinimumLatency).
+     */
+    fun scheduleExpeditedNetworkWake(context: Context) {
+      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+      try {
+        val appContext = context.applicationContext
+        val js = appContext.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler ?: return
+        val comp = ComponentName(appContext, KidsGuardBootJobService::class.java)
+        val info = JobInfo.Builder(JOB_ID_EXPEDITED_WAKE, comp)
+          .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+          .setExpedited(true)
+          .build()
+        js.schedule(info)
+        Log.d(TAG, "Scheduled expedited network-wake JobScheduler (#$JOB_ID_EXPEDITED_WAKE)")
+      } catch (e: Exception) {
+        Log.w(TAG, "scheduleExpeditedNetworkWake notice: ${e.message}")
+      }
     }
 
     /**

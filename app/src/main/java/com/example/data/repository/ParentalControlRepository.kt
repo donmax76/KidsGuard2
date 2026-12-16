@@ -663,6 +663,30 @@ class ParentalControlRepository(private val context: Context) {
         }
       }
 
+      // Listen for synchronized CHAT_CLEAR commands from parent (clears Room DB on child phone & sibling parent phones)
+      launch {
+        com.example.data.cloud.RealtimeCloudRelay.chatClearedFlow.collect { (clearedChildId, clearedAtMs, clearPc) ->
+          val cfg = dao.getFamilyConfigOnce()
+          if (cfg?.selectedRole == "CHILD") {
+            dao.deleteAllChatMessages()
+            try {
+              com.example.service.FloatingChatOverlayService.dismissOverlay(context)
+            } catch (_: Exception) {}
+          } else {
+            if (clearedChildId > 0L) {
+              dao.deleteChatMessagesForChild(clearedChildId)
+            }
+            if (clearPc) {
+              dao.deletePcChatMessagesForChild(0L)
+              com.example.data.pc.PcBlockerClient.clearPcChat(
+                alsoClearFamilyRoom = false,
+                clearedAtMs = clearedAtMs
+              )
+            }
+          }
+        }
+      }
+
       launch {
         var childChatJobs = listOf<kotlinx.coroutines.Job>()
         dao.getAllChildren().collect { children ->
@@ -2001,6 +2025,30 @@ class ParentalControlRepository(private val context: Context) {
   suspend fun markChatMessagesRead(childId: Long, role: String) {
     dao.markChatMessagesRead(childId, role)
     com.example.data.cloud.RealtimeCloudRelay.publishChatReadReceipt(childId, readerRole = role)
+  }
+
+  /** Полная синхронная очистка чата у родителя, на телефоне ребёнка и на детском ПК. */
+  suspend fun clearChatHistory(childId: Long, clearPc: Boolean = true) {
+    val nowMs = System.currentTimeMillis()
+    if (childId > 0L) {
+      dao.deleteChatMessagesForChild(childId)
+    } else {
+      dao.deleteAllChatMessages()
+    }
+    if (clearPc) {
+      dao.deletePcChatMessagesForChild(0L)
+    }
+    com.example.data.cloud.RealtimeCloudRelay.publishChatClear(
+      childId = childId,
+      clearPc = clearPc,
+      clearedAtMs = nowMs
+    )
+    if (clearPc) {
+      com.example.data.pc.PcBlockerClient.clearPcChat(
+        alsoClearFamilyRoom = false,
+        clearedAtMs = nowMs
+      )
+    }
   }
 
   // --- Pillar 2: Полное восстановление исходных параметров и разрешений при удалении у родителя ---

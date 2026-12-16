@@ -102,32 +102,58 @@ class MainActivity : ComponentActivity() {
   }
 
   /**
-   * При открытии приложения родителя: гарантируем подключение глобального сокета,
-   * сразу шлём PING активному ребёнку и один раз просим статистику энергии.
+   * v3.3.37 Pro 15: При открытии/возврате приложения родителя спустя 30-60 минут:
+   * 1) Гидратируем кэш присутствия с диска и подписываемся на Firebase Firestore (основной канал 24/7);
+   * 2) Гарантируем старт движка PARENT и прогрев кэша детей;
+   * 3) Проверяем здоровье MQTT-брокеров (резервный быстрый канал) и отправляем залп PING (WAKE) + запрос статистики энергии.
    */
   private fun requestPowerStatsOnce() {
-    try {
-      com.example.data.cloud.DirectP2pSocketEngine.appContext = applicationContext
-      com.example.data.cloud.DirectP2pSocketEngine.ensureConnectedAndWake()
-    } catch (_: Exception) {}
     lifecycleScope.launch(Dispatchers.IO) {
       try {
         val dao = KidsGuardDatabase.getDatabase(applicationContext).kidsGuardDao()
         val cfg = dao.getFamilyConfigOnce()
         if (cfg?.selectedRole != "PARENT") return@launch
+
+        com.example.data.cloud.DirectP2pSocketEngine.appContext = applicationContext
+        com.example.data.cloud.RealtimeCloudRelay.hydrateParentPresenceFromDisk(applicationContext)
+        com.example.data.cloud.DirectP2pSocketEngine.startEngine("PARENT")
+        com.example.data.cloud.RealtimeCloudRelay.hydrateCacheFromLocalDbIfEmpty()
+
+        val allChildren = dao.getAllChildrenOnce()
+        allChildren.forEach { child ->
+          val code = child.pairingCode.trim()
+          if (code.length >= 6) {
+            com.example.data.cloud.FirestoreCloudBridge.startParentPresenceListener(
+              applicationContext,
+              child.id,
+              code
+            )
+          }
+        }
+
         val childId = cfg.currentActiveChildId.takeIf { it > 0L }
-          ?: dao.getAllChildrenOnce().firstOrNull()?.id
+          ?: allChildren.firstOrNull()?.id
           ?: return@launch
-        if (!com.example.data.cloud.DirectP2pSocketEngine.hasHealthyLiveWan(maxSilentMs = 90_000L)) {
+
+        val brokersHealthy =
+          com.example.data.cloud.DirectP2pSocketEngine.hasHealthyChildCompatibleWan(maxSilentMs = 60_000L) &&
+            com.example.data.cloud.DirectP2pSocketEngine.areAllChildBrokerFamiliesHealthy(maxSilentMs = 90_000L)
+        if (!brokersHealthy) {
           com.example.data.cloud.DirectP2pSocketEngine.probeOrReconnectWanForWake(
-            maxProbeWaitMs = 3_000L,
+            maxProbeWaitMs = 2_500L,
             maxReconnectWaitMs = 6_000L
           )
+        } else {
+          com.example.data.cloud.DirectP2pSocketEngine.ensureConnectedAndWake()
         }
+
         val cloud = com.example.data.cloud.CloudSyncManager(applicationContext)
         cloud.sendRemoteCommand(childId, "PING", "WAKE")
         cloud.sendRemoteCommand(childId, "REQUEST_POWER_STATS", "1")
         com.example.data.cloud.DirectP2pSocketEngine.scanLocalWifiSubnetForChild(childId, force = false)
+
+        kotlinx.coroutines.delay(2_500L)
+        cloud.sendRemoteCommand(childId, "PING", "WAKE_CONFIRM")
       } catch (_: Exception) {}
     }
   }
@@ -144,11 +170,48 @@ class MainActivity : ComponentActivity() {
             ?: bootCfg.childId.takeIf { it > 0 }
             ?: cfg?.currentActiveChildId?.takeIf { it > 0 }
             ?: 1L
+          val resolvedCode = dao.getChildByIdOnce(childId)?.pairingCode?.trim()?.takeIf { it.length >= 6 }
+            ?: com.example.util.BootPrefs.getPairingCode(applicationContext)
+          if (resolvedCode.length >= 6) {
+            com.example.util.BootPrefs.savePairingCode(applicationContext, resolvedCode)
+            com.example.data.cloud.DirectP2pSocketEngine.updateBoundPairingCode(resolvedCode)
+            com.example.data.cloud.FirestoreCloudBridge.startChildCommandListener(
+              applicationContext,
+              childId,
+              resolvedCode
+            )
+          }
+          val bgStartBlocked = com.example.util.BootPrefs.recordForegroundLaunchForVersion(
+            applicationContext,
+            BuildConfig.VERSION_CODE
+          )
+          if (bgStartBlocked) {
+            com.example.util.DeviceControlDebugger.logEvent(
+              "MIUI_АВТОЗАПУСК_ЗАБЛОКИРОВАН",
+              "После обновления до v${BuildConfig.VERSION_NAME} система не запустила KidsGuard в фоне до ручного открытия — требуется «Автозапуск» и «Питание: нет ограничений»",
+              "BLOCKED",
+              "CHILD"
+            )
+            com.example.util.SosEmergencySender.sendTamperAlert(
+              context = applicationContext,
+              alertType = "MIUI_AUTOSTART_BLOCKED_AFTER_UPDATE",
+              title = "⚠️ Система заблокировала автозапуск после обновления",
+              message = "После обновления до v${BuildConfig.VERSION_NAME} Android/MIUI не запустил KidsGuard в фоне, пока ребёнок не открыл программу. На телефоне ребёнка включите «Автозапуск» и «Контроль активности: Нет ограничений».",
+              minIntervalMs = 60L * 60L * 1000L
+            )
+          }
+          com.example.util.ChildUpdatePromptOverlay.clearPendingReadyUpdate(applicationContext)
           com.example.util.ScreenShotManager.restorePersistentLiveStreamState(applicationContext)
           KidsGuardBackgroundService.start(
             applicationContext,
             childId,
             enableProjectionFgs = com.example.util.ScreenShotManager.isLiveStreamEnabled(applicationContext)
+          )
+          com.example.data.cloud.FirestoreCloudBridge.publishConfirmedChildPulse(
+            context = applicationContext,
+            childId = childId,
+            rawPairingCode = resolvedCode,
+            pulseSource = if (bgStartBlocked) "CHILD_LAUNCH_AFTER_MIUI_BLOCK" else "CHILD_ACTIVITY_LAUNCH"
           )
           window?.decorView?.postDelayed({
             com.example.util.ScreenShotManager.captureActivityDecorView(this@MainActivity)

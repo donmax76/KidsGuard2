@@ -489,6 +489,9 @@ fun ChildModeScreen(
             }
           }
 
+          // Pro 15: Диагностика автозапуска и ограничений Xiaomi/MIUI больше не показывается ребёнку,
+          // а автоматически отправляется родителю в карточку «Состояние защиты Xiaomi» через Firebase Firestore.
+
           // VPS / Cloudflare Relay — скрыто по умолчанию, доступ по PIN родителя.
           item {
             if (isVpsPanelExpanded) {

@@ -1,8 +1,165 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+    // Global default-deny safety net
     match /{document=**} {
-      allow read, write: if request.time > timestamp.date(2020, 1, 1);
+      allow read, write: if false;
+    }
+
+    function isValidPairingCode(code) {
+      return code is string
+        && code.size() >= 6
+        && code.size() <= 32
+        && code.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidDocId(id) {
+      return id is string
+        && id.size() >= 3
+        && id.size() <= 64
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidDevicePresence(data, pairingCode) {
+      return data.keys().hasAll([
+          'pairingCode', 'childId', 'deviceModel', 'appVersion',
+          'deviceState', 'screenOn', 'batteryPct', 'isCharging',
+          'networkType', 'lastSeenClientMs', 'lastSeenServerAt'
+        ])
+        && data.keys().hasOnly([
+          'pairingCode', 'childId', 'deviceModel', 'appVersion',
+          'deviceState', 'screenOn', 'batteryPct', 'isCharging',
+          'networkType', 'activeAppName', 'standbyText', 'isDeviceLocked',
+          'lastSeenClientMs', 'lastSeenServerAt',
+          'batteryOptIgnored', 'powerSaveMode', 'backgroundRestricted',
+          'a11yEnabled', 'isXiaomi', 'lastExitReasonCode',
+          'lastExitReasonText', 'lastExitAtMs', 'pulseSource'
+        ])
+        && data.pairingCode == pairingCode
+        && data.childId is int && data.childId >= 0
+        && data.deviceModel is string && data.deviceModel.size() <= 120
+        && data.appVersion is string && data.appVersion.size() <= 64
+        && data.deviceState in ['ACTIVE', 'SLEEPING', 'DOZE']
+        && data.screenOn is bool
+        && data.batteryPct is int && data.batteryPct >= -1 && data.batteryPct <= 100
+        && data.isCharging is bool
+        && data.networkType in ['WIFI', 'CELLULAR', 'NONE']
+        && (!('activeAppName' in data) || (data.activeAppName is string && data.activeAppName.size() <= 160))
+        && (!('standbyText' in data) || (data.standbyText is string && data.standbyText.size() <= 200))
+        && (!('isDeviceLocked' in data) || data.isDeviceLocked is bool)
+        && data.lastSeenClientMs is int && data.lastSeenClientMs >= 0
+        && data.lastSeenServerAt == request.time
+        && (!('batteryOptIgnored' in data) || data.batteryOptIgnored is bool)
+        && (!('powerSaveMode' in data) || data.powerSaveMode is bool)
+        && (!('backgroundRestricted' in data) || data.backgroundRestricted is bool)
+        && (!('a11yEnabled' in data) || data.a11yEnabled is bool)
+        && (!('isXiaomi' in data) || data.isXiaomi is bool)
+        && (!('lastExitReasonCode' in data) || data.lastExitReasonCode is int)
+        && (!('lastExitReasonText' in data) || (data.lastExitReasonText is string && data.lastExitReasonText.size() <= 240))
+        && (!('lastExitAtMs' in data) || (data.lastExitAtMs is int && data.lastExitAtMs >= 0))
+        && (!('pulseSource' in data) || (data.pulseSource is string && data.pulseSource.size() <= 48));
+    }
+
+    function isValidDeviceCommand(data, pairingCode) {
+      return data.keys().hasAll([
+          'pairingCode', 'childId', 'command', 'payload',
+          'status', 'createdAt', 'createdClientMs'
+        ])
+        && data.keys().hasOnly([
+          'pairingCode', 'childId', 'command', 'payload',
+          'status', 'createdAt', 'createdClientMs', 'ackedAt', 'resultNote'
+        ])
+        && data.pairingCode == pairingCode
+        && data.childId is int && data.childId >= 0
+        && data.command is string && data.command.size() >= 1 && data.command.size() <= 64
+        && data.command.matches('^[A-Z0-9_]+$')
+        && data.payload is string && data.payload.size() <= 2048
+        && data.status in ['PENDING', 'ACKED', 'EXPIRED']
+        && data.createdClientMs is int && data.createdClientMs >= 0
+        && (!('resultNote' in data) || (data.resultNote is string && data.resultNote.size() <= 200));
+    }
+
+    function isValidDeviceDiagnostic(data, pairingCode) {
+      return data.keys().hasAll([
+          'pairingCode', 'reasonCode', 'reasonHumanRu',
+          'batteryOptIgnored', 'powerSaveMode', 'backgroundRestricted',
+          'a11yEnabled', 'appVersion', 'exitTimestampMs', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'pairingCode', 'reasonCode', 'reasonHumanRu',
+          'batteryOptIgnored', 'powerSaveMode', 'backgroundRestricted',
+          'a11yEnabled', 'appVersion', 'exitTimestampMs', 'createdAt'
+        ])
+        && data.pairingCode == pairingCode
+        && data.reasonCode is int
+        && data.reasonHumanRu is string && data.reasonHumanRu.size() >= 1 && data.reasonHumanRu.size() <= 240
+        && data.batteryOptIgnored is bool
+        && data.powerSaveMode is bool
+        && data.backgroundRestricted is bool
+        && data.a11yEnabled is bool
+        && data.appVersion is string && data.appVersion.size() <= 64
+        && data.exitTimestampMs is int && data.exitTimestampMs >= 0
+        && data.createdAt == request.time;
+    }
+
+    // Connection probe document (read-only health check)
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
+    // Paired child devices: never allow top-level collection listing (prevents pairing-code enumeration)
+    match /kg_devices/{pairingCode} {
+      allow list: if false;
+      allow get: if isValidPairingCode(pairingCode);
+      allow create, update: if isValidPairingCode(pairingCode)
+        && isValidDevicePresence(incoming(), pairingCode);
+      allow delete: if false;
+
+      // Durable command queue scoped to a valid pairing code
+      match /commands/{cmdId} {
+        allow get: if isValidPairingCode(pairingCode) && isValidDocId(cmdId);
+        allow list: if isValidPairingCode(pairingCode)
+          && request.query.limit != null
+          && request.query.limit <= 30;
+        allow create: if isValidPairingCode(pairingCode)
+          && isValidDocId(cmdId)
+          && isValidDeviceCommand(incoming(), pairingCode)
+          && incoming().status == 'PENDING'
+          && incoming().createdAt == request.time;
+        allow update: if isValidPairingCode(pairingCode)
+          && isValidDocId(cmdId)
+          && isValidDeviceCommand(incoming(), pairingCode)
+          && existing().status == 'PENDING'
+          && incoming().status in ['ACKED', 'EXPIRED']
+          && incoming().pairingCode == existing().pairingCode
+          && incoming().command == existing().command
+          && incoming().payload == existing().payload
+          && incoming().createdAt == existing().createdAt
+          && incoming().ackedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'ackedAt', 'resultNote']);
+        allow delete: if false;
+      }
+
+      // Immutable Xiaomi/Android process exit diagnostics
+      match /diagnostics/{eventId} {
+        allow get: if isValidPairingCode(pairingCode) && isValidDocId(eventId);
+        allow list: if isValidPairingCode(pairingCode)
+          && request.query.limit != null
+          && request.query.limit <= 20;
+        allow create: if isValidPairingCode(pairingCode)
+          && isValidDocId(eventId)
+          && isValidDeviceDiagnostic(incoming(), pairingCode);
+        allow update, delete: if false;
+      }
     }
   }
 }

@@ -416,6 +416,38 @@ class ParentControlViewModel(application: Application) : AndroidViewModel(applic
   }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0L)
 
   init {
+    // Pro 15: Мгновенно восстанавливаем последний статус/спящий режим из кэша диска (без «Офлайн» при старте!)
+    com.example.data.cloud.RealtimeCloudRelay.hydrateParentPresenceFromDisk(getApplication())
+
+    // Автоматически подключаем основной облачный канал Firebase Firestore для всех привязанных детей
+    viewModelScope.launch {
+      combine(familyConfig, allChildren) { cfg, list -> Pair(cfg, list) }.collect { (cfg, list) ->
+        val role = cfg?.selectedRole?.uppercase().orEmpty()
+        if (role == "PARENT") {
+          for (child in list) {
+            if (child.pairingCode.length >= 6) {
+              com.example.data.cloud.FirestoreCloudBridge.startParentPresenceListener(
+                context = getApplication(),
+                childId = child.id,
+                rawPairingCode = child.pairingCode
+              )
+            }
+          }
+        } else if (role == "CHILD") {
+          val cid = cfg?.thisDeviceChildId?.takeIf { it > 0L } ?: list.firstOrNull()?.id ?: 1L
+          val code = list.firstOrNull { it.id == cid }?.pairingCode
+            ?: com.example.util.BootPrefs.getPairingCode(getApplication())
+          if (code.length >= 6) {
+            com.example.data.cloud.FirestoreCloudBridge.startChildCommandListener(
+              context = getApplication(),
+              childId = cid,
+              rawPairingCode = code
+            )
+          }
+        }
+      }
+    }
+
     // Start embedded LAN HTTP APK server so Child phones on Wi-Fi/Hotspot can download Parent's exact installed APK directly
     com.example.util.ApkUpdateInstaller.startParentLanApkServer(getApplication())
 
@@ -758,6 +790,15 @@ class ParentControlViewModel(application: Application) : AndroidViewModel(applic
       if (isAttentionSignal) {
         showToast("Громкий сигнал привлечения внимания отправлен «${child.name}»!")
       }
+    }
+  }
+
+  fun clearChatHistory(clearPc: Boolean = true) {
+    val child = activeChild.value ?: allChildren.value.firstOrNull()
+    val targetId = child?.id ?: 0L
+    viewModelScope.launch {
+      repository.clearChatHistory(childId = targetId, clearPc = clearPc)
+      showToast("🗑️ Чат очищен у вас, на телефоне ребёнка и на ПК")
     }
   }
 

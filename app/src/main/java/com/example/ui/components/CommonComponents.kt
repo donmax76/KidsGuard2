@@ -89,19 +89,38 @@ import com.example.ui.theme.Slate800
 import com.example.ui.theme.Slate900
 import com.example.ui.theme.Slate950
 
+private fun formatPulseAgoLabel(lastSeenMs: Long): String {
+  if (lastSeenMs <= 0L) return ""
+  val diffMs = (System.currentTimeMillis() - lastSeenMs).coerceAtLeast(0L)
+  val diffMin = diffMs / 60_000L
+  return when {
+    diffMin < 1L -> "только что"
+    diffMin < 60L -> "$diffMin мин назад"
+    else -> {
+      val fmt = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault())
+      "в ${fmt.format(java.util.Date(lastSeenMs))}"
+    }
+  }
+}
+
 @Composable
 fun HeroBannerCard(
   childName: String,
   isLocked: Boolean,
   batteryPercent: Int,
   appEnergyPercent: Int = -1,
-  /** Честный онлайн по PING/PONG, а не «batteryLevel > 0». */
+  /** Честный онлайн по Firebase/PING/PONG, а не «batteryLevel > 0». */
   isOnline: Boolean = false,
   isStandbyScreenOff: Boolean = false,
   standbyStatusText: String = "",
+  lastSeenMs: Long = 0L,
+  cloudConnected: Boolean = false,
   onWakeOrPingClick: (() -> Unit)? = null,
   modifier: Modifier = Modifier
 ) {
+  val pulseAgo = formatPulseAgoLabel(lastSeenMs)
+  val transportLabel = if (cloudConnected) "Firebase" else "MQTT"
+
   Card(
     modifier = modifier
       .fillMaxWidth()
@@ -113,6 +132,8 @@ fun HeroBannerCard(
       Brush.linearGradient(
         colors = if (isLocked) {
           listOf(RoseLock, Color(0xFFFB7185), RoseContainer)
+        } else if (isOnline && isStandbyScreenOff) {
+          listOf(CyanLight, Color(0xFF38BDF8), AmberWarning)
         } else {
           listOf(CyanLight, Color(0xFF6366F1), EmeraldShieldLight)
         }
@@ -122,7 +143,7 @@ fun HeroBannerCard(
     Box(
       modifier = Modifier
         .fillMaxWidth()
-        .height(186.dp)
+        .height(192.dp)
     ) {
       // Generated high-quality hero illustration
       Image(
@@ -162,10 +183,11 @@ fun HeroBannerCard(
             .clip(RoundedCornerShape(50))
             .background(
               Brush.horizontalGradient(
-                colors = if (isLocked) {
-                  listOf(RoseLock, Color(0xFFE11D48))
-                } else {
-                  listOf(EmeraldShield, Color(0xFF0D9488))
+                colors = when {
+                  isLocked -> listOf(RoseLock, Color(0xFFE11D48))
+                  isOnline && isStandbyScreenOff -> listOf(Color(0xFF0284C7), Color(0xFF0369A1))
+                  isOnline -> listOf(EmeraldShield, Color(0xFF0D9488))
+                  else -> listOf(Color(0xFF475569), Color(0xFF334155))
                 }
               )
             )
@@ -179,13 +201,14 @@ fun HeroBannerCard(
               modifier = Modifier
                 .size(7.dp)
                 .clip(CircleShape)
-                .background(Color.White)
+                .background(if (!isOnline && !isLocked) AmberWarning else Color.White)
             )
             Text(
               text = when {
                 isLocked -> "ДОСТУП ОГРАНИЧЕН"
-                isOnline && isStandbyScreenOff -> "В ОЖИДАНИИ • ЭКРАН ВЫКЛ"
-                else -> "ЗАЩИТА АКТИВНА • LIVE"
+                isOnline && isStandbyScreenOff -> "В СЕТИ • СПЯЩИЙ РЕЖИМ"
+                isOnline -> "В СЕТИ • АКТИВЕН ($transportLabel)"
+                else -> "НЕТ СВЯЗИ • ОФЛАЙН"
               },
               color = Color.White,
               fontSize = 10.sp,
@@ -212,15 +235,19 @@ fun HeroBannerCard(
         ) {
           Text(
             text = when {
-              !isOnline && batteryPercent !in 1..100 -> "🔴 Оффлайн • 🔄 разбудить"
-              !isOnline -> "🔴 Оффлайн • 🔋 $batteryPercent% • 🔄"
-              isStandbyScreenOff && batteryPercent in 1..100 -> "🟢 Онлайн • 🌙 Сон • 🔋 $batteryPercent%"
-              isStandbyScreenOff -> "🟢 Онлайн • 🌙 Не используется"
+              !isOnline && batteryPercent !in 1..100 -> "🔴 Офлайн • 🔄 разбудить"
+              !isOnline -> "🔴 Офлайн • 🔋 $batteryPercent% • 🔄"
+              isStandbyScreenOff && batteryPercent in 1..100 -> "🌙 Сон • 🔋 $batteryPercent% • 🔄"
+              isStandbyScreenOff -> "🌙 Спящий режим • 🔄"
               appEnergyPercent in 0..100 -> "🟢 Онлайн • 🔋 $batteryPercent% • прил. $appEnergyPercent%"
               batteryPercent in 1..100 -> "🟢 Онлайн • 🔋 $batteryPercent%"
               else -> "🟢 Онлайн"
             },
-            color = if (isOnline) EmeraldShieldLight else AmberWarning,
+            color = when {
+              !isOnline -> AmberWarning
+              isStandbyScreenOff -> CyanLight
+              else -> EmeraldShieldLight
+            },
             fontSize = 10.sp,
             fontWeight = FontWeight.Bold,
             maxLines = 1,
@@ -236,7 +263,7 @@ fun HeroBannerCard(
           .padding(horizontal = 16.dp, vertical = 14.dp)
       ) {
         Text(
-          text = "KIDSGUARD PRO • СЕМЕЙНЫЙ ЦЕНТР",
+          text = "KIDSGUARD PRO 15 • ОБЛАКО 24/7 ($transportLabel)",
           color = CyanLight,
           fontSize = 10.sp,
           fontWeight = FontWeight.ExtraBold,
@@ -253,17 +280,25 @@ fun HeroBannerCard(
           overflow = TextOverflow.Ellipsis
         )
         Spacer(modifier = Modifier.height(2.dp))
+        val pulseSuffix = if (pulseAgo.isNotBlank()) " • пульс $pulseAgo" else ""
         Text(
           text = when {
-            isLocked -> "Экран устройства заблокирован родителем"
-            isOnline && isStandbyScreenOff -> standbyStatusText.ifBlank {
-              "🌙 Телефон не используется (экран выключен) • На связи в фоне"
+            isLocked -> "Экран устройства заблокирован родителем$pulseSuffix"
+            isOnline && isStandbyScreenOff -> {
+              val base = standbyStatusText.ifBlank { "🌙 В сети (Спящий режим) • Экран выключен" }
+              if (pulseAgo.isNotBlank() && !base.contains("пульс", ignoreCase = true)) "$base • пульс $pulseAgo" else base
             }
+            isOnline -> "🟢 На связи ($transportLabel)$pulseSuffix"
+            pulseAgo.isNotBlank() -> "Последний пульс: $pulseAgo • Нажмите 🔄 для облачного пинга"
             else -> "Геолокация GPS, контроль времени и экран в реальном времени"
           },
-          color = if (isOnline && isStandbyScreenOff) CyanLight else Slate200,
+          color = when {
+            isOnline && isStandbyScreenOff -> CyanLight
+            !isOnline && pulseAgo.isNotBlank() -> AmberWarning
+            else -> Slate200
+          },
           fontSize = 11.sp,
-          maxLines = 1,
+          maxLines = 2,
           overflow = TextOverflow.Ellipsis
         )
       }

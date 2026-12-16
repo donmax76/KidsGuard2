@@ -64,8 +64,8 @@ except ImportError:
 IS_WIN = os.name == "nt"
 
 # Версия скрипта: по ней приложение/панель понимают, что на ПК действительно новый файл.
-SCRIPT_VERSION = "6.1"
-SCRIPT_BUILD = "2026-12-11"
+SCRIPT_VERSION = "6.2"
+SCRIPT_BUILD = "2026-12-13"
 if IS_WIN:
     import winreg
 
@@ -2177,8 +2177,13 @@ def single_instance(name):
 
 def ensure_pub_dir():
     os.makedirs(PUB_DIR, exist_ok=True)
-    if IS_WIN:  # пользователи могут писать только сюда (отчёты агента)
+    outbox_dir = os.path.join(PUB_DIR, "chat_outbox")
+    os.makedirs(outbox_dir, exist_ok=True)
+    if IS_WIN:  # пользователи могут писать сюда (отчёты агента и ответы ребёнка в чат)
         run_hidden(["icacls", PUB_DIR, "/grant", "*S-1-5-32-545:(OI)(CI)M"])
+        run_hidden(["icacls", PUB_DIR, "/grant", "*S-1-5-11:(OI)(CI)M"])
+        run_hidden(["icacls", outbox_dir, "/grant", "*S-1-5-32-545:(OI)(CI)M"])
+        run_hidden(["icacls", outbox_dir, "/grant", "*S-1-5-11:(OI)(CI)M"])
 
 
 # ====================== ПОЛНАЯ БЛОКИРОВКА КОМПЬЮТЕРА / АККАУНТА ======================
@@ -2823,6 +2828,9 @@ def _grab_screen_bgra(dst_w, dst_h):
         g32.CreateDIBSection.restype = P
         g32.SelectObject.argtypes, g32.SelectObject.restype = [P, P], P
         g32.SetStretchBltMode.argtypes = [P, ctypes.c_int]
+        g32.SetBrushOrgEx.argtypes = [P, ctypes.c_int, ctypes.c_int, P]
+        g32.BitBlt.argtypes = [P, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                               P, ctypes.c_int, ctypes.c_int, wintypes.DWORD]
         g32.StretchBlt.argtypes = [P, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                                    P, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.DWORD]
         g32.DeleteObject.argtypes = [P]
@@ -2842,8 +2850,15 @@ def _grab_screen_bgra(dst_w, dst_h):
             u32.ReleaseDC(None, sdc)
             return None
         old = g32.SelectObject(mdc, bmp)
-        g32.SetStretchBltMode(mdc, 3)  # COLORONCOLOR
-        g32.StretchBlt(mdc, 0, 0, dst_w, dst_h, sdc, 0, 0, src_w, src_h, 0x00CC0020)  # SRCCOPY
+        if dst_w == src_w and dst_h == src_h:
+            g32.BitBlt(mdc, 0, 0, dst_w, dst_h, sdc, 0, 0, 0x00CC0020)  # 1:1 pixel-perfect SRCCOPY
+        else:
+            g32.SetStretchBltMode(mdc, 4)  # HALFTONE — сохраняет чёткость мелких шрифтов
+            try:
+                g32.SetBrushOrgEx(mdc, 0, 0, None)
+            except Exception:
+                pass
+            g32.StretchBlt(mdc, 0, 0, dst_w, dst_h, sdc, 0, 0, src_w, src_h, 0x00CC0020)  # SRCCOPY
         raw = ctypes.string_at(bits.value, dst_w * dst_h * 4)
         g32.SelectObject(mdc, old)
         g32.DeleteObject(bmp)
@@ -2900,7 +2915,11 @@ def capture_screen_frame(dst_w=800, dst_h=450, quality=55, prefer_jpeg=True):
         try:
             img = _PILImage.frombuffer("RGB", (dst_w, dst_h), raw, "raw", "BGRX", 0, 1)
             out = io.BytesIO()
-            img.save(out, "JPEG", quality=int(quality), optimize=False, subsampling=2)
+            q = max(25, min(95, int(quality)))
+            # Для HD/Full HD и высокого качества отключаем 4:2:0 (subsampling=0 -> 4:4:4),
+            # чтобы мелкий текст и шрифты Windows оставались идеально резкими.
+            sub = 0 if (q >= 75 or dst_w >= 1200) else 2
+            img.save(out, "JPEG", quality=q, optimize=(sub == 0), subsampling=sub)
             return out.getvalue(), "image/jpeg"
         except Exception:
             pass
@@ -2935,7 +2954,7 @@ def stream_touch(duration=25.0, fps=None, w=None, h=None, quality=None, channel=
             if h is not None:
                 STREAM_ST["h"] = max(180, min(1080, int(h)))
             if quality is not None:
-                STREAM_ST["quality"] = max(25, min(90, int(quality)))
+                STREAM_ST["quality"] = max(25, min(95, int(quality)))
             if binary is not None:
                 STREAM_ST["binary"] = bool(binary)
         except (TypeError, ValueError):
@@ -2979,7 +2998,7 @@ def stream_params():
     fps = max(1.0, min(12.0, float(p.get("fps") or 4.0)))
     w = max(320, min(1920, int(p.get("w") or 640))) // 2 * 2
     h = max(180, min(1080, int(p.get("h") or 360))) // 2 * 2
-    q = max(25, min(90, int(p.get("quality") or 50)))
+    q = max(25, min(95, int(p.get("quality") or 50)))
     return {"fps": fps, "w": w, "h": h, "quality": q, "binary": bool(p.get("binary"))}
 
 
@@ -3351,8 +3370,13 @@ SHOT_DIR = os.path.join(PUB_DIR, "screenshots")
 CHAT_STORE_FILE = os.path.join(PUB_DIR, "pc_chat_messages.json")
 CHAT_CONFIG_FILE = os.path.join(PUB_DIR, "pc_chat_config.json")
 CHAT_OUTBOX_FILE = os.path.join(PUB_DIR, "pc_chat_outbox.json")
+CHAT_OUTBOX_DIR = os.path.join(PUB_DIR, "chat_outbox")
 CHAT_LOCK = threading.Lock()
 _CHAT_BROADCAST_QUEUE = []
+_CHAT_CHANNEL_QUEUES = {}        # channel_id -> list[entry]
+_CHAT_CHANNEL_CLEAR_EVENTS = {}  # channel_id -> int (cleared_at_ms)
+_CHAT_CHANNEL_SEEN_IDS = {}      # channel_id -> set[msg_id]
+_CHAT_RECENT_OUTBOUND = []       # (created_monot_sec, entry) за последние 90с
 
 
 def pc_chat_tray_enabled(cfg=None):
@@ -3362,11 +3386,26 @@ def pc_chat_tray_enabled(cfg=None):
     return bool(c.get("chat_tray_enabled", False))
 
 
-def pc_chat_sync_config_file(enabled):
+def pc_chat_sync_config_file(enabled, panel_port=0):
+    port_val = int(panel_port or 0)
+    if port_val <= 0:
+        try:
+            cfg = load_config() or {}
+            port_val = int((cfg.get("web") or {}).get("port") or 8765)
+        except Exception:
+            port_val = 8765
     _write_json_atomic(CHAT_CONFIG_FILE, {
         "tray_enabled": bool(enabled),
+        "panel_port": port_val,
         "updated_at": int(time.time() * 1000)
     })
+
+
+def _pc_chat_read_store_doc(path=CHAT_STORE_FILE):
+    d = _read_json(path)
+    msgs = d.get("messages")
+    cleared_at = int(d.get("cleared_at") or 0)
+    return (list(msgs) if isinstance(msgs, list) else []), cleared_at
 
 
 def _pc_chat_read_list(path):
@@ -3375,25 +3414,142 @@ def _pc_chat_read_list(path):
     return list(msgs) if isinstance(msgs, list) else []
 
 
+def pc_chat_get_cleared_at():
+    with CHAT_LOCK:
+        _, cleared_at = _pc_chat_read_store_doc(CHAT_STORE_FILE)
+        return cleared_at
+
+
+def _pc_chat_enqueue_broadcast_locked(entries):
+    """Кладёт ответы ребёнка в НЕЗАВИСИМЫЕ очереди всех активных каналов (VPS, MQTT и др.),
+    чтобы один транспорт не мог «украсть» сообщение у другого."""
+    if not entries:
+        return
+    now_m = time.monotonic()
+    for entry in entries:
+        mid = str(entry.get("id") or "")
+        _CHAT_BROADCAST_QUEUE.append(entry)
+        _CHAT_RECENT_OUTBOUND.append((now_m, entry))
+        for ch_id, q in _CHAT_CHANNEL_QUEUES.items():
+            seen = _CHAT_CHANNEL_SEEN_IDS.setdefault(ch_id, set())
+            if mid and mid in seen:
+                continue
+            q.append(entry)
+            if len(q) > 60:
+                del q[:-60]
+    if len(_CHAT_BROADCAST_QUEUE) > 60:
+        del _CHAT_BROADCAST_QUEUE[:-60]
+    cutoff = now_m - 90.0
+    _CHAT_RECENT_OUTBOUND[:] = [(t, e) for (t, e) in _CHAT_RECENT_OUTBOUND if t >= cutoff][-60:]
+
+
+def pc_chat_pop_channel_events(channel_id):
+    """Возвращает (new_pc_msgs, pending_clear_ts) строго для конкретного канала (vps / mqtt_*).
+    Сначала собирает все файловые исходящие, затем отдаёт накопленные события только этому каналу."""
+    pc_chat_drain_outbox()
+    with CHAT_LOCK:
+        is_new_channel = channel_id not in _CHAT_CHANNEL_QUEUES
+        q = _CHAT_CHANNEL_QUEUES.setdefault(channel_id, [])
+        seen = _CHAT_CHANNEL_SEEN_IDS.setdefault(channel_id, set())
+        if is_new_channel and _CHAT_RECENT_OUTBOUND:
+            now_m = time.monotonic()
+            for t, e in _CHAT_RECENT_OUTBOUND:
+                if now_m - t <= 60.0:
+                    mid = str(e.get("id") or "")
+                    if mid and mid not in seen:
+                        q.append(e)
+        msgs = []
+        for e in q:
+            mid = str(e.get("id") or "")
+            if mid and mid in seen:
+                continue
+            if mid:
+                seen.add(mid)
+            msgs.append(e)
+        q.clear()
+        if len(seen) > 300:
+            _CHAT_CHANNEL_SEEN_IDS[channel_id] = set(list(seen)[-180:])
+        clear_ts = int(_CHAT_CHANNEL_CLEAR_EVENTS.pop(channel_id, 0) or 0)
+    return msgs, clear_ts
+
+
+def pc_chat_clear(cleared_at=0):
+    """Полностью очищает историю чата на детском ПК и ставит метку времени cleared_at."""
+    now_ms = max(int(cleared_at or 0), int(time.time() * 1000))
+    with CHAT_LOCK:
+        _write_json_atomic(CHAT_STORE_FILE, {
+            "messages": [],
+            "cleared_at": now_ms,
+            "updated_at": now_ms
+        })
+        try:
+            if os.path.exists(CHAT_OUTBOX_FILE):
+                _write_json_atomic(CHAT_OUTBOX_FILE, {"messages": [], "updated_at": now_ms})
+        except Exception:
+            pass
+        try:
+            if os.path.isdir(CHAT_OUTBOX_DIR):
+                for fn in os.listdir(CHAT_OUTBOX_DIR):
+                    fp = os.path.join(CHAT_OUTBOX_DIR, fn)
+                    if os.path.isfile(fp):
+                        try:
+                            os.remove(fp)
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+        _CHAT_BROADCAST_QUEUE.clear()
+        _CHAT_RECENT_OUTBOUND.clear()
+        for ch_id in list(_CHAT_CHANNEL_QUEUES.keys()):
+            _CHAT_CHANNEL_QUEUES[ch_id].clear()
+            _CHAT_CHANNEL_CLEAR_EVENTS[ch_id] = now_ms
+    return {"ok": True, "cleared_at": now_ms}
+
+
 def pc_chat_drain_outbox():
-    """Переносит ответы ребёнка из CHAT_OUTBOX_FILE (пишет агент сеанса) в CHAT_STORE_FILE (ведёт служба).
-    Возвращает список новых сообщений для мгновенной рассылки родителю."""
+    """Переносит ответы ребёнка из CHAT_OUTBOX_DIR (уникальные файлы без конфликта прав)
+    и legacy CHAT_OUTBOX_FILE в CHAT_STORE_FILE. Возвращает список новых сообщений."""
     new_items = []
     with CHAT_LOCK:
-        outbox = _pc_chat_read_list(CHAT_OUTBOX_FILE)
-        if not outbox:
+        raw_outbox = []
+        drop_files_to_remove = []
+        try:
+            if os.path.isdir(CHAT_OUTBOX_DIR):
+                for fn in sorted(os.listdir(CHAT_OUTBOX_DIR)):
+                    if not fn.endswith(".json"):
+                        continue
+                    fp = os.path.join(CHAT_OUTBOX_DIR, fn)
+                    d = _read_json(fp)
+                    if d:
+                        if isinstance(d.get("messages"), list):
+                            raw_outbox.extend(d["messages"])
+                        elif d.get("text"):
+                            raw_outbox.append(d)
+                        drop_files_to_remove.append(fp)
+        except Exception:
+            pass
+
+        legacy_outbox = _pc_chat_read_list(CHAT_OUTBOX_FILE)
+        if legacy_outbox:
+            raw_outbox.extend(legacy_outbox)
+
+        if not raw_outbox:
             return []
-        store = _pc_chat_read_list(CHAT_STORE_FILE)
+
+        store, cleared_at = _pc_chat_read_store_doc(CHAT_STORE_FILE)
         seen_ids = {str(m.get("id", "")) for m in store if isinstance(m, dict)}
-        for m in outbox:
+        for m in raw_outbox:
             if not isinstance(m, dict):
                 continue
             mid = str(m.get("id") or "").strip()
             txt = str(m.get("text") or "").strip()
             if not txt:
                 continue
+            ts_val = int(m.get("ts") or int(time.time() * 1000))
+            if cleared_at > 0 and ts_val <= cleared_at:
+                continue
             if not mid:
-                mid = "pc_%d_%s" % (int(time.time() * 1000), secrets.token_hex(3))
+                mid = "pc_%d_%s" % (ts_val, secrets.token_hex(3))
             if mid in seen_ids:
                 continue
             seen_ids.add(mid)
@@ -3402,30 +3558,40 @@ def pc_chat_drain_outbox():
                 "sender": str(m.get("sender") or "PC"),
                 "user": str(m.get("user") or "ПК"),
                 "text": txt[:2000],
-                "ts": int(m.get("ts") or int(time.time() * 1000))
+                "ts": ts_val
             }
             store.append(entry)
             new_items.append(entry)
-        store.sort(key=lambda x: int(x.get("ts") or 0))
-        if len(store) > 80:
-            store = store[-80:]
-        _write_json_atomic(CHAT_STORE_FILE, {"messages": store, "updated_at": int(time.time() * 1000)})
-        _write_json_atomic(CHAT_OUTBOX_FILE, {"messages": [], "updated_at": int(time.time() * 1000)})
+
         if new_items:
-            _CHAT_BROADCAST_QUEUE.extend(new_items)
-            if len(_CHAT_BROADCAST_QUEUE) > 40:
-                del _CHAT_BROADCAST_QUEUE[:-40]
+            store.sort(key=lambda x: int(x.get("ts") or 0))
+            if len(store) > 80:
+                store = store[-80:]
+            _write_json_atomic(CHAT_STORE_FILE, {
+                "messages": store,
+                "cleared_at": cleared_at,
+                "updated_at": int(time.time() * 1000)
+            })
+            _pc_chat_enqueue_broadcast_locked(new_items)
+
+        for fp in drop_files_to_remove:
+            try:
+                os.remove(fp)
+            except Exception:
+                pass
+        if legacy_outbox:
+            _write_json_atomic(CHAT_OUTBOX_FILE, {"messages": [], "updated_at": int(time.time() * 1000)})
     return new_items
 
 
 def pc_chat_load_messages(limit=40):
     pc_chat_drain_outbox()
     with CHAT_LOCK:
-        store = _pc_chat_read_list(CHAT_STORE_FILE)
+        store, _ = _pc_chat_read_store_doc(CHAT_STORE_FILE)
     return store[-limit:] if limit > 0 else store
 
 
-def pc_chat_add_message(sender, text, user="", msg_id="", ts=0):
+def pc_chat_add_message(sender, text, user="", msg_id="", ts=0, enqueue_broadcast=False):
     clean_text = str(text or "").strip()[:2000]
     if not clean_text:
         return None
@@ -3435,44 +3601,102 @@ def pc_chat_add_message(sender, text, user="", msg_id="", ts=0):
     now_ms = int(ts or 0) or int(time.time() * 1000)
     entry = {
         "id": mid,
-        "sender": str(sender or "PARENT"),
-        "user": str(user or ("Родитель" if sender == "PARENT" else "ПК")).strip()[:64],
+        "sender": str(sender or "PARENT").upper(),
+        "user": str(user or ("Родитель" if str(sender or "").upper() == "PARENT" else "ПК")).strip()[:64],
         "text": clean_text,
         "ts": now_ms
     }
     with CHAT_LOCK:
-        store = _pc_chat_read_list(CHAT_STORE_FILE)
+        store, cleared_at = _pc_chat_read_store_doc(CHAT_STORE_FILE)
+        if cleared_at > 0 and now_ms <= cleared_at:
+            # Если пришло свежее сообщение с отстающими часами, сдвигаем время на cleared_at + 1
+            now_ms = cleared_at + 1
+            entry["ts"] = now_ms
         if any(isinstance(m, dict) and str(m.get("id", "")) == mid for m in store):
             return entry
         store.append(entry)
         store.sort(key=lambda x: int(x.get("ts") or 0))
         if len(store) > 80:
             store = store[-80:]
-        _write_json_atomic(CHAT_STORE_FILE, {"messages": store, "updated_at": int(time.time() * 1000)})
+        _write_json_atomic(CHAT_STORE_FILE, {
+            "messages": store,
+            "cleared_at": cleared_at,
+            "updated_at": int(time.time() * 1000)
+        })
+        if enqueue_broadcast:
+            _pc_chat_enqueue_broadcast_locked([entry])
     return entry
 
 
-def _pc_chat_agent_append_outbox(user, text):
-    """Вызывается из пользовательского агента при отправке ответа ребёнком на ПК."""
-    clean_text = str(text or "").strip()[:2000]
-    if not clean_text:
-        return None
-    now_ms = int(time.time() * 1000)
-    entry = {
-        "id": "pc_%d_%s" % (now_ms, secrets.token_hex(4)),
-        "sender": "PC",
-        "user": str(user or os.environ.get("USERNAME", "ПК")),
-        "text": clean_text,
-        "ts": now_ms
-    }
+def _pc_chat_agent_send_reply(user, text, existing_entry=None):
+    """Двухконтурная доставка ответа ребёнка из окна чата на ПК в службу:
+    1) Прямой локальный HTTP POST http://127.0.0.1:<port>/api/chat/child_reply (без конфликта прав Windows);
+    2) Резерв: уникальный файл-сообщение в PUB_DIR/chat_outbox/msg_*.json (без перезаписи общего файла)."""
+    if isinstance(existing_entry, dict):
+        entry = dict(existing_entry)
+    else:
+        clean_text = str(text or "").strip()[:2000]
+        if not clean_text:
+            return None, False, "empty"
+        now_ms = int(time.time() * 1000)
+        entry = {
+            "id": "pc_%d_%s" % (now_ms, secrets.token_hex(4)),
+            "sender": "PC",
+            "user": str(user or os.environ.get("USERNAME", "ПК")),
+            "text": clean_text,
+            "ts": now_ms
+        }
+
+    # Контур 1: прямой loopback HTTP в локальную службу Windows (0 проблем с правами файлов)
+    port = 8765
+    try:
+        cfg_d = _read_json(CHAT_CONFIG_FILE)
+        p = int(cfg_d.get("panel_port") or 0)
+        if 1024 <= p <= 65535:
+            port = p
+    except Exception:
+        pass
+    try:
+        body = json.dumps(entry, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/chat/child_reply",
+            data=body,
+            headers={"Content-Type": "application/json; charset=utf-8"},
+            method="POST"
+        )
+        with urllib.request.urlopen(req, timeout=1.5) as resp:
+            if resp.status == 200:
+                return entry, True, "http"
+    except Exception:
+        pass
+
+    # Контур 2: отдельный уникальный файл в папке chat_outbox/ (служба читает и удаляет сама)
+    try:
+        os.makedirs(CHAT_OUTBOX_DIR, exist_ok=True)
+        drop_path = os.path.join(CHAT_OUTBOX_DIR, f"msg_{entry['ts']}_{secrets.token_hex(4)}.json")
+        with open(drop_path, "w", encoding="utf-8") as f:
+            json.dump(entry, f, ensure_ascii=False)
+        return entry, True, "drop_file"
+    except Exception as e1:
+        err_msg = str(e1)
+
+    # Контур 3: совместимость со старым общим файлом
     try:
         outbox = _pc_chat_read_list(CHAT_OUTBOX_FILE)
         outbox.append(entry)
         if len(outbox) > 40:
             outbox = outbox[-40:]
-        _write_json_atomic(CHAT_OUTBOX_FILE, {"messages": outbox, "updated_at": now_ms})
-    except Exception:
-        pass
+        if _write_json_atomic(CHAT_OUTBOX_FILE, {"messages": outbox, "updated_at": entry["ts"]}):
+            return entry, True, "legacy_file"
+    except Exception as e2:
+        err_msg = str(e2)
+
+    return entry, False, err_msg
+
+
+def _pc_chat_agent_append_outbox(user, text):
+    """Обратная совместимость: возвращает созданное сообщение после двухконтурной отправки."""
+    entry, _ok, _via = _pc_chat_agent_send_reply(user, text)
     return entry
 
 
@@ -3645,17 +3869,17 @@ def _start_pc_chat_desktop_agent(user):
             root = tk.Tk()
             root.title("KidsGuard — Сообщение от родителя")
             root.configure(bg="#0F172A")
-            root.geometry("430x460")
-            root.minsize(360, 340)
+            root.geometry("450x510")
+            root.minsize(380, 390)
             root.withdraw()
 
-            # Центрируем окно на экране (правый нижний или центр экрана)
+            # Центрируем окно на экране
             try:
                 sw = root.winfo_screenwidth()
                 sh = root.winfo_screenheight()
-                wx = max(40, (sw - 430) // 2)
-                wy = max(40, (sh - 460) // 2)
-                root.geometry(f"430x460+{wx}+{wy}")
+                wx = max(40, (sw - 450) // 2)
+                wy = max(40, (sh - 510) // 2)
+                root.geometry(f"450x510+{wx}+{wy}")
             except Exception:
                 pass
 
@@ -3670,7 +3894,7 @@ def _start_pc_chat_desktop_agent(user):
             ).pack(anchor="w")
             sub_lbl = tk.Label(
                 header,
-                text=f"ПК • Пользователь: {user} • Напишите ответ или закройте окно",
+                text=f"ПК • Пользователь: {user} • Напишите ответ или нажмите быструю кнопку",
                 bg="#1E293B",
                 fg="#94A3B8",
                 font=("Segoe UI", 9)
@@ -3707,37 +3931,108 @@ def _start_pc_chat_desktop_agent(user):
             footer = tk.Frame(root, bg="#1E293B", padx=12, pady=10)
             footer.pack(fill="x")
 
+            # Строка быстрых ответов в 1 клик (удобно для ребёнка во время игры/уроков)
+            quick_row = tk.Frame(footer, bg="#1E293B")
+            quick_row.pack(fill="x", pady=(0, 8))
+
+            placeholder_text = "Напишите ответ и нажмите Enter..."
+            placeholder_active = [True]
+
             reply_var = tk.StringVar()
             entry = tk.Entry(
                 footer,
                 textvariable=reply_var,
                 bg="#0F172A",
-                fg="#FFFFFF",
+                fg="#64748B",
                 insertbackground="#38BDF8",
                 relief="flat",
+                highlightthickness=1,
+                highlightbackground="#334155",
+                highlightcolor="#38BDF8",
                 font=("Segoe UI", 10)
             )
-            entry.pack(fill="x", ipady=7, pady=(0, 8))
+            entry.pack(fill="x", ipady=8, pady=(0, 6))
+            reply_var.set(placeholder_text)
+
+            def _clear_placeholder(_event=None):
+                if placeholder_active[0]:
+                    placeholder_active[0] = False
+                    reply_var.set("")
+                    entry.configure(fg="#FFFFFF")
+
+            def _restore_placeholder(_event=None):
+                if not reply_var.get().strip():
+                    placeholder_active[0] = True
+                    reply_var.set(placeholder_text)
+                    entry.configure(fg="#64748B")
+
+            entry.bind("<FocusIn>", _clear_placeholder)
+            entry.bind("<FocusOut>", _restore_placeholder)
+
+            status_lbl = tk.Label(
+                footer,
+                text="",
+                bg="#1E293B",
+                fg="#34D399",
+                font=("Segoe UI", 9),
+                anchor="w"
+            )
+            status_lbl.pack(fill="x", pady=(0, 6))
 
             btn_row = tk.Frame(footer, bg="#1E293B")
             btn_row.pack(fill="x")
 
             local_pending = []
+            retry_queue = []
             seen_parent_ids = set()
+            last_cleared_at = [0]
             # При старте агента запоминаем уже существующие старые сообщения,
             # чтобы не всплывать со вчерашними при загрузке Windows.
             try:
-                startup_msgs = _pc_chat_read_list(CHAT_STORE_FILE)
+                startup_msgs, startup_cleared = _pc_chat_read_store_doc(CHAT_STORE_FILE)
+                last_cleared_at[0] = startup_cleared
                 now_ms_start = int(time.time() * 1000)
                 for m in startup_msgs:
                     if isinstance(m, dict) and str(m.get("sender", "")).upper() == "PARENT":
-                        # Если сообщение свежее (< 2 мин), покажем его; старые пометим просмотренными
                         if now_ms_start - int(m.get("ts") or 0) > 120_000:
                             seen_parent_ids.add(str(m.get("id", "")))
             except Exception:
                 pass
 
-            last_render_sig = [""]
+            last_render_sig = [None]
+
+            def _set_status(msg_s, color="#34D399"):
+                try:
+                    status_lbl.configure(text=msg_s, fg=color)
+                except Exception:
+                    pass
+
+            def _force_win32_foreground():
+                """Надёжный перевод фокуса клавиатуры на окно чата поверх игр и браузера на Windows."""
+                try:
+                    root.update_idletasks()
+                    hwnd = int(root.winfo_id())
+                    u32 = ctypes.windll.user32
+                    k32 = ctypes.windll.kernel32
+                    # Для Tkinter нужен родительский top-level HWND
+                    parent_hwnd = u32.GetParent(hwnd)
+                    target_hwnd = parent_hwnd if parent_hwnd else hwnd
+                    fg_hwnd = u32.GetForegroundWindow()
+                    cur_tid = k32.GetCurrentThreadId()
+                    fg_tid = u32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+                    attached = False
+                    if fg_tid and fg_tid != cur_tid:
+                        attached = bool(u32.AttachThreadInput(fg_tid, cur_tid, True))
+                    try:
+                        u32.ShowWindow(target_hwnd, 9)  # SW_RESTORE
+                        u32.BringWindowToTop(target_hwnd)
+                        u32.SetForegroundWindow(target_hwnd)
+                        u32.SetFocus(target_hwnd)
+                    finally:
+                        if attached:
+                            u32.AttachThreadInput(fg_tid, cur_tid, False)
+                except Exception:
+                    pass
 
             def _hide_window():
                 try:
@@ -3757,7 +4052,9 @@ def _start_pc_chat_desktop_agent(user):
                     root.deiconify()
                     root.lift()
                     root.attributes("-topmost", True)
+                    _force_win32_foreground()
                     root.focus_force()
+                    _clear_placeholder()
                     entry.focus_set()
                 except Exception:
                     pass
@@ -3770,7 +4067,7 @@ def _start_pc_chat_desktop_agent(user):
                 msg_text.configure(state="normal")
                 msg_text.delete("1.0", "end")
                 if not msgs:
-                    msg_text.insert("end", "Пока нет сообщений. Напишите родителю ниже.\n", "hint")
+                    msg_text.insert("end", "История чата пуста. Напишите ответ родителю ниже.\n", "hint")
                 else:
                     for m in msgs[-40:]:
                         sender = str(m.get("sender") or "PARENT").upper()
@@ -3793,15 +4090,45 @@ def _start_pc_chat_desktop_agent(user):
                 msg_text.configure(state="disabled")
                 msg_text.see("end")
 
+            def _submit_text(raw_txt):
+                txt = str(raw_txt or "").strip()
+                if not txt:
+                    return
+                created, ok, _via = _pc_chat_agent_send_reply(user, txt)
+                if created:
+                    local_pending.append(created)
+                    if ok:
+                        _set_status("✓ Ответ отправлен родителю", "#34D399")
+                    else:
+                        retry_queue.append(created)
+                        _set_status("⏳ Нет связи со службой — повторяем отправку...", "#F59E0B")
+                    _poll_chat(force_render=True)
+
             def _send_reply(_event=None):
+                if placeholder_active[0]:
+                    return
                 txt = reply_var.get().strip()
                 if not txt:
                     return
                 reply_var.set("")
-                created = _pc_chat_agent_append_outbox(user, txt)
-                if created:
-                    local_pending.append(created)
-                    _poll_chat(force_render=True)
+                _submit_text(txt)
+                entry.focus_set()
+
+            for q_text in ("Ок", "Понял", "Сейчас иду", "5 минут"):
+                tk.Button(
+                    quick_row,
+                    text=q_text,
+                    command=(lambda t=q_text: _submit_text(t)),
+                    bg="#0F172A",
+                    fg="#38BDF8",
+                    activebackground="#0284C7",
+                    activeforeground="#FFFFFF",
+                    relief="flat",
+                    font=("Segoe UI", 9, "bold"),
+                    padx=10,
+                    pady=4,
+                    cursor="hand2"
+                ).pack(side="left", padx=(0, 6))
 
             send_btn = tk.Button(
                 btn_row,
@@ -3813,8 +4140,8 @@ def _start_pc_chat_desktop_agent(user):
                 activeforeground="#FFFFFF",
                 relief="flat",
                 font=("Segoe UI", 10, "bold"),
-                padx=14,
-                pady=6,
+                padx=16,
+                pady=7,
                 cursor="hand2"
             )
             send_btn.pack(side="left")
@@ -3830,22 +4157,41 @@ def _start_pc_chat_desktop_agent(user):
                 relief="flat",
                 font=("Segoe UI", 10),
                 padx=14,
-                pady=6,
+                pady=7,
                 cursor="hand2"
             )
             close_btn.pack(side="right")
 
             entry.bind("<Return>", _send_reply)
+            root.bind("<Button-1>", lambda _e: entry.focus_set())
             root.protocol("WM_DELETE_WINDOW", _hide_window)
 
             def _poll_chat(force_render=False):
                 try:
+                    # 0. Повторная доставка ответов, если служба была на перезапуске
+                    if retry_queue:
+                        still_retry = []
+                        for item in retry_queue:
+                            _, ok_r, _ = _pc_chat_agent_send_reply(user, item.get("text", ""), existing_entry=item)
+                            if not ok_r:
+                                still_retry.append(item)
+                        retry_queue[:] = still_retry
+                        if not retry_queue:
+                            _set_status("✓ Ответ доставлен родителю", "#34D399")
+
                     # 1. Обновляем настройку иконки в трее (по умолчанию False!)
                     cfg_d = _read_json(CHAT_CONFIG_FILE)
                     tray_state["desired"] = bool(cfg_d.get("tray_enabled", False))
 
-                    # 2. Загружаем сообщения от службы + локально отправленные ещё не перенесённые
-                    store_msgs = _pc_chat_read_list(CHAT_STORE_FILE)
+                    # 2. Загружаем сообщения и метку очистки от службы
+                    store_msgs, cleared_at = _pc_chat_read_store_doc(CHAT_STORE_FILE)
+                    if cleared_at > last_cleared_at[0]:
+                        last_cleared_at[0] = cleared_at
+                        local_pending[:] = [pm for pm in local_pending if int(pm.get("ts") or 0) > cleared_at]
+                        seen_parent_ids.clear()
+                        force_render = True
+                        _set_status("История чата очищена родителем", "#94A3B8")
+
                     store_ids = {str(m.get("id", "")) for m in store_msgs if isinstance(m, dict)}
                     merged = list(store_msgs)
                     still_pending = []
@@ -3867,10 +4213,11 @@ def _start_pc_chat_desktop_agent(user):
                                 seen_parent_ids.add(mid)
                                 has_new_parent = True
 
-                    if force_render or merged:
-                        _render_messages(merged)
+                    # Всегда обновляем ленту (включая очистку до пустого списка!)
+                    _render_messages(merged)
 
                     if has_new_parent and _is_active_console_session():
+                        _set_status("Новое сообщение от родителя", "#38BDF8")
                         _show_window(beep=True)
                     elif open_chat_event.is_set():
                         open_chat_event.clear()
@@ -3879,9 +4226,9 @@ def _start_pc_chat_desktop_agent(user):
                             _show_window(beep=False)
                 except Exception:
                     pass
-                root.after(450, _poll_chat)
+                root.after(400, _poll_chat)
 
-            root.after(300, _poll_chat)
+            root.after(250, _poll_chat)
             root.mainloop()
         except Exception:
             pass
@@ -4265,12 +4612,26 @@ def agent_main():
             want_scr = False
         if want_scr and is_console:
             last_scr = time.time()
+            req_w, req_h, req_q = 1280, 720, 82
             try:
                 if os.path.exists(req_path):
+                    try:
+                        with open(req_path, "r", encoding="utf-8") as rf:
+                            raw_req = rf.read().strip()
+                        if raw_req.startswith("{"):
+                            rj = json.loads(raw_req)
+                            if rj.get("w"):
+                                req_w = max(320, min(1920, int(rj["w"]))) // 2 * 2
+                            if rj.get("h"):
+                                req_h = max(180, min(1080, int(rj["h"]))) // 2 * 2
+                            if rj.get("quality"):
+                                req_q = max(40, min(95, int(rj["quality"])))
+                    except Exception:
+                        pass
                     os.remove(req_path)
             except Exception:
                 pass
-            frame = capture_screen_frame(800, 450, quality=65)
+            frame = capture_screen_frame(req_w, req_h, quality=req_q)
             if frame:
                 try:
                     with open(session_scr_path + ".tmp", "wb") as f:
@@ -4790,6 +5151,19 @@ class PanelHandler(http.server.BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(min(n, 65536)) or b"{}")
         except Exception:
             return self._send(400, {"ok": False, "error": "Неверный запрос"})
+        if self.path == "/api/chat/child_reply":
+            # Принимаем ответ ребёнка ТОЛЬКО с локальной петли 127.0.0.1 (от пользовательского окна чата)
+            client_ip = str(self.client_address[0] or "")
+            if client_ip not in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+                return self._send(403, {"ok": False, "error": "loopback_only"})
+            txt = str(data.get("text", "")).strip()
+            if not txt:
+                return self._send(400, {"ok": False, "error": "empty"})
+            u_name = str(data.get("user") or "ПК").strip()[:64]
+            mid = str(data.get("id") or "").strip()
+            ts_val = int(data.get("ts") or 0)
+            entry = pc_chat_add_message("PC", txt, user=u_name, msg_id=mid, ts=ts_val, enqueue_broadcast=True)
+            return self._send(200, {"ok": True, "message": entry})
         if self.path == "/api/login":
             return self._login(data)
         tok, s = self._session()
@@ -4820,7 +5194,7 @@ class PanelHandler(http.server.BaseHTTPRequestHandler):
                          "/api/full_lock", "/api/fulllock_schedule", "/api/add", "/api/delete",
                          "/api/close_tab", "/api/block_tab", "/api/kill_proc",
                          "/api/screenshot_hd", "/api/record_start", "/api/record_stop",
-                         "/api/chat/send", "/api/chat/config", "/api/self_update"):
+                         "/api/chat/send", "/api/chat/config", "/api/chat/clear", "/api/self_update"):
             return self._send(200, panel_mutate(self.path, data))
         self._send(404, {"ok": False})
 
@@ -4896,7 +5270,7 @@ class PanelHandler(http.server.BaseHTTPRequestHandler):
                    cookie=f"hb_session={tok}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200")
 
 
-def panel_screen(force=False, w=640, h=360, quality=60):
+def panel_screen(force=False, w=1280, h=720, quality=82):
     """v6.0: Кадр экрана строго от АКТИВНОГО консольного пользователя Windows.
     Никогда не подменяет экран старым файлом фоновой учётки (например, DONMAX_ 3 дня назад)."""
     req_path = os.path.join(PUB_DIR, "screen_req.flag")
@@ -4916,11 +5290,14 @@ def panel_screen(force=False, w=640, h=360, quality=60):
         agent_online = active_agent is not None
         if force and agent_online:
             try:
+                rw = max(320, min(1920, int(w or 1280))) // 2 * 2
+                rh = max(180, min(1080, int(h or 720))) // 2 * 2
+                rq = max(40, min(95, int(quality or 82)))
                 with open(req_path, "w", encoding="utf-8") as f:
-                    f.write("1")
+                    f.write(json.dumps({"w": rw, "h": rh, "quality": rq}))
             except Exception:
                 pass
-            wait_until = time.time() + 1.8
+            wait_until = time.time() + 2.4
             while time.time() < wait_until:
                 p_fresh, _ = _resolve_active_screen_path(max_age=3.0)
                 if p_fresh and os.path.getmtime(p_fresh) >= started - 0.2:
@@ -5001,8 +5378,9 @@ def panel_state(csrf, full=True):
     active_console = _active_console_agent(agents)
     acct = cfg.get("child_account", "") or detect_active_username(cfg)
     tray_on = pc_chat_tray_enabled(cfg)
+    panel_port = int(web.get("port") or 8765)
     if not os.path.exists(CHAT_CONFIG_FILE):
-        pc_chat_sync_config_file(tray_on)
+        pc_chat_sync_config_file(tray_on, panel_port=panel_port)
     return {
         "csrf": csrf,
         "pc_name": socket.gethostname(),
@@ -5057,6 +5435,7 @@ def panel_state(csrf, full=True):
         "last_screenshot": screenshot_status(),
         "chat_tray_enabled": pc_chat_tray_enabled(cfg),
         "chat_messages": pc_chat_load_messages(limit=35),
+        "chat_cleared_at": pc_chat_get_cleared_at(),
         "self_update": self_update_status(),
         "ts": int(time.time() * 1000)
     }
@@ -5073,11 +5452,14 @@ def panel_mutate(path, data):
         txt = str(data.get("text", "")).strip()
         if not txt:
             return {"ok": False, "error": "Пустое сообщение"}
-        sender_name = str(data.get("sender_name", "Родитель")).strip() or "Родитель"
+        sender_name = str(data.get("sender_name") or data.get("sender") or "Родитель").strip() or "Родитель"
         msg_id = str(data.get("id", "")).strip()
         ts_val = int(data.get("ts") or 0)
         entry = pc_chat_add_message("PARENT", txt, user=sender_name, msg_id=msg_id, ts=ts_val)
         return {"ok": True, "message": entry}
+    if path == "/api/chat/clear":
+        cleared_at = int(data.get("cleared_at") or data.get("clearedAt") or 0)
+        return pc_chat_clear(cleared_at=cleared_at)
     if path == "/api/chat/config":
         with PANEL_LOCK:
             cfg = load_config()
@@ -5086,7 +5468,8 @@ def panel_mutate(path, data):
             enabled = bool(data.get("tray_enabled", False))
             cfg["chat_tray_enabled"] = enabled
             save_config(cfg)
-            pc_chat_sync_config_file(enabled)
+            port_v = int((cfg.get("web") or {}).get("port") or 8765)
+            pc_chat_sync_config_file(enabled, panel_port=port_v)
             return {"ok": True, "chat_tray_enabled": enabled}
     if path == "/api/screenshot_hd":
         # HD-кадр снимает агент сеанса; ответ придёт в PC_STATE → last_screenshot.
@@ -5626,9 +6009,20 @@ def p2p_vps_bridge_worker(st):
                                 for r in roots:
                                     _ws_send(sock, _mqtt_pub_pkt("%s/pc_screen/%s" % (r, code), scr_json_str, retain=True))
 
-                    # Мгновенная пересылка ответов ребёнка из чата ПК через VPS Relay
+                    # Мгновенная пересылка ответов ребёнка и событий очистки через VPS Relay (независимая очередь)
                     try:
-                        new_pc_msgs = pc_chat_drain_outbox()
+                        new_pc_msgs, pending_clear_ts = pc_chat_pop_channel_events("vps_relay")
+                        if pending_clear_ts > 0:
+                            clr_pkt = json.dumps({
+                                "type": "PC_CHAT_CLEAR",
+                                "pairing_code": code,
+                                "pc_id": pc_id(),
+                                "cleared_at": pending_clear_ts,
+                                "ts": int(time.time() * 1000)
+                            }, ensure_ascii=False)
+                            for r in roots:
+                                _ws_send(sock, _mqtt_pub_pkt("%s/pc_chat/%s" % (r, code), clr_pkt, retain=False))
+                            last_pub = 0.0
                         if new_pc_msgs:
                             for cm in new_pc_msgs:
                                 chat_pkt = json.dumps({
@@ -5746,10 +6140,15 @@ def p2p_vps_bridge_worker(st):
                             request_record("start", data.get("fps", 10), data.get("quality", 85))
                         if action == "/api/record_stop":
                             request_record("stop")
-                        if action in ("/api/chat/send", "/api/chat/config"):
+                        if action in ("/api/chat/send", "/api/chat/config", "/api/chat/clear"):
                             panel_mutate(action, data)
                         if action == "/api/screen":
-                            scr_res = panel_screen(force=True)
+                            scr_res = panel_screen(
+                                force=True,
+                                w=data.get("w") or 1280,
+                                h=data.get("h") or 720,
+                                quality=data.get("quality") or 82
+                            )
                             if scr_res.get("ok"):
                                 scr_json_str = json.dumps({
                                     "type": "PC_SCREEN",
@@ -5772,7 +6171,7 @@ def p2p_vps_bridge_worker(st):
                                       "/api/close_tab", "/api/block_tab", "/api/kill_proc", "/api/sync",
                                       "/api/stream_start", "/api/screen", "/api/screenshot_hd",
                                       "/api/record_start", "/api/record_stop",
-                                      "/api/chat/send", "/api/chat/config"):
+                                      "/api/chat/send", "/api/chat/config", "/api/chat/clear", "/api/self_update"):
                             is_sync = action == "/api/sync"
                             state_payload = panel_state("p2p", full=is_sync)
                             state_payload["type"] = "PC_STATE"
@@ -5893,9 +6292,21 @@ def p2p_bridge_worker(st, host, port):
                             for r in roots:
                                 sock.sendall(_mqtt_pub_pkt(f"{r}/pc_screen/{code}", scr_json_str, retain=True))
 
-                # Мгновенная пересылка ответов ребёнка из чата ПК через MQTT-брокер
+                # Мгновенная пересылка ответов ребёнка и событий очистки через MQTT-брокер (независимая очередь)
                 try:
-                    new_pc_msgs = pc_chat_drain_outbox()
+                    mqtt_ch_key = f"mqtt_{host}:{port}"
+                    new_pc_msgs, pending_clear_ts = pc_chat_pop_channel_events(mqtt_ch_key)
+                    if pending_clear_ts > 0:
+                        clr_pkt = json.dumps({
+                            "type": "PC_CHAT_CLEAR",
+                            "pairing_code": code,
+                            "pc_id": pc_id(),
+                            "cleared_at": pending_clear_ts,
+                            "ts": int(time.time() * 1000)
+                        }, ensure_ascii=False)
+                        for r in roots:
+                            sock.sendall(_mqtt_pub_pkt(f"{r}/pc_chat/{code}", clr_pkt, retain=False))
+                        last_pub = 0.0
                     if new_pc_msgs:
                         for cm in new_pc_msgs:
                             chat_pkt = json.dumps({
@@ -5986,11 +6397,16 @@ def p2p_bridge_worker(st, host, port):
                                 request_record("start", data.get("fps", 10), data.get("quality", 85))
                             if action == "/api/record_stop":
                                 request_record("stop")
-                            if action in ("/api/chat/send", "/api/chat/config"):
+                            if action in ("/api/chat/send", "/api/chat/config", "/api/chat/clear"):
                                 panel_mutate(action, data)
                             if action == "/api/screen":
                                 # Снимок — просмотр, не изменение правил: пароль панели не требуем.
-                                scr_res = panel_screen(force=True)
+                                scr_res = panel_screen(
+                                    force=True,
+                                    w=data.get("w") or 1280,
+                                    h=data.get("h") or 720,
+                                    quality=data.get("quality") or 82
+                                )
                                 if scr_res.get("ok"):
                                     scr_json_str = json.dumps({
                                         "type": "PC_SCREEN",
@@ -6010,7 +6426,7 @@ def p2p_bridge_worker(st, host, port):
                                           "/api/close_tab", "/api/block_tab", "/api/kill_proc", "/api/sync",
                                           "/api/stream_start", "/api/screen", "/api/screenshot_hd",
                                           "/api/record_start", "/api/record_stop",
-                                          "/api/chat/send", "/api/chat/config", "/api/self_update"):
+                                          "/api/chat/send", "/api/chat/config", "/api/chat/clear", "/api/self_update"):
                                 is_sync = action == "/api/sync"
                                 state_payload = panel_state("p2p", full=is_sync)
                                 state_payload["type"] = "PC_STATE"

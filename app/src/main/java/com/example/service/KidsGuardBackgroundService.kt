@@ -46,6 +46,33 @@ class KidsGuardBackgroundService : Service() {
   private lateinit var cloudSync: CloudSyncManager
   private var activeChildId: Long = 0L
   private var isGpsTrackingStarted = false
+  private var wifiLock: android.net.wifi.WifiManager.WifiLock? = null
+
+  private fun acquireChildWifiLockIfNeeded() {
+    try {
+      if (wifiLock?.isHeld == true) return
+      val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager ?: return
+      val lockMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+      } else {
+        @Suppress("DEPRECATION")
+        android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF
+      }
+      wifiLock = wm.createWifiLock(lockMode, "KidsGuard:ChildWifiKeepAlive").apply {
+        setReferenceCounted(false)
+        acquire()
+      }
+    } catch (e: Exception) {
+      Log.w(TAG, "WifiLock acquire notice: ${e.message}")
+    }
+  }
+
+  private fun releaseChildWifiLock() {
+    try {
+      if (wifiLock?.isHeld == true) wifiLock?.release()
+    } catch (_: Exception) {}
+    wifiLock = null
+  }
 
   // Окно измерения расхода энергии приложения начинается при отключении зарядки.
   // При подключении или отключении зарядки мгновенно будим сокет и отправляем родителю актуальный заряд и PONG!
@@ -54,8 +81,15 @@ class KidsGuardBackgroundService : Service() {
       when (intent?.action) {
         Intent.ACTION_POWER_CONNECTED -> com.example.util.AppEnergyMeter.reset(applicationContext)
         Intent.ACTION_POWER_DISCONNECTED -> com.example.util.AppEnergyMeter.startWindow(applicationContext)
+        Intent.ACTION_BATTERY_LOW,
+        Intent.ACTION_BATTERY_OKAY,
+        PowerManager.ACTION_POWER_SAVE_MODE_CHANGED -> {
+          // При просадке заряда или включении/выключении энергосбережения сразу страхуем Doze-сторож и JobScheduler
+          com.example.receiver.KidsGuardWatchdogReceiver.scheduleWatchdog(applicationContext)
+          KidsGuardBootJobService.scheduleAll(applicationContext)
+        }
       }
-      wakeSocketAndSendHeartbeatNow("POWER_STATE_CHANGED")
+      wakeSocketAndSendHeartbeatNow(intent?.action ?: "POWER_STATE_CHANGED")
     }
   }
 
@@ -129,7 +163,7 @@ class KidsGuardBackgroundService : Service() {
             startGpsTracking(requestImmediateFix = false)
           }
           if (intent.action == Intent.ACTION_USER_PRESENT) {
-            com.example.util.ChildUpdatePromptOverlay.showIfPendingOnUnlock(applicationContext)
+            // Pro 15: Не показываем навязчивые всплывающие окна обновления поверх экрана ребёнка при разблокировке.
             serviceScope.launch(Dispatchers.IO) {
               delay(900L)
               com.example.location.SystemLocationController.executePendingOnUnlockIfAny(applicationContext) { ok, _ ->
@@ -169,18 +203,45 @@ class KidsGuardBackgroundService : Service() {
         activeChildId = cid
 
         com.example.data.cloud.DirectP2pSocketEngine.appContext = applicationContext
+        com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(bootCfg.allowMobileData)
+        if (bootCfg.pairingCode.length >= 6) {
+          com.example.data.cloud.DirectP2pSocketEngine.updateBoundPairingCode(bootCfg.pairingCode)
+          com.example.data.cloud.FirestoreCloudBridge.startChildCommandListener(applicationContext, cid, bootCfg.pairingCode)
+        }
         com.example.data.cloud.DirectP2pSocketEngine.startEngine("CHILD", cid)
-        if (reason != "SCREEN_OFF") {
-          com.example.data.cloud.DirectP2pSocketEngine.ensureConnectedAndWake()
-        }
-        val batt = readBatteryLevel()
-        if (batt in 1..100) {
-          dao.updateChildBattery(cid, batt)
-          cloudSync.upsertBatteryLevel(cid, batt)
-        }
-        com.example.data.cloud.RealtimeCloudRelay.publishChildPong(cid)
-        if (!DeviceUsageTracker.isInteractive(applicationContext)) {
-          cloudSync.updateActiveAppOnly(cid, buildStandbyScreenOffLabel(batt))
+        if (com.example.data.cloud.DirectP2pSocketEngine.isChildNetworkAllowedNow()) {
+          acquireChildWifiLockIfNeeded()
+          val batt = readBatteryLevel()
+          if (batt in 1..100) {
+            dao.updateChildBattery(cid, batt)
+            cloudSync.upsertBatteryLevel(cid, batt)
+          }
+          val standbyLabel = if (!DeviceUsageTracker.isInteractive(applicationContext)) {
+            buildStandbyScreenOffLabel(batt)
+          } else ""
+          // Pro 15: Мгновенный подтверждённый облачный пульс в Firebase Firestore при смене экрана
+          com.example.data.cloud.FirestoreCloudBridge.publishConfirmedChildPulse(
+            context = applicationContext,
+            childId = cid,
+            rawPairingCode = bootCfg.pairingCode,
+            pulseSource = "SCREEN_$reason",
+            standbyTextOverride = standbyLabel
+          )
+          if (reason != "SCREEN_OFF" && !com.example.data.cloud.DirectP2pSocketEngine.hasHealthyLiveWan(maxSilentMs = 95_000L)) {
+            com.example.data.cloud.DirectP2pSocketEngine.probeOrReconnectWanForWake(
+              maxProbeWaitMs = 2_500L,
+              maxReconnectWaitMs = 6_000L
+            )
+          }
+          com.example.data.cloud.RealtimeCloudRelay.publishChildPong(cid)
+          if (standbyLabel.isNotBlank()) {
+            cloudSync.updateActiveAppOnly(cid, standbyLabel)
+          }
+        } else {
+          KidsGuardBootJobService.scheduleWaitForNetworkReturn(
+            applicationContext,
+            wifiOnly = !bootCfg.allowMobileData
+          )
         }
       } catch (_: Exception) {}
     }
@@ -203,6 +264,9 @@ class KidsGuardBackgroundService : Service() {
       val filter = android.content.IntentFilter().apply {
         addAction(Intent.ACTION_POWER_CONNECTED)
         addAction(Intent.ACTION_POWER_DISCONNECTED)
+        addAction(Intent.ACTION_BATTERY_LOW)
+        addAction(Intent.ACTION_BATTERY_OKAY)
+        addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
       }
       androidx.core.content.ContextCompat.registerReceiver(
         applicationContext,
@@ -224,9 +288,16 @@ class KidsGuardBackgroundService : Service() {
   override fun onCreate() {
     super.onCreate()
     isRunning = true
+    instance = this
+    com.example.util.BootPrefs.recordBackgroundStartupForVersion(
+      applicationContext,
+      com.example.BuildConfig.VERSION_CODE,
+      "BACKGROUND_SERVICE"
+    )
     createNotificationChannel()
     registerPowerMeter()
     registerScreenOffReceiver()
+    acquireChildWifiLockIfNeeded()
     // Проекция экрана не может быть активна сразу при старте процесса (токен согласия
     // хранится только в памяти). Не объявляем MEDIA_PROJECTION FGS без реальной проекции —
     // иначе система всё время считает приложение «транслирующим экран» и держит его в разряде.
@@ -338,7 +409,206 @@ class KidsGuardBackgroundService : Service() {
     if (!isGpsTrackingStarted && com.example.location.LiveLocationTracker.isGpsTrackingAllowed) {
       startGpsTracking(requestImmediateFix = false)
     }
+    acquireChildWifiLockIfNeeded()
+    if (intent?.getBooleanExtra("POST_UPDATE_RECOVERY", false) == true) {
+      runPostUpdateBackgroundRecovery(activeChildId.takeIf { it > 0L } ?: 1L)
+    } else if (intent?.getBooleanExtra("KEEPALIVE_PULSE", false) == true) {
+      val lockRepair = intent.getBooleanExtra("LOCK_NEEDS_REPAIR", false)
+      runDozeKeepalivePulse(activeChildId.takeIf { it > 0L } ?: 1L, lockNeedsRepair = lockRepair)
+    }
     return START_STICKY
+  }
+
+  private val dozeKeepalivePulseRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+
+  /**
+   * v3.3.37 Pro 14: Doze-устойчивый системный пульс (каждые 90с от AlarmManager) внутри Foreground-службы.
+   * Работает без 10-секундного лимита BroadcastReceiver:
+   * - Если EMQX + HiveMQ живы -> шлёт MQTT PINGREQ и отпускает WakeLock за ~150-400 мс.
+   * - Если сокет оборван в глубоком сне MIUI/HyperOS -> держит WakeLock до 16с, чтобы Wi-Fi успел
+   *   проснуться, завершить TLS-рукопожатие + CONNACK и отправить свежий CHILD_PONG родителю!
+   */
+  fun runDozeKeepalivePulse(initialChildId: Long, lockNeedsRepair: Boolean = false) {
+    if (!dozeKeepalivePulseRunning.compareAndSet(false, true)) return
+    serviceScope.launch(Dispatchers.IO) {
+      var wakeLock: android.os.PowerManager.WakeLock? = null
+      try {
+        val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+        wakeLock = pm?.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "KidsGuard:DozeKeepalivePulse")?.apply {
+          setReferenceCounted(false)
+          acquire(16_000L)
+        }
+        val bootCfg = com.example.util.BootPrefs.load(applicationContext)
+        val cid = initialChildId.takeIf { it > 0L }
+          ?: activeChildId.takeIf { it > 0L }
+          ?: bootCfg.childId.takeIf { it > 0L }
+          ?: 1L
+        activeChildId = cid
+
+        com.example.data.cloud.DirectP2pSocketEngine.appContext = applicationContext
+        com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(bootCfg.allowMobileData)
+        if (bootCfg.pairingCode.length >= 6) {
+          com.example.data.cloud.DirectP2pSocketEngine.updateBoundPairingCode(bootCfg.pairingCode)
+          com.example.data.cloud.FirestoreCloudBridge.startChildCommandListener(applicationContext, cid, bootCfg.pairingCode)
+        }
+        com.example.data.cloud.DirectP2pSocketEngine.startEngine("CHILD", cid)
+        KidsGuardBootJobService.schedulePeriodic(applicationContext)
+
+        if (lockNeedsRepair || (com.example.util.BootPrefs.isDeviceLocked(applicationContext) &&
+            !(KidsGuardAccessibilityService.isTotalLockOverlayShowing() || LockOverlayService.isShowingTotalLockOverlay))
+        ) {
+          com.example.data.cloud.RealtimeCloudRelay.setLocalAuthoritativeLock(cid, true)
+          com.example.util.DeviceTotalLockManager.enforceTotalLock(
+            applicationContext,
+            com.example.util.BootPrefs.getDeviceLockReason(applicationContext),
+            persistToBootPrefs = false
+          )
+        }
+
+        if (com.example.data.cloud.DirectP2pSocketEngine.isChildNetworkAllowedNow()) {
+          acquireChildWifiLockIfNeeded()
+          // Pro 15: 1) ОСНОВНОЙ канал — подтверждённый облачный пульс Firebase + разбор очереди команд
+          val cloudOk = com.example.data.cloud.FirestoreCloudBridge.publishConfirmedChildPulse(
+            context = applicationContext,
+            childId = cid,
+            rawPairingCode = bootCfg.pairingCode,
+            pulseSource = "FGS_DOZE_PULSE"
+          )
+          // 2) Резервный канал MQTT
+          val hadLiveBefore = com.example.data.cloud.DirectP2pSocketEngine.hasHealthyChildCompatibleWan(maxSilentMs = 95_000L)
+          val wanReady = com.example.data.cloud.DirectP2pSocketEngine.performDozeKeepalivePulse(
+            maxProbeWaitMs = 2_000L,
+            maxReconnectWaitMs = 7_500L
+          )
+          if (wanReady && !hadLiveBefore) {
+            com.example.data.cloud.RealtimeCloudRelay.hydrateCacheFromLocalDbIfEmpty()
+            com.example.data.cloud.RealtimeCloudRelay.publishChildPong(cid)
+          } else if (!cloudOk && !wanReady) {
+            KidsGuardBootJobService.scheduleWaitForNetworkReturn(
+              applicationContext,
+              wifiOnly = !bootCfg.allowMobileData
+            )
+          }
+          Log.d(TAG, "DozeKeepalivePulse Pro15 complete (childId=$cid, cloudOk=$cloudOk, wanReady=$wanReady, brokers=${com.example.data.cloud.DirectP2pSocketEngine.getConnectedChildWanSummary()})")
+        } else {
+          KidsGuardBootJobService.scheduleWaitForNetworkReturn(
+            applicationContext,
+            wifiOnly = !bootCfg.allowMobileData
+          )
+        }
+      } catch (e: Exception) {
+        Log.w(TAG, "DozeKeepalivePulse warning: ${e.message}")
+      } finally {
+        dozeKeepalivePulseRunning.set(false)
+        try {
+          if (wakeLock?.isHeld == true) wakeLock.release()
+        } catch (_: Exception) {}
+      }
+    }
+  }
+
+  /**
+   * v3.3.37 Pro 13: Полное фоновое восстановление после обновления APK (MY_PACKAGE_REPLACED)
+   * внутри Foreground-службы (без 10-секундного ANR-лимита BroadcastReceiver!):
+   * ждём настоящего CONNACK, отправляем обновлённую версию, уведомление и серию живых CHILD_PONG (+0с, +3с, +8с).
+   */
+  private fun runPostUpdateBackgroundRecovery(initialChildId: Long) {
+    serviceScope.launch(Dispatchers.IO) {
+      try {
+        val dao = KidsGuardDatabase.getDatabase(applicationContext).kidsGuardDao()
+        val bootCfg = com.example.util.BootPrefs.load(applicationContext)
+        val cfg = dao.getFamilyConfigOnce()
+        val cid = initialChildId.takeIf { it > 0L }
+          ?: cfg?.thisDeviceChildId?.takeIf { it > 0L }
+          ?: bootCfg.childId.takeIf { it > 0L }
+          ?: dao.getAllChildrenOnce().firstOrNull()?.id
+          ?: 1L
+        activeChildId = cid
+
+        val unifiedBuildVer = com.example.util.CoreEngineHotUpdater.syncUnifiedBuildConfigVersion(applicationContext, cid)
+        val apkVer = com.example.util.AppVersionInfo.installedApkVersion(applicationContext)
+        val childRow = dao.getChildByIdOnce(cid) ?: dao.getAllChildrenOnce().firstOrNull()
+        val resolvedCode = childRow?.pairingCode?.trim()?.takeIf { it.length >= 6 }
+          ?: com.example.util.BootPrefs.getPairingCode(applicationContext)
+        val effectiveAllowMobile = childRow?.allowMobileData ?: bootCfg.allowMobileData
+
+        com.example.data.cloud.DirectP2pSocketEngine.appContext = applicationContext
+        com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(effectiveAllowMobile)
+        if (resolvedCode.length >= 6) {
+          com.example.util.BootPrefs.savePairingCode(applicationContext, resolvedCode)
+          com.example.data.cloud.DirectP2pSocketEngine.updateBoundPairingCode(resolvedCode)
+          com.example.data.cloud.FirestoreCloudBridge.startChildCommandListener(
+            applicationContext,
+            cid,
+            resolvedCode
+          )
+        }
+        com.example.data.cloud.DirectP2pSocketEngine.startEngine("CHILD", cid)
+
+        // Pro 15: Первичная фиксация онлайна в Firebase Firestore после обновления APK
+        val cloudOk = com.example.data.cloud.FirestoreCloudBridge.publishConfirmedChildPulse(
+          context = applicationContext,
+          childId = cid,
+          rawPairingCode = resolvedCode,
+          pulseSource = "POST_UPDATE_RECOVERY"
+        )
+
+        val wanReady = if (com.example.data.cloud.DirectP2pSocketEngine.isChildNetworkAllowedNow()) {
+          com.example.data.cloud.DirectP2pSocketEngine.probeOrReconnectWanForWake(
+            forceResetFirst = false,
+            maxProbeWaitMs = 3_500L,
+            maxReconnectWaitMs = 14_000L
+          )
+        } else {
+          KidsGuardBootJobService.scheduleWaitForNetworkReturn(applicationContext, wifiOnly = !effectiveAllowMobile)
+          false
+        }
+        Log.i(TAG, "Post-update FGS probe finished (childId=$cid, cloudOk=$cloudOk, wanReady=$wanReady, ver=$apkVer)")
+
+        val batt = readBatteryLevel()
+        dao.updateChildAppVersion(cid, apkVer)
+        dao.setChildUpdatePending(cid, false)
+        if (batt in 1..100) dao.updateChildBattery(cid, batt)
+
+        cloudSync.syncChildAppVersion(cid, apkVer)
+        if (batt in 1..100) cloudSync.upsertBatteryLevel(cid, batt)
+        if (childRow != null) {
+          val updated = childRow.copy(
+            appVersion = unifiedBuildVer,
+            updatePending = false,
+            batteryLevel = if (batt in 1..100) batt else childRow.batteryLevel
+          )
+          com.example.data.cloud.RealtimeCloudRelay.replaceCachedChildProfile(updated)
+          cloudSync.upsertChildProfile(updated)
+        }
+        com.example.data.cloud.RealtimeCloudRelay.publishChildPong(cid)
+
+        val childName = childRow?.name ?: "Ребёнок #$cid"
+        val alert = com.example.data.model.AlertNotificationEntity(
+          childId = cid,
+          type = "REMOTE_UPDATE_COMPLETED",
+          title = "✅ Обновление установлено у «$childName»",
+          message = "Устройство «$childName» обновилось до v$unifiedBuildVer и автоматически вышло на связь в фоне.",
+          extraPayload = unifiedBuildVer,
+          timestamp = System.currentTimeMillis()
+        )
+        dao.insertAlert(alert)
+        cloudSync.sendAlert(alert)
+
+        delay(3_000L)
+        if (KidsGuardAccessibilityService.instance == null) {
+          com.example.util.DeviceSecurityPermissionHelper.restoreAccessibilityServiceAfterOta(applicationContext)
+        }
+        com.example.data.cloud.RealtimeCloudRelay.publishChildPong(cid)
+        KidsGuardAccessibilityService.instance?.triggerImmediateCaptureNow()
+
+        delay(5_000L)
+        com.example.data.cloud.RealtimeCloudRelay.publishChildPong(cid)
+        KidsGuardAccessibilityService.instance?.triggerImmediateCaptureNow()
+      } catch (e: Exception) {
+        Log.e(TAG, "runPostUpdateBackgroundRecovery error: ${e.message}")
+      }
+    }
   }
 
   override fun onTaskRemoved(rootIntent: Intent?) {
@@ -376,6 +646,16 @@ class KidsGuardBackgroundService : Service() {
         }
         com.example.data.cloud.DirectP2pSocketEngine.appContext = applicationContext
         try {
+          if (initialBootCfg.pairingCode.length >= 6) {
+            com.example.data.cloud.DirectP2pSocketEngine.updateBoundPairingCode(initialBootCfg.pairingCode)
+            com.example.data.cloud.FirestoreCloudBridge.startChildCommandListener(applicationContext, activeChildId, initialBootCfg.pairingCode)
+            com.example.data.cloud.FirestoreCloudBridge.publishConfirmedChildPulse(
+              context = applicationContext,
+              childId = activeChildId,
+              rawPairingCode = initialBootCfg.pairingCode,
+              pulseSource = "FGS_BOOT_START"
+            )
+          }
           com.example.data.cloud.DirectP2pSocketEngine.startEngine("CHILD", activeChildId)
           com.example.data.cloud.DirectP2pSocketEngine.ensureConnectedAndWake()
           com.example.data.cloud.RealtimeCloudRelay.publishChildPong(activeChildId)
@@ -891,32 +1171,47 @@ class KidsGuardBackgroundService : Service() {
           } catch (e: Exception) {
             Log.e(TAG, "Battery sync error: ${e.message}")
           }
-          // Ультра-экономный единый пульс: раз в 2.5 мин при активном экране, раз в 5 мин при выключенном.
+          // Pro 15: Подтверждённый облачный пульс Firebase + резервный MQTT (дублируется аппаратным AlarmManager в Doze!)
           try {
+            val bootCfgNow = com.example.util.BootPrefs.load(applicationContext)
             com.example.data.cloud.DirectP2pSocketEngine.appContext = applicationContext
+            if (bootCfgNow.pairingCode.length >= 6) {
+              com.example.data.cloud.DirectP2pSocketEngine.updateBoundPairingCode(bootCfgNow.pairingCode)
+              if (activeChildId > 0) {
+                com.example.data.cloud.FirestoreCloudBridge.startChildCommandListener(applicationContext, activeChildId, bootCfgNow.pairingCode)
+              }
+            }
             if (activeChildId > 0) {
               com.example.data.cloud.DirectP2pSocketEngine.startEngine("CHILD", activeChildId)
             }
             if (com.example.data.cloud.DirectP2pSocketEngine.isChildNetworkAllowedNow()) {
-              val wanHealthy = com.example.data.cloud.DirectP2pSocketEngine.hasHealthyLiveWan(maxSilentMs = 240_000L)
-              if (!wanHealthy) {
-                com.example.data.cloud.DirectP2pSocketEngine.probeOrReconnectWanForWake(
-                  maxProbeWaitMs = 3_500L,
-                  maxReconnectWaitMs = 8_000L
+              acquireChildWifiLockIfNeeded()
+              if (activeChildId > 0) {
+                com.example.data.cloud.FirestoreCloudBridge.publishConfirmedChildPulse(
+                  context = applicationContext,
+                  childId = activeChildId,
+                  rawPairingCode = bootCfgNow.pairingCode,
+                  pulseSource = if (screenInteractive) "FGS_LOOP_ACTIVE" else "FGS_LOOP_SLEEP"
                 )
               }
-              if (activeChildId > 0 && com.example.data.cloud.DirectP2pSocketEngine.hasHealthyLiveWan()) {
+              val wanHealthy = com.example.data.cloud.DirectP2pSocketEngine.hasHealthyLiveWan(maxSilentMs = 95_000L)
+              if (!wanHealthy) {
+                com.example.data.cloud.DirectP2pSocketEngine.probeOrReconnectWanForWake(
+                  maxProbeWaitMs = 2_500L,
+                  maxReconnectWaitMs = 6_000L
+                )
+              }
+              if (activeChildId > 0 && com.example.data.cloud.DirectP2pSocketEngine.hasHealthyLiveWan(maxSilentMs = 95_000L)) {
                 com.example.data.cloud.RealtimeCloudRelay.publishChildPong(activeChildId)
               }
             } else {
-              val bootCfgNow = com.example.util.BootPrefs.load(applicationContext)
               KidsGuardBootJobService.scheduleWaitForNetworkReturn(
                 applicationContext,
                 wifiOnly = !bootCfgNow.allowMobileData
               )
             }
           } catch (_: Exception) {}
-          delay(if (screenInteractive) 150_000L else 300_000L)
+          delay(if (screenInteractive) 180_000L else 540_000L)
         }
       }
 
@@ -1484,6 +1779,20 @@ class KidsGuardBackgroundService : Service() {
           }
         }
       }
+
+      // 5. Synchronized Chat Clear listener on Child device (works even when app UI is swiped away)
+      launch(Dispatchers.IO) {
+        com.example.data.cloud.RealtimeCloudRelay.chatClearedFlow.collect { _ ->
+          val cfg = dao.getFamilyConfigOnce()
+          if (cfg?.selectedRole != "CHILD") return@collect
+          try {
+            dao.deleteAllChatMessages()
+          } catch (_: Exception) {}
+          try {
+            FloatingChatOverlayService.dismissOverlay(applicationContext)
+          } catch (_: Exception) {}
+        }
+      }
     }
   }
 
@@ -1878,6 +2187,8 @@ class KidsGuardBackgroundService : Service() {
 
   override fun onDestroy() {
     isRunning = false
+    if (instance === this) instance = null
+    releaseChildWifiLock()
     cancelDozeStandbyPulse()
     // КРИТИЧНО: НЕ отправляем publishChildOffline при остановке/перезапуске фонового сервиса,
     // так как системный KidsGuardAccessibilityService продолжает держать связь 24/7 и тут же перезапустит FGS!
@@ -1903,12 +2214,41 @@ class KidsGuardBackgroundService : Service() {
     @Volatile
     var isRunning = false
 
-    fun start(context: Context, childId: Long = 0L, enableProjectionFgs: Boolean = false): Boolean {
+    @Volatile
+    var instance: KidsGuardBackgroundService? = null
+
+    fun triggerKeepalivePulse(context: Context, childId: Long = 0L, lockNeedsRepair: Boolean = false): Boolean {
+      val running = instance
+      if (isRunning && running != null) {
+        running.runDozeKeepalivePulse(childId, lockNeedsRepair = lockNeedsRepair)
+        return true
+      }
+      return start(
+        context = context,
+        childId = childId,
+        enableProjectionFgs = false,
+        postUpdateRecovery = false,
+        keepalivePulse = true,
+        lockNeedsRepair = lockNeedsRepair
+      )
+    }
+
+    fun start(
+      context: Context,
+      childId: Long = 0L,
+      enableProjectionFgs: Boolean = false,
+      postUpdateRecovery: Boolean = false,
+      keepalivePulse: Boolean = false,
+      lockNeedsRepair: Boolean = false
+    ): Boolean {
+      val intent = Intent(context, KidsGuardBackgroundService::class.java).apply {
+        putExtra("CHILD_ID", childId)
+        putExtra("ENABLE_PROJECTION_FGS", enableProjectionFgs)
+        if (postUpdateRecovery) putExtra("POST_UPDATE_RECOVERY", true)
+        if (keepalivePulse) putExtra("KEEPALIVE_PULSE", true)
+        if (lockNeedsRepair) putExtra("LOCK_NEEDS_REPAIR", true)
+      }
       return try {
-        val intent = Intent(context, KidsGuardBackgroundService::class.java).apply {
-          putExtra("CHILD_ID", childId)
-          putExtra("ENABLE_PROJECTION_FGS", enableProjectionFgs)
-        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
           context.startForegroundService(intent)
         } else {
@@ -1916,8 +2256,16 @@ class KidsGuardBackgroundService : Service() {
         }
         true
       } catch (e: Exception) {
-        Log.e(TAG, "Failed starting KidsGuardBackgroundService: ${e.message}")
-        false
+        Log.w(TAG, "Direct FGS start blocked (${e.javaClass.simpleName}: ${e.message}) -> trying AccessibilityService exemption")
+        val a11yOk = try {
+          KidsGuardAccessibilityService.instance?.startBackgroundServiceFromAccessibility(childId) == true
+        } catch (_: Exception) {
+          false
+        }
+        if (!a11yOk) {
+          Log.e(TAG, "Failed starting KidsGuardBackgroundService: ${e.message}")
+        }
+        a11yOk
       }
     }
 

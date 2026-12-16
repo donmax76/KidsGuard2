@@ -33,10 +33,9 @@ val currentPatch = maxOf(37, versionProps.getProperty("VERSION_PATCH", "37").toI
 val currentBuild = maxOf(1, versionProps.getProperty("VERSION_BUILD", "1").toIntOrNull() ?: 1)
 val currentVerCode = maxOf(10100, versionProps.getProperty("VERSION_CODE", "10100").toIntOrNull() ?: 10100)
 val currentVerName = "$verMajor.$verMinor.$currentPatch Pro"
-// Линейка 3.3.37 Pro 1+: внутренний versionCode строго выше 10099 (10100+), чтобы APK всегда ставился поверх Pro.95/Pro.99.
-val ciRunNum = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()
-val effectiveBuild = if (ciRunNum != null && ciRunNum > currentBuild) ciRunNum else currentBuild
-val effectiveVersionCode = maxOf(10100, currentVerCode, 10099 + effectiveBuild)
+// Единая версия из version.properties для локальной сборки и GitHub Actions (без подмены на GITHUB_RUN_NUMBER=75/77).
+val effectiveBuild = currentBuild
+val effectiveVersionCode = maxOf(10100, currentVerCode)
 val effectiveVersionName = "$currentVerName $effectiveBuild"
 
 android {
@@ -137,7 +136,7 @@ googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.W
 // This makes it easy to add them back in the future if needed.
 dependencies {
   implementation(platform(libs.androidx.compose.bom))
-  // implementation(platform(libs.firebase.bom))
+  implementation(platform(libs.firebase.bom))
   // implementation(libs.accompanist.permissions)
   implementation(libs.androidx.activity.compose)
   // implementation(libs.androidx.camera.camera2)
@@ -161,8 +160,8 @@ dependencies {
   // implementation(libs.coil.compose)
   // implementation(libs.converter.moshi)
   // implementation(libs.firebase.ai)
-  // Uncomment to use Firestore:
-  // implementation(libs.firebase.firestore)
+  // Firebase Firestore (primary 24/7 cloud presence + command queue):
+  implementation(libs.firebase.firestore)
 
   // Uncomment ALL FOUR of the following dependencies together to use Firebase Auth and Google
   // Sign-In via Credential Manager:

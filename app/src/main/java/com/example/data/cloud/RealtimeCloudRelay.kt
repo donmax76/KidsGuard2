@@ -1,5 +1,6 @@
 package com.example.data.cloud
 
+import android.content.Context
 import android.util.Log
 import com.example.BuildConfig
 import com.example.data.model.AlertNotificationEntity
@@ -253,22 +254,36 @@ object RealtimeCloudRelay {
   private val _liveChildrenFlow = MutableStateFlow<List<ChildProfileEntity>>(emptyList())
   val liveChildrenFlow: StateFlow<List<ChildProfileEntity>> = _liveChildrenFlow.asStateFlow()
 
-  // Порог 1080 секунд (18 минут) синхронизирован с ультра-экономным Doze-сторожем (раз в 15 минут при выключенном экране),
-  // чтобы телефон ребёнка оставался на связи («Онлайн • Телефон не используется») в глубоком сне без разряда батареи!
-  private const val CHILD_ONLINE_TIMEOUT_MS = 1_080_000L
+  // Pro 15: 3-уровневый порог связи (Активен <= 5 мин, Спящий режим <= 45 мин, Нет связи > 45 мин).
+  // Согласован с Doze-будильником и облачным пульсом Firebase Firestore, чтобы в спящем режиме телефон
+  // ребёнка честно отображался «В сети (Спящий режим)» без ложного офлайна после закрытия приложения родителя!
+  private const val CHILD_ONLINE_TIMEOUT_MS = 45L * 60L * 1000L
+  private const val CHILD_ACTIVE_WINDOW_MS = 5L * 60L * 1000L
+  private const val PARENT_PRESENCE_PREFS = "kidsguard_parent_presence_v15"
   private val childLastSeenMs = ConcurrentHashMap<Long, Long>()
   // Хранит статус режима ожидания ребёнка: childId -> Pair(isScreenOffStandby, standbyStatusText)
   private val childStandbyStateMap = ConcurrentHashMap<Long, Pair<Boolean, String>>()
   private val _childOnlineFlow = MutableStateFlow<Map<Long, Boolean>>(emptyMap())
   val childOnlineFlow: StateFlow<Map<Long, Boolean>> = _childOnlineFlow.asStateFlow()
+  private val _childLastSeenFlow = MutableStateFlow<Map<Long, Long>>(emptyMap())
+  val childLastSeenFlow: StateFlow<Map<Long, Long>> = _childLastSeenFlow.asStateFlow()
   private val presenceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+  @Volatile
+  private var presenceHydratedFromDisk = false
 
   fun isChildInStandbyScreenOff(childId: Long): Boolean {
     if (childId <= 0L) return false
     val direct = childStandbyStateMap[childId]?.first
     if (direct != null) return direct
     val canon = try { resolveCanonicalChildId(childId) } catch (_: Exception) { childId }
-    return childStandbyStateMap[canon]?.first == true
+    if (childStandbyStateMap[canon]?.first == true) return true
+    // Если последний пульс старше 5 минут, но младше 45 минут — это также спящий/Doze режим
+    val last = getChildLastSeenMs(childId)
+    if (last > 0L) {
+      val age = System.currentTimeMillis() - last
+      if (age in (CHILD_ACTIVE_WINDOW_MS + 1L)..CHILD_ONLINE_TIMEOUT_MS) return true
+    }
+    return false
   }
 
   fun getChildStandbyDescription(childId: Long): String {
@@ -277,6 +292,118 @@ object RealtimeCloudRelay {
     if (!direct.isNullOrBlank()) return direct
     val canon = try { resolveCanonicalChildId(childId) } catch (_: Exception) { childId }
     return childStandbyStateMap[canon]?.second.orEmpty()
+  }
+
+  fun getChildLastSeenMs(childId: Long): Long {
+    if (childId <= 0L) return 0L
+    return childLastSeenMs[childId]
+      ?: idAliasMap[childId]?.let { childLastSeenMs[it] }
+      ?: childrenCache[childId]?.let { c -> idAliasMap[c.id]?.let { childLastSeenMs[it] } }
+      ?: 0L
+  }
+
+  fun hydrateParentPresenceFromDisk(context: Context?) {
+    if (context == null || presenceHydratedFromDisk) return
+    presenceHydratedFromDisk = true
+    try {
+      val prefs = context.applicationContext.getSharedPreferences(PARENT_PRESENCE_PREFS, Context.MODE_PRIVATE)
+      val raw = prefs.getString("presence_map", "").orEmpty()
+      if (raw.isBlank()) return
+      val root = JSONObject(raw)
+      val now = System.currentTimeMillis()
+      val keys = root.keys()
+      var restoredAny = false
+      while (keys.hasNext()) {
+        val k = keys.next()
+        val cid = k.toLongOrNull() ?: continue
+        val obj = root.optJSONObject(k) ?: continue
+        val lastMs = obj.optLong("lastSeenMs", 0L)
+        if (lastMs > 0L && (now - lastMs) <= CHILD_ONLINE_TIMEOUT_MS) {
+          val existing = childLastSeenMs[cid] ?: 0L
+          if (lastMs > existing) {
+            childLastSeenMs[cid] = lastMs
+          }
+          val standby = obj.optBoolean("standby", false)
+          val desc = obj.optString("standbyDesc", "")
+          if (!childStandbyStateMap.containsKey(cid)) {
+            childStandbyStateMap[cid] = Pair(standby, desc)
+          }
+          restoredAny = true
+        }
+      }
+      if (restoredAny) {
+        recomputeChildPresence()
+      }
+    } catch (_: Exception) {}
+  }
+
+  private fun persistParentPresenceToDisk(context: Context?) {
+    val ctx = context ?: DirectP2pSocketEngine.appContext ?: return
+    if (DirectP2pSocketEngine.currentRole == "CHILD") return
+    try {
+      val root = JSONObject()
+      for ((cid, lastMs) in childLastSeenMs) {
+        if (cid <= 0L || lastMs <= 0L) continue
+        val st = childStandbyStateMap[cid]
+        root.put(
+          cid.toString(),
+          JSONObject().apply {
+            put("lastSeenMs", lastMs)
+            put("standby", st?.first == true)
+            put("standbyDesc", st?.second.orEmpty())
+          }
+        )
+      }
+      ctx.applicationContext
+        .getSharedPreferences(PARENT_PRESENCE_PREFS, Context.MODE_PRIVATE)
+        .edit()
+        .putString("presence_map", root.toString())
+        .apply()
+    } catch (_: Exception) {}
+  }
+
+  /**
+   * Применяет авторитетный облачный снимок присутствия из Firebase Firestore (с серверным временем)
+   * к состоянию родителя — минуя фильтры устаревших MQTT-пакетов!
+   */
+  fun applyFirestoreCloudPresence(
+    context: Context,
+    childId: Long,
+    pairingCode: String,
+    lastSeenMs: Long,
+    screenInteractive: Boolean,
+    standbyDesc: String,
+    activeAppName: String,
+    batteryLevel: Int,
+    appVersion: String
+  ) {
+    if (childId <= 0L || lastSeenMs <= 0L) return
+    val canon = try { resolveCanonicalChildId(childId, pairingCode) } catch (_: Exception) { childId }
+    val prev = childLastSeenMs[childId] ?: 0L
+    val effectiveMs = maxOf(prev, lastSeenMs)
+    childLastSeenMs[childId] = effectiveMs
+    if (canon > 0L) childLastSeenMs[canon] = maxOf(childLastSeenMs[canon] ?: 0L, effectiveMs)
+
+    val standbyInfo = Pair(!screenInteractive, standbyDesc)
+    childStandbyStateMap[childId] = standbyInfo
+    if (canon > 0L) childStandbyStateMap[canon] = standbyInfo
+
+    val existingChild = childrenCache[childId] ?: childrenCache[canon]
+    if (existingChild != null) {
+      val updated = existingChild.copy(
+        batteryLevel = if (batteryLevel in 1..100) batteryLevel else existingChild.batteryLevel,
+        appVersion = if (appVersion.isNotBlank()) normalizeAppVersion(appVersion) else existingChild.appVersion
+      )
+      if (updated != existingChild) {
+        childrenCache[existingChild.id] = updated
+        _liveChildrenFlow.value = childrenCache.values.sortedBy { it.id }
+      }
+    }
+    if (activeAppName.isNotBlank() && DirectP2pSocketEngine.getLatestDirectFrameForChild(childId) == null) {
+      DirectP2pSocketEngine.updateActiveAppLabelOnly(childId, activeAppName)
+    }
+    recomputeChildPresence()
+    persistParentPresenceToDisk(context)
   }
 
   internal fun computePresenceTickerDelayMs(
@@ -319,6 +446,7 @@ object RealtimeCloudRelay {
     } catch (_: Exception) {
     }
     recomputeChildPresence()
+    persistParentPresenceToDisk(DirectP2pSocketEngine.appContext)
   }
 
   fun markChildOfflineImmediate(childId: Long) {
@@ -334,26 +462,30 @@ object RealtimeCloudRelay {
     updated[childId] = false
     if (canon > 0L) updated[canon] = false
     _childOnlineFlow.value = updated
+    _childLastSeenFlow.value = HashMap(childLastSeenMs)
   }
 
   fun isChildOnline(childId: Long): Boolean {
     if (childId <= 0L) return false
-    val last = childLastSeenMs[childId]
-      ?: idAliasMap[childId]?.let { childLastSeenMs[it] }
-      ?: childrenCache[childId]?.let { c -> idAliasMap[c.id]?.let { childLastSeenMs[it] } }
-      ?: return false
+    val last = getChildLastSeenMs(childId)
+    if (last <= 0L) return false
     return System.currentTimeMillis() - last <= CHILD_ONLINE_TIMEOUT_MS
   }
 
   private fun recomputeChildPresence() {
     val now = System.currentTimeMillis()
     val snapshot = HashMap<Long, Boolean>()
+    val seenSnap = HashMap<Long, Long>()
     for ((id, last) in childLastSeenMs) {
-      if (now - last <= 18 * 60_000L) {
-        snapshot[id] = now - last <= CHILD_ONLINE_TIMEOUT_MS
+      seenSnap[id] = last
+      if (now - last <= CHILD_ONLINE_TIMEOUT_MS) {
+        snapshot[id] = true
       } else {
-        childLastSeenMs.remove(id)
+        snapshot[id] = false
       }
+    }
+    if (seenSnap != _childLastSeenFlow.value) {
+      _childLastSeenFlow.value = seenSnap
     }
     if (snapshot != _childOnlineFlow.value) {
       for ((id, on) in snapshot) {
@@ -380,6 +512,34 @@ object RealtimeCloudRelay {
   private val typingExpiryMap = ConcurrentHashMap<String, Long>()
   private val _chatTypingFlow = MutableStateFlow<Map<String, Long>>(emptyMap())
   val chatTypingFlow: StateFlow<Map<String, Long>> = _chatTypingFlow.asStateFlow()
+
+  // Синхронизированная очистка чата: childId -> clearedAtMs, плюс поток событий (childId, clearedAtMs, clearPc)
+  private val chatClearedAtMap = ConcurrentHashMap<Long, Long>()
+  private val _chatClearedFlow = MutableSharedFlow<Triple<Long, Long, Boolean>>(extraBufferCapacity = 32)
+  val chatClearedFlow: SharedFlow<Triple<Long, Long, Boolean>> = _chatClearedFlow.asSharedFlow()
+
+  fun getChatClearedAt(childId: Long): Long {
+    val canonical = resolveCanonicalChildId(if (childId > 0L) childId else 1L)
+    return maxOf(chatClearedAtMap[canonical] ?: 0L, chatClearedAtMap[childId] ?: 0L, chatClearedAtMap[0L] ?: 0L)
+  }
+
+  fun recordChatClearedLocally(childId: Long, clearedAtMs: Long) {
+    val canonical = resolveCanonicalChildId(if (childId > 0L) childId else 1L)
+    val prev = chatClearedAtMap[canonical] ?: 0L
+    if (clearedAtMs > prev) {
+      chatClearedAtMap[canonical] = clearedAtMs
+    }
+    if (childId > 0L && clearedAtMs > (chatClearedAtMap[childId] ?: 0L)) {
+      chatClearedAtMap[childId] = clearedAtMs
+    }
+    for (targetCid in linkedSetOf(canonical, childId)) {
+      chatCache[targetCid]?.let { list ->
+        synchronized(list) {
+          list.removeAll { it.timestamp <= clearedAtMs }
+        }
+      }
+    }
+  }
 
   private fun cleanupExpiredTypingIndicators() {
     val now = System.currentTimeMillis()
@@ -1007,6 +1167,7 @@ object RealtimeCloudRelay {
   fun isAuthorizedChild(childId: Long): Boolean = authorizedChildIds.contains(childId)
 
   fun hydrateCacheFromLocalDbIfEmpty() {
+    hydratePendingRemoteUpdatesFromPrefsIfNeeded()
     if (childrenCache.isNotEmpty()) return
     val ctx = DirectP2pSocketEngine.appContext ?: return
     try {
@@ -1120,12 +1281,14 @@ object RealtimeCloudRelay {
               }
             }
             if (isStaleTelemetryPacket(resolvedTargetId, pktTs, isLiveRealtime = isLivePong, now = now)) {
-              com.example.util.DeviceControlDebugger.logEvent(
-                "УСТАРЕВШИЙ_PONG_ОТБРОШЕН",
-                "Отброшен старый CHILD_PONG (live=$isLivePong, батарея=${msg.optInt("batteryLevel", -1)}%, ts=$pktTs < ${getPersistedNewestTelemetryTs(resolvedTargetId)})",
-                "INTERCEPTED",
-                "P2P"
-              )
+              if (shouldLogStaleTelemetryDrop(isLiveRealtime = isLivePong)) {
+                com.example.util.DeviceControlDebugger.logEvent(
+                  "УСТАРЕВШИЙ_PONG_ОТБРОШЕН",
+                  "Отброшен старый CHILD_PONG (live=$isLivePong, батарея=${msg.optInt("batteryLevel", -1)}%, ts=$pktTs < ${getPersistedNewestTelemetryTs(resolvedTargetId)})",
+                  "INTERCEPTED",
+                  "P2P"
+                )
+              }
               return
             }
           }
@@ -1210,6 +1373,14 @@ object RealtimeCloudRelay {
                 } catch (_: Exception) {}
               }
             }
+          } else if (isLivePong && DirectP2pSocketEngine.currentRole != "CHILD") {
+            // Pro 13: даже если ребёнок уже считался онлайн (или вернулся после краткого сна),
+            // проверяем персистентную 48-часовую очередь отложенных обновлений с троттлингом 2 мин.
+            kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+              try {
+                dispatchPendingRemoteUpdateIfQueued(resolvedTargetId, cleanChildVer = pongVer)
+              } catch (_: Exception) {}
+            }
           }
         }
         return
@@ -1224,13 +1395,15 @@ object RealtimeCloudRelay {
             return
           }
           if (isStaleTelemetryPacket(id, pktTs, isLiveRealtime = false, now = now)) {
-            val newestTs = getPersistedNewestTelemetryTs(id)
-            com.example.util.DeviceControlDebugger.logEvent(
-              "ДУБЛЬ_БРОКЕРА_ОТБРОШЕН",
-              "Отброшен устаревший CHILD_STATE со второго брокера (батарея=${msg.optInt("batteryLevel", -1)}%, старше на ${newestTs - pktTs} мс)",
-              "INTERCEPTED",
-              "P2P"
-            )
+            if (shouldLogStaleTelemetryDrop(isLiveRealtime = false)) {
+              val newestTs = getPersistedNewestTelemetryTs(id)
+              com.example.util.DeviceControlDebugger.logEvent(
+                "ДУБЛЬ_БРОКЕРА_ОТБРОШЕН",
+                "Отброшен устаревший CHILD_STATE со второго брокера (батарея=${msg.optInt("batteryLevel", -1)}%, старше на ${newestTs - pktTs} мс)",
+                "INTERCEPTED",
+                "P2P"
+              )
+            }
             return
           }
         } else if (deletedChildIds.contains(id)) {
@@ -1432,6 +1605,16 @@ object RealtimeCloudRelay {
           lastLocationTime = if (validLoc) msg.optLong("lastLocationTime", now) else (prev?.lastLocationTime ?: 0L)
         )
         childrenCache[id] = entity
+        if (isFromChild && DirectP2pSocketEngine.currentRole != "CHILD") {
+          val stateAgeMs = if (pktTs > 0L) kotlin.math.abs(now - pktTs) else 0L
+          if (pktTs <= 0L || stateAgeMs <= CHILD_ONLINE_TIMEOUT_MS) {
+            kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+              try {
+                dispatchPendingRemoteUpdateIfQueued(id, cleanChildVer = resolvedAppVersion)
+              } catch (_: Exception) {}
+            }
+          }
+        }
       }
       "CHILD_PATCH" -> {
         if (deletedChildIds.contains(id)) return
@@ -1489,6 +1672,14 @@ object RealtimeCloudRelay {
               "SUCCESS",
               "P2P"
             )
+          }
+          if (DirectP2pSocketEngine.currentRole != "CHILD") {
+            val patchVer = msg.optString("appVersion", "").trim()
+            kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+              try {
+                dispatchPendingRemoteUpdateIfQueued(id, cleanChildVer = patchVer)
+              } catch (_: Exception) {}
+            }
           }
         }
         val defaultName = "Ребёнок #$id"
@@ -1957,6 +2148,9 @@ object RealtimeCloudRelay {
         val ts = m.optLong("timestamp", m.optLong("ts", now))
         // Отбрасываем только старые пакеты старше 15 минут (устойчивость к разнице часов между телефонами)
         if (kotlin.math.abs(now - ts) > 900_000L) return
+        // Не пропускаем старые сообщения до метки последней очистки чата
+        val clearedCutoff = getChatClearedAt(cid)
+        if (clearedCutoff > 0L && ts <= clearedCutoff) return
         val senderRole = m.optString("senderRole", m.optString("sender", "PARENT")).ifBlank { "PARENT" }
         val senderName = m.optString("senderName", m.optString("childName", ""))
         val text = m.optString("text", "").trim()
@@ -2033,6 +2227,15 @@ object RealtimeCloudRelay {
           }
           _chatTypingFlow.value = HashMap(typingExpiryMap)
         }
+      }
+      "CHAT_CLEAR" -> {
+        val clearedAt = m.optLong("clearedAt", m.optLong("cleared_at", m.optLong("timestamp", now))).takeIf { it > 0L } ?: now
+        val clearPc = m.optBoolean("clearPc", false)
+        recordChatClearedLocally(cid, clearedAt)
+        if (rawCid > 0L && rawCid != cid) {
+          recordChatClearedLocally(rawCid, clearedAt)
+        }
+        _chatClearedFlow.tryEmit(Triple(cid, clearedAt, clearPc))
       }
       "ALERT" -> {
         val ts = m.optLong("timestamp", m.optLong("ts", now))
@@ -2366,7 +2569,21 @@ object RealtimeCloudRelay {
       json = retainedPongJson,
       retain = true
     )
-    if (sentState || sentRetained) {
+    // Pro 15: ОСНОВНОЙ канал — подтверждённая запись пульса + диагностики Xiaomi в Firebase Firestore!
+    val cloudPulseOk = DirectP2pSocketEngine.appContext?.let { ctx ->
+      try {
+        FirestoreCloudBridge.publishConfirmedChildPulse(
+          context = ctx,
+          childId = targetId,
+          rawPairingCode = authCode,
+          pulseSource = "CHILD_PONG",
+          activeAppOverride = json.optString("activeAppName", "")
+        )
+      } catch (_: Exception) {
+        false
+      }
+    } ?: false
+    if (cloudPulseOk || ((sentState || sentRetained) && DirectP2pSocketEngine.hasHealthyLiveWan(maxSilentMs = 95_000L))) {
       DirectP2pSocketEngine.markChildPongPublishedNow()
     }
     val isChildScreenOn = DirectP2pSocketEngine.appContext?.let {
@@ -2493,7 +2710,36 @@ object RealtimeCloudRelay {
     )
   }
 
-  private val pendingRemoteUpdateByChild = ConcurrentHashMap<Long, Pair<String, String>>()
+  private val pendingRemoteUpdateByChild = ConcurrentHashMap<Long, com.example.util.BootPrefs.PendingRemoteUpdateRecord>()
+
+  @Volatile
+  private var pendingUpdatesHydratedFromPrefs = false
+
+  private const val PENDING_UPDATE_TTL_MS = 48L * 3600_000L
+  private const val PENDING_UPDATE_REDISPATCH_INTERVAL_MS = 120_000L
+
+  internal fun shouldLogStaleTelemetryDrop(isLiveRealtime: Boolean): Boolean = isLiveRealtime
+
+  internal fun shouldRedispatchPendingUpdate(
+    lastDispatchedAtMs: Long,
+    nowMs: Long = System.currentTimeMillis(),
+    minIntervalMs: Long = PENDING_UPDATE_REDISPATCH_INTERVAL_MS
+  ): Boolean {
+    if (lastDispatchedAtMs <= 0L) return true
+    return (nowMs - lastDispatchedAtMs) >= minIntervalMs
+  }
+
+  private fun hydratePendingRemoteUpdatesFromPrefsIfNeeded() {
+    if (pendingUpdatesHydratedFromPrefs) return
+    val ctx = DirectP2pSocketEngine.appContext ?: return
+    pendingUpdatesHydratedFromPrefs = true
+    try {
+      val persisted = com.example.util.BootPrefs.loadAllPendingRemoteUpdates(ctx, maxAgeMs = PENDING_UPDATE_TTL_MS)
+      for ((cid, rec) in persisted) {
+        pendingRemoteUpdateByChild.putIfAbsent(cid, rec)
+      }
+    } catch (_: Exception) {}
+  }
 
   internal fun shouldAcceptChildDelete(
     pktTs: Long,
@@ -2516,25 +2762,105 @@ object RealtimeCloudRelay {
 
   fun queuePendingRemoteUpdate(childId: Long, targetVersion: String, downloadUrl: String) {
     val tid = resolveCanonicalChildId(if (childId > 0L) childId else 1L)
-    if (downloadUrl.isBlank()) return
-    pendingRemoteUpdateByChild[tid] = Pair(targetVersion, downloadUrl)
+    val cleanUrl = downloadUrl.trim()
+    val cleanVer = targetVersion.trim()
+    if (cleanUrl.isBlank()) return
+    hydratePendingRemoteUpdatesFromPrefsIfNeeded()
+    val now = System.currentTimeMillis()
+    val record = com.example.util.BootPrefs.PendingRemoteUpdateRecord(
+      childId = tid,
+      targetVersion = cleanVer,
+      downloadUrl = cleanUrl,
+      queuedAtMs = now,
+      lastDispatchedAtMs = now
+    )
+    pendingRemoteUpdateByChild[tid] = record
+    com.example.util.BootPrefs.savePendingRemoteUpdate(DirectP2pSocketEngine.appContext, record)
+
+    // Pro 13 (Слой 2): Публикуем retained-конверт APP_UPDATE_PENDING на брокер (TTL 48ч),
+    // чтобы ребёнок на Pro 13+ сам подхватил обновление при выходе в сеть, даже если телефон родителя спит!
+    try {
+      val pairingCode = resolveAuthoritativePairingCode(tid)
+      val cleanCode = DirectP2pSocketEngine.normalizePairingCode(pairingCode)
+      val retainedPayload = JSONObject().apply {
+        put("type", "APP_UPDATE_PENDING")
+        put("childId", tid)
+        if (pairingCode.isNotBlank()) put("pairingCode", pairingCode)
+        put("targetVersion", cleanVer)
+        put("downloadUrl", cleanUrl)
+        put("queuedAtMs", now)
+        put("expiresAtMs", now + PENDING_UPDATE_TTL_MS)
+        put("ts", now)
+      }
+      DirectP2pSocketEngine.publishTcpSocketPacket(
+        topic = "${DirectP2pSocketEngine.TOPIC_CMD}/update_$tid",
+        json = retainedPayload,
+        retain = true
+      )
+      if (cleanCode.length >= 6) {
+        DirectP2pSocketEngine.publishTcpSocketPacket(
+          topic = "${DirectP2pSocketEngine.TOPIC_CMD}/update_code_$cleanCode",
+          json = retainedPayload,
+          retain = true
+        )
+      }
+    } catch (_: Throwable) {}
+  }
+
+  fun clearPendingRemoteUpdate(childId: Long) {
+    val tid = resolveCanonicalChildId(if (childId > 0L) childId else 1L)
+    pendingRemoteUpdateByChild.remove(tid)
+    if (childId > 0L && childId != tid) {
+      pendingRemoteUpdateByChild.remove(childId)
+    }
+    com.example.util.BootPrefs.removePendingRemoteUpdate(DirectP2pSocketEngine.appContext, tid)
+    val cleanCode = DirectP2pSocketEngine.normalizePairingCode(resolveAuthoritativePairingCode(tid))
+    try {
+      DirectP2pSocketEngine.clearRetainedTopic("${DirectP2pSocketEngine.TOPIC_CMD}/update_$tid")
+      if (cleanCode.length >= 6) {
+        DirectP2pSocketEngine.clearRetainedTopic("${DirectP2pSocketEngine.TOPIC_CMD}/update_code_$cleanCode")
+      }
+    } catch (_: Exception) {}
   }
 
   internal fun getQueuedRemoteUpdate(childId: Long): Pair<String, String>? {
+    hydratePendingRemoteUpdatesFromPrefsIfNeeded()
     val tid = resolveCanonicalChildId(if (childId > 0L) childId else 1L)
-    return pendingRemoteUpdateByChild[tid]
+    val rec = pendingRemoteUpdateByChild[tid] ?: return null
+    return Pair(rec.targetVersion, rec.downloadUrl)
   }
 
   private suspend fun dispatchPendingRemoteUpdateIfQueued(childId: Long, cleanChildVer: String = "") {
-    val queued = pendingRemoteUpdateByChild[childId] ?: return
-    val (targetVer, url) = queued
-    if (cleanChildVer.isNotBlank() && targetVer.isNotBlank() &&
-      com.example.util.ApkUpdateInstaller.compareVersions(cleanChildVer, targetVer) >= 0
-    ) {
-      pendingRemoteUpdateByChild.remove(childId)
+    hydratePendingRemoteUpdatesFromPrefsIfNeeded()
+    val tid = resolveCanonicalChildId(if (childId > 0L) childId else 1L)
+    val queued = pendingRemoteUpdateByChild[tid] ?: pendingRemoteUpdateByChild[childId] ?: return
+    val now = System.currentTimeMillis()
+    if (queued.queuedAtMs > 0L && (now - queued.queuedAtMs) > PENDING_UPDATE_TTL_MS) {
+      clearPendingRemoteUpdate(tid)
       return
     }
-    publishRemoteCommand(childId, "APP_UPDATE", "$targetVer|$url")
+    val effectiveChildVer = cleanChildVer.ifBlank {
+      childrenCache[tid]?.appVersion.orEmpty()
+    }
+    if (effectiveChildVer.isNotBlank() && queued.targetVersion.isNotBlank() &&
+      com.example.util.ApkUpdateInstaller.compareVersions(effectiveChildVer, queued.targetVersion) >= 0
+    ) {
+      clearPendingRemoteUpdate(tid)
+      return
+    }
+    if (!shouldRedispatchPendingUpdate(queued.lastDispatchedAtMs, now)) {
+      return
+    }
+    val updated = queued.copy(lastDispatchedAtMs = now)
+    pendingRemoteUpdateByChild[tid] = updated
+    com.example.util.BootPrefs.savePendingRemoteUpdate(DirectP2pSocketEngine.appContext, updated)
+    com.example.util.DeviceControlDebugger.logEvent(
+      "OTA_АВТОДОСТАВКА",
+      "Ребёнок #$tid вышел на связь (v${effectiveChildVer.ifBlank { "?" }}) — автоотправка отложенного обновления v${queued.targetVersion}",
+      "SUCCESS",
+      "OTA"
+    )
+    publishRemoteCommand(tid, "APP_UPDATE", "${queued.targetVersion}|${queued.downloadUrl}")
   }
 
   fun clearAllChildrenCache() {
@@ -2650,6 +2976,21 @@ object RealtimeCloudRelay {
         retain = shouldRetain
       )
     }
+    // Pro 15: Гарантированная облачная очередь Firebase Firestore для всех важных команд родителя
+    // (выполнятся ребёнком при ближайшем Doze-пульсе, даже если MQTT был заморожен Xiaomi!)
+    if (cmdAuthCode.isNotBlank()) {
+      DirectP2pSocketEngine.appContext?.let { ctx ->
+        try {
+          FirestoreCloudBridge.enqueueParentCommandIfDurable(
+            context = ctx,
+            childId = targetId,
+            rawPairingCode = cmdAuthCode,
+            command = commandType,
+            payload = payload
+          )
+        } catch (_: Exception) {}
+      }
+    }
     // v3.3.37 Pro 1/Pro 2: Дублируем команду в точный топик по 6-значному pairingCode (`cmd/code_<6цифр>`),
     // а при PING/WAKE также отправляем PAIR_LOOKUP_REQ в `state/pair_req`, чтобы мгновенно разбудить
     // телефоны ребёнка на старой версии 3.3.35 Pro: 95 независимо от их локального boundChildId!
@@ -2688,21 +3029,40 @@ object RealtimeCloudRelay {
   }
 
   private val lastPairLookupWakeMs = ConcurrentHashMap<String, Long>()
-  @Volatile private var lastBrokerWakeChildrenMs = 0L
+  private val lastBrokerWakeByLabel = ConcurrentHashMap<String, Long>()
+  @Volatile private var lastLanAutoScanOnBrokerConnectMs = 0L
+
+  internal fun shouldWakeChildrenForConnectedBroker(
+    isChildRole: Boolean,
+    brokerLabel: String,
+    lastWakeForBrokerMs: Long,
+    nowMs: Long,
+    minIntervalMs: Long = 3_000L
+  ): Boolean {
+    if (isChildRole) return false
+    if (!DirectP2pSocketEngine.isChildCompatibleBrokerLabel(brokerLabel)) return false
+    if (lastWakeForBrokerMs <= 0L) return true
+    val elapsed = nowMs - lastWakeForBrokerMs
+    return elapsed < 0L || elapsed >= minIntervalMs
+  }
 
   /**
-   * v3.3.37 Pro 2: Как только телефон родителя подключился к публичному брокеру (EMQX / HiveMQ / Mosquitto),
-   * отправляем совместимый PAIR_LOOKUP_REQ (в state/pair_req) + PING (в cmd/1..5 + cmd/code_XXXXXX),
-   * чтобы сразу обнаружить и разбудить ребёнка на 3.3.35 Pro: 95 по Wi-Fi в другой сети.
+   * v3.3.37 Pro 14: Как только телефон родителя подключился к child-совместимому брокеру (EMQX / HiveMQ / VPS),
+   * отправляем PAIR_LOOKUP_REQ + PING (WAKE) независимо для КАЖДОГО брокера (Mosquitto больше не сбивает таймер!).
    */
   fun wakeKnownChildrenOnBrokerConnected(brokerLabel: String) {
-    if (DirectP2pSocketEngine.currentRole == "CHILD") return
+    val isChild = DirectP2pSocketEngine.currentRole == "CHILD"
     val now = System.currentTimeMillis()
-    if (now - lastBrokerWakeChildrenMs < 3_000L) return
-    lastBrokerWakeChildrenMs = now
+    val key = brokerLabel.trim().uppercase().ifBlank { "UNKNOWN" }
+    val prevWake = lastBrokerWakeByLabel[key] ?: 0L
+    if (!shouldWakeChildrenForConnectedBroker(isChild, brokerLabel, prevWake, now)) return
+    lastBrokerWakeByLabel[key] = now
     kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
       try {
-        kotlinx.coroutines.delay(450L)
+        kotlinx.coroutines.delay(350L)
+        if (childrenCache.isEmpty()) {
+          hydrateCacheFromLocalDbIfEmpty()
+        }
         val snapshot = childrenCache.values.toList()
         for (child in snapshot) {
           val code = child.pairingCode.trim()
@@ -2711,8 +3071,12 @@ object RealtimeCloudRelay {
             publishRemoteCommand(child.id, "PING", "WAKE")
           }
         }
-        snapshot.firstOrNull()?.let { firstChild ->
-          DirectP2pSocketEngine.scanLocalWifiSubnetForChild(knownChildId = firstChild.id, force = false)
+        val scanNow = System.currentTimeMillis()
+        if (scanNow - lastLanAutoScanOnBrokerConnectMs > 15_000L) {
+          lastLanAutoScanOnBrokerConnectMs = scanNow
+          snapshot.firstOrNull()?.let { firstChild ->
+            DirectP2pSocketEngine.scanLocalWifiSubnetForChild(knownChildId = firstChild.id, force = false)
+          }
         }
       } catch (_: Exception) {}
     }
@@ -3255,6 +3619,60 @@ object RealtimeCloudRelay {
     )
     DirectP2pSocketEngine.pushDirectLanPacket(json)
     DirectP2pSocketEngine.broadcastUdpJson(json)
+  }
+
+  /**
+   * Отправляет синхронную команду полной очистки чата на телефон ребёнка и другие устройства родителя.
+   */
+  suspend fun publishChatClear(
+    childId: Long,
+    clearPc: Boolean = true,
+    clearedAtMs: Long = System.currentTimeMillis()
+  ): Long {
+    val rawId = if (childId > 0L) childId else 1L
+    val targetId = resolveCanonicalChildId(rawId)
+    val effectiveClearedAt = clearedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis()
+    recordChatClearedLocally(targetId, effectiveClearedAt)
+    if (rawId != targetId) {
+      recordChatClearedLocally(rawId, effectiveClearedAt)
+    }
+
+    val authCode = getCachedChild(targetId)?.pairingCode?.takeIf { it.isNotBlank() }
+      ?: resolveAuthoritativePairingCode(targetId)
+    val json = JSONObject().apply {
+      put("type", "CHAT_CLEAR")
+      put("childId", targetId)
+      if (authCode.isNotBlank()) {
+        put("pairingCode", authCode)
+      }
+      put("clearedAt", effectiveClearedAt)
+      put("clearPc", clearPc)
+      put("timestamp", effectiveClearedAt)
+    }
+    val targets = DirectP2pSocketEngine.buildLegacyChildTargetIds(
+      targetId = targetId,
+      aliasId = idAliasMap[targetId],
+      pairingCode = authCode,
+      knownChildCount = childrenCache.size
+    )
+    for (tid in targets) {
+      DirectP2pSocketEngine.publishTcpSocketPacket(
+        topic = "${DirectP2pSocketEngine.TOPIC_DATA}/chat_$tid",
+        json = JSONObject(json.toString()).apply { put("childId", tid) },
+        retain = false
+      )
+    }
+    val cleanCode = DirectP2pSocketEngine.normalizePairingCode(authCode)
+    if (cleanCode.length >= 6) {
+      DirectP2pSocketEngine.publishTcpSocketPacket(
+        topic = "${DirectP2pSocketEngine.TOPIC_DATA}/chat_code_$cleanCode",
+        json = json,
+        retain = false
+      )
+    }
+    DirectP2pSocketEngine.pushDirectLanPacket(json)
+    DirectP2pSocketEngine.broadcastUdpJson(json)
+    return effectiveClearedAt
   }
 
   suspend fun publishAlert(alert: AlertNotificationEntity) {

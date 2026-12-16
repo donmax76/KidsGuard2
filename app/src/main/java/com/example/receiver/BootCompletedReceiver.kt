@@ -108,6 +108,7 @@ class BootCompletedReceiver : BroadcastReceiver() {
       action == Intent.ACTION_USER_PRESENT ||
       action == Intent.ACTION_POWER_CONNECTED ||
       action == Intent.ACTION_POWER_DISCONNECTED ||
+      action == Intent.ACTION_BATTERY_LOW ||
       action == Intent.ACTION_BATTERY_OKAY ||
       action == "android.os.action.POWER_SAVE_MODE_CHANGED" ||
       isSelfPackageReplaced
@@ -121,11 +122,13 @@ class BootCompletedReceiver : BroadcastReceiver() {
       if (bootCheck.permanentHardwareRole == "CHILD" || bootCheck.role == "CHILD") {
         com.example.service.KidsGuardBootJobService.scheduleAll(appContext)
         KidsGuardWatchdogReceiver.scheduleWatchdog(appContext)
+        if (bootCheck.pairingCode.length >= 6) {
+          val bootCid = bootCheck.childId.takeIf { it > 0L } ?: 1L
+          com.example.data.cloud.DirectP2pSocketEngine.updateBoundPairingCode(bootCheck.pairingCode)
+          com.example.data.cloud.FirestoreCloudBridge.startChildCommandListener(appContext, bootCid, bootCheck.pairingCode)
+        }
         if (isSelfPackageReplaced) {
           com.example.util.ChildUpdatePromptOverlay.clearPendingReadyUpdate(appContext)
-        } else if (action == Intent.ACTION_USER_PRESENT || action == Intent.ACTION_USER_UNLOCKED) {
-          // Если родитель прислал обновление пока экран был выключен — сразу открываем окно «Обновить сейчас»!
-          com.example.util.ChildUpdatePromptOverlay.showIfPendingOnUnlock(appContext)
         }
         if (action != Intent.ACTION_LOCKED_BOOT_COMPLETED) {
           com.example.service.KidsGuardDnsFilterVpnService.startOrSyncIfPrepared(appContext)
@@ -245,40 +248,66 @@ class BootCompletedReceiver : BroadcastReceiver() {
     isPackageReplacedOrSuccess: Boolean,
     pendingResult: PendingResult? = null
   ) {
+    // v3.3.37 Pro 13: Фиксируем факт реального фонового запуска этой версии (для автодетектора MIUI)
+    com.example.util.BootPrefs.recordBackgroundStartupForVersion(
+      appContext,
+      BuildConfig.VERSION_CODE,
+      if (isPackageReplacedOrSuccess) "MY_PACKAGE_REPLACED" else "BOOT_OR_RECOVERY"
+    )
+    // Мгновенно (< 20мс) поднимаем Foreground-службу с флагом postUpdateRecovery до запуска IO-корутины,
+    // пока действует системное исключение BroadcastReceiver (MY_PACKAGE_REPLACED / BOOT_COMPLETED)!
+    val fastBoot = com.example.util.BootPrefs.load(appContext)
+    if (fastBoot.permanentHardwareRole == "CHILD" || fastBoot.role == "CHILD") {
+      val fastChildId = fastBoot.childId.takeIf { it > 0L } ?: 1L
+      com.example.data.cloud.DirectP2pSocketEngine.appContext = appContext
+      com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(fastBoot.allowMobileData)
+      if (fastBoot.pairingCode.length >= 6) {
+        com.example.data.cloud.DirectP2pSocketEngine.updateBoundPairingCode(fastBoot.pairingCode)
+      }
+      DirectP2pSocketEngine.startEngine("CHILD", fastChildId)
+      KidsGuardBackgroundService.start(
+        appContext,
+        fastChildId,
+        enableProjectionFgs = shouldEnableProjectionOnBackgroundRecovery(),
+        postUpdateRecovery = isPackageReplacedOrSuccess
+      )
+      KidsGuardWatchdogReceiver.scheduleWatchdog(appContext, 45_000L)
+      com.example.service.KidsGuardBootJobService.scheduleAll(appContext)
+    }
+
     CoroutineScope(Dispatchers.IO).launch {
       var wl: android.os.PowerManager.WakeLock? = null
       try {
         val pm = appContext.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
         wl = pm?.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "KidsGuard:BootRestoreWake")?.apply {
           setReferenceCounted(false)
-          acquire(9_000L)
+          // Строго < 5.5с (ниже 10-секундного ANR-порога BroadcastQueue на Android 12–16 / MIUI!)
+          acquire(5_500L)
         }
       } catch (_: Exception) {}
       try {
-        // 0. Always synchronize unified BuildConfig.VERSION_NAME across CoreEngineHotUpdater & restore Accessibility
-        val unifiedBuildVer = com.example.util.CoreEngineHotUpdater.syncUnifiedBuildConfigVersion(appContext)
-        com.example.util.DeviceSecurityPermissionHelper.restoreAccessibilityServiceAfterOta(appContext)
-        com.example.util.ScreenShotManager.restorePersistentLiveStreamState(appContext)
+        kotlinx.coroutines.withTimeoutOrNull(MAX_RECEIVER_GO_ASYNC_MS) {
+          val unifiedBuildVer = com.example.util.CoreEngineHotUpdater.syncUnifiedBuildConfigVersion(appContext)
+          com.example.util.DeviceSecurityPermissionHelper.restoreAccessibilityServiceAfterOta(appContext)
+          com.example.util.ScreenShotManager.restorePersistentLiveStreamState(appContext)
 
-        val database = KidsGuardDatabase.getDatabase(appContext)
-        val dao = database.kidsGuardDao()
-        val bootCfg = com.example.util.BootPrefs.load(appContext)
-        var config = dao.getFamilyConfigOnce()
-        if (bootCfg.permanentHardwareRole == "CHILD" && config != null && config.selectedRole != "CHILD") {
-          dao.setDeviceRole("CHILD")
-          config = config.copy(selectedRole = "CHILD")
-        }
+          val database = KidsGuardDatabase.getDatabase(appContext)
+          val dao = database.kidsGuardDao()
+          val bootCfg = com.example.util.BootPrefs.load(appContext)
+          var config = dao.getFamilyConfigOnce()
+          if (bootCfg.permanentHardwareRole == "CHILD" && config != null && config.selectedRole != "CHILD") {
+            dao.setDeviceRole("CHILD")
+            config = config.copy(selectedRole = "CHILD")
+          }
 
-        if ((config != null && config.selectedRole == "CHILD") || bootCfg.permanentHardwareRole == "CHILD") {
-          val childId = config?.thisDeviceChildId?.takeIf { it > 0 }
-            ?: bootCfg.childId.takeIf { it > 0 }
-            ?: config?.currentActiveChildId?.takeIf { it > 0 }
-            ?: dao.getAllChildrenOnce().firstOrNull()?.id
-            ?: 1L
+          if ((config != null && config.selectedRole == "CHILD") || bootCfg.permanentHardwareRole == "CHILD") {
+            val childId = config?.thisDeviceChildId?.takeIf { it > 0 }
+              ?: bootCfg.childId.takeIf { it > 0 }
+              ?: config?.currentActiveChildId?.takeIf { it > 0 }
+              ?: dao.getAllChildrenOnce().firstOrNull()?.id
+              ?: 1L
 
-          // Обновляем device-protected boot-конфиг и кэш кода пары для мгновенного фонового соединения без открытия окна приложения
-          val bootChild = dao.getChildByIdOnce(childId) ?: dao.getAllChildrenOnce().firstOrNull()
-          try {
+            val bootChild = dao.getChildByIdOnce(childId) ?: dao.getAllChildrenOnce().firstOrNull()
             val resolvedCode = bootChild?.pairingCode?.trim()?.takeIf { it.length >= 6 }
               ?: com.example.util.BootPrefs.getPairingCode(appContext)
             if (resolvedCode.length >= 6) {
@@ -293,126 +322,68 @@ class BootCompletedReceiver : BroadcastReceiver() {
                 }
               )
             }
+            val effectiveAllowMobile = bootChild?.allowMobileData ?: bootCfg.allowMobileData
             com.example.util.BootPrefs.save(
               context = appContext,
               role = "CHILD",
               childId = childId,
-              allowMobileData = bootChild?.allowMobileData ?: bootCfg.allowMobileData,
+              allowMobileData = effectiveAllowMobile,
               familyId = config?.familyId.orEmpty(),
               permanentHardwareRole = "CHILD",
-              masterPin = config?.parentMasterPin
+              masterPin = config?.parentMasterPin,
+              pairingCode = resolvedCode.takeIf { it.length >= 6 }
             )
-          } catch (_: Exception) {}
 
-          com.example.util.CoreEngineHotUpdater.syncUnifiedBuildConfigVersion(appContext, childId)
-          com.example.util.CoreEngineHotUpdater.setChildCoreVersionName(appContext, childId, unifiedBuildVer)
-          com.example.data.cloud.RealtimeCloudRelay.setAuthoritativeChildCoreVersion(childId, unifiedBuildVer)
-          val apkVer = com.example.util.AppVersionInfo.installedApkVersion(appContext)
+            com.example.util.CoreEngineHotUpdater.syncUnifiedBuildConfigVersion(appContext, childId)
+            com.example.util.CoreEngineHotUpdater.setChildCoreVersionName(appContext, childId, unifiedBuildVer)
+            com.example.data.cloud.RealtimeCloudRelay.setAuthoritativeChildCoreVersion(childId, unifiedBuildVer)
+            val apkVer = com.example.util.AppVersionInfo.installedApkVersion(appContext)
 
-          Log.i(TAG, "Child device restored on boot/update for Child ID: $childId (unifiedVer=$unifiedBuildVer, apk=$apkVer)")
-
-          // 1. Ensure P2P Socket Engine is running in CHILD role and wakes immediately
-          com.example.data.cloud.DirectP2pSocketEngine.appContext = appContext
-          DirectP2pSocketEngine.startEngine("CHILD", childId)
-          DirectP2pSocketEngine.ensureConnectedAndWake()
-
-          // 2. Update local DB version & clear updatePending flag
-          dao.updateChildAppVersion(childId, apkVer)
-          dao.setChildUpdatePending(childId, false)
-
-          // 3. Restart 24/7 Background service immediately with all persisted permissions (without opening any Settings screens!)
-          val liveStreamEnabled = com.example.util.ScreenShotManager.isLiveStreamEnabled(appContext)
-          KidsGuardBackgroundService.start(appContext, childId, enableProjectionFgs = liveStreamEnabled)
-          KidsGuardWatchdogReceiver.scheduleWatchdog(appContext)
-
-          // 4. Push updated APK version, battery, PONG, and initial screen image to Parent phone
-          try {
-            val cloudSync = CloudSyncManager(appContext)
-            cloudSync.syncChildAppVersion(childId, apkVer)
-            val batt = DeviceBatteryUtil.getAccurateBatteryPercentage(appContext)
-            dao.updateChildBattery(childId, batt)
-            cloudSync.upsertBatteryLevel(childId, batt)
-
-            val child = dao.getChildByIdOnce(childId) ?: bootChild
-            if (child != null) {
-              val updatedChild = child.copy(
-                appVersion = unifiedBuildVer,
-                updatePending = false,
-                batteryLevel = batt
-              )
-              com.example.data.cloud.RealtimeCloudRelay.replaceCachedChildProfile(updatedChild)
-              cloudSync.upsertChildProfile(updatedChild)
+            com.example.data.cloud.DirectP2pSocketEngine.appContext = appContext
+            DirectP2pSocketEngine.setAllowMobileData(effectiveAllowMobile)
+            if (resolvedCode.length >= 6) {
+              DirectP2pSocketEngine.updateBoundPairingCode(resolvedCode)
             }
-            com.example.data.cloud.RealtimeCloudRelay.publishChildPong(childId)
+            DirectP2pSocketEngine.startEngine("CHILD", childId)
 
-            if (isPackageReplacedOrSuccess) {
-              val childName = child?.name ?: "Ребёнок #$childId"
-              val alert = AlertNotificationEntity(
-                childId = childId,
-                type = "REMOTE_UPDATE_COMPLETED",
-                title = "✅ Обновление установлено у «$childName»",
-                message = "Устройство «$childName» обновилось до актуальной версии v$unifiedBuildVer (MDM). Спец. возможности и службы родительского контроля восстановлены автоматически.",
-                extraPayload = unifiedBuildVer,
-                timestamp = System.currentTimeMillis()
-              )
-              dao.insertAlert(alert)
-              cloudSync.sendAlert(alert)
-            }
-          } catch (e: Exception) {
-            Log.e(TAG, "Cloud sync after update error: ${e.message}")
-          }
+            dao.updateChildAppVersion(childId, apkVer)
+            dao.setChildUpdatePending(childId, false)
 
-          // 5. Re-enforce lock if device was locked prior to reboot/update (BootPrefs timestamp takes precedence over stale Room DB!)
-          val child = dao.getChildByIdOnce(childId)
-          val persistedLocked = com.example.util.BootPrefs.isDeviceLocked(appContext)
-          val persistedLockTs = com.example.util.BootPrefs.getDeviceLockUpdatedAtMs(appContext)
-          val shouldBeLocked = com.example.util.DeviceTotalLockManager.resolveEffectivePersistedLockState(
-            authLocked = com.example.data.cloud.RealtimeCloudRelay.getAuthoritativeLock(childId)?.first,
-            bootPrefsLocked = persistedLocked,
-            bootPrefsUpdatedAtMs = persistedLockTs,
-            roomDbLocked = child?.isDeviceLocked == true
-          )
-          if (shouldBeLocked) {
-            Log.w(TAG, "Child device was locked prior to reboot/update (db=${child?.isDeviceLocked}, bootPrefs=$persistedLocked)! Enforcing lock immediately.")
-            com.example.util.BootPrefs.saveDeviceLockState(appContext, true)
-            com.example.data.cloud.RealtimeCloudRelay.setLocalAuthoritativeLock(childId, true)
-            dao.setChildDeviceLocked(childId, true)
-            DeviceControlDebugger.logEvent("БЛОКИРОВКА_ПОСЛЕ_РЕБУТА", "Телефон был заблокирован! Замок наложен сразу при старте.", "BLOCKED")
-            com.example.util.DeviceTotalLockManager.enforceTotalLock(
+            // Гарантируем, что фоновая служба запущена с актуальным childId и берёт на себя длинный сетевой прогрев (>10с)
+            KidsGuardBackgroundService.start(
               appContext,
-              com.example.util.BootPrefs.getDeviceLockReason(appContext)
+              childId,
+              enableProjectionFgs = shouldEnableProjectionOnBackgroundRecovery(),
+              postUpdateRecovery = isPackageReplacedOrSuccess
             )
-          } else if (child?.isDeviceLocked == true && persistedLockTs > 0L) {
-            dao.setChildDeviceLocked(childId, false)
-          }
+            KidsGuardWatchdogReceiver.scheduleWatchdog(appContext, 45_000L)
+            com.example.service.KidsGuardBootJobService.scheduleAll(appContext)
 
-          // 6. Second-pass Accessibility watchdog, persisted JobScheduler & immediate screen capture so parent gets image right away
-          com.example.service.KidsGuardBootJobService.scheduleAll(appContext)
-          kotlinx.coroutines.delay(1500L)
-          if (KidsGuardAccessibilityService.instance == null) {
-            Log.w(TAG, "AccessibilityService not yet bound 1.5s after OTA/boot; running second-pass restoreAccessibilityServiceAfterOta")
-            com.example.util.DeviceSecurityPermissionHelper.restoreAccessibilityServiceAfterOta(appContext)
-          }
-          com.example.data.cloud.RealtimeCloudRelay.publishChildPong(childId)
-          KidsGuardAccessibilityService.instance?.triggerImmediateCaptureNow()
-          kotlinx.coroutines.delay(2500L)
-          com.example.data.cloud.RealtimeCloudRelay.publishChildPong(childId)
-          KidsGuardAccessibilityService.instance?.triggerImmediateCaptureNow()
-
-          // Если MIUI / Android отключил или не привязал Accessibility после перезагрузки/разряда — сразу уведомляем родителя!
-          if (KidsGuardAccessibilityService.instance == null) {
-            val oemHint = if (com.example.util.DeviceSecurityPermissionHelper.isXiaomiDevice()) {
-              "На Xiaomi/MIUI включите «Автозапуск в фоне» и «Контроль активности → Нет ограничений», затем включите «Спец. возможности» для KidsGuard."
-            } else {
-              "Включите «Спец. возможности» для KidsGuard в настройках телефона ребёнка."
+            // Восстанавливаем полную блокировку экрана, если телефон был заблокирован до обновления/перезагрузки
+            val persistedLocked = com.example.util.BootPrefs.isDeviceLocked(appContext)
+            val persistedLockTs = com.example.util.BootPrefs.getDeviceLockUpdatedAtMs(appContext)
+            val shouldBeLocked = com.example.util.DeviceTotalLockManager.resolveEffectivePersistedLockState(
+              authLocked = com.example.data.cloud.RealtimeCloudRelay.getAuthoritativeLock(childId)?.first,
+              bootPrefsLocked = persistedLocked,
+              bootPrefsUpdatedAtMs = persistedLockTs,
+              roomDbLocked = bootChild?.isDeviceLocked == true
+            )
+            if (shouldBeLocked) {
+              com.example.util.BootPrefs.saveDeviceLockState(appContext, true)
+              com.example.data.cloud.RealtimeCloudRelay.setLocalAuthoritativeLock(childId, true)
+              dao.setChildDeviceLocked(childId, true)
+              com.example.util.DeviceTotalLockManager.enforceTotalLock(
+                appContext,
+                com.example.util.BootPrefs.getDeviceLockReason(appContext)
+              )
+            } else if (bootChild?.isDeviceLocked == true && persistedLockTs > 0L) {
+              dao.setChildDeviceLocked(childId, false)
             }
-            com.example.util.SosEmergencySender.sendTamperAlert(
-              context = appContext,
-              alertType = "TAMPER_A11Y_RESET_AFTER_BOOT",
-              title = "⚠️ После перезагрузки отключены «Спец. возможности»",
-              message = "Телефон ребёнка вышел на связь после перезагрузки/разряда, но система отключила службу «Спец. возможности». $oemHint",
-              minIntervalMs = 10L * 60L * 1000L
-            )
+
+            if (DirectP2pSocketEngine.hasHealthyLiveWan(maxSilentMs = 95_000L)) {
+              com.example.data.cloud.RealtimeCloudRelay.publishChildPong(childId)
+            }
+            Log.i(TAG, "Fast BootCompletedReceiver handoff done (<4s) for childId=$childId (apk=$apkVer, replaced=$isPackageReplacedOrSuccess)")
           }
         }
       } catch (e: Exception) {
@@ -422,5 +393,15 @@ class BootCompletedReceiver : BroadcastReceiver() {
         try { pendingResult?.finish() } catch (_: Exception) {}
       }
     }
+  }
+
+  companion object {
+    internal const val MAX_RECEIVER_GO_ASYNC_MS = 3_800L
+
+    /**
+     * На Android 14–16 после замены APK (MY_PACKAGE_REPLACED) или перезагрузки токен MediaProjection
+     * никогда не сохраняется, поэтому фоновое восстановление обязано стартовать только с SPECIAL_USE FGS.
+     */
+    internal fun shouldEnableProjectionOnBackgroundRecovery(): Boolean = false
   }
 }

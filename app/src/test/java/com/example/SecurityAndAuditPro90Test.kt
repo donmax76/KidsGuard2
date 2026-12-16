@@ -288,9 +288,9 @@ class SecurityAndAuditPro90Test {
       )
     )
 
-    // Ультра-экономные пинги для ребёнка: 180 с во сне (Pro.91), 45 с при активном экране
-    assertEquals(180_000L, DirectP2pSocketEngine.computeChildPingIntervalMs(isChildRole = true, isScreenOff = true))
-    assertEquals(45_000L, DirectP2pSocketEngine.computeChildPingIntervalMs(isChildRole = true, isScreenOff = false))
+    // Pro 13: Wi-Fi NAT-безопасные пинги для ребёнка: 55 с во сне (против разрыва роутера), 40 с при активном экране
+    assertEquals(55_000L, DirectP2pSocketEngine.computeChildPingIntervalMs(isChildRole = true, isScreenOff = true))
+    assertEquals(40_000L, DirectP2pSocketEngine.computeChildPingIntervalMs(isChildRole = true, isScreenOff = false))
 
     // v3.3.37 Pro 1: 4G/LTE разрешён по умолчанию для стабильного онлайна в разных сетях
     assertTrue(BootPrefs.BootConfig().allowMobileData)

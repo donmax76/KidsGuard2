@@ -893,6 +893,178 @@ object BootPrefs {
     }
   }
 
+  // --- v3.3.37 Pro 13: Детектор фонового автозапуска после обновления APK (Xiaomi MIUI/HyperOS) ---
+  private const val KEY_LAST_BG_START_VER = "pro13_last_bg_start_ver"
+  private const val KEY_LAST_BG_START_SRC = "pro13_last_bg_start_src"
+  private const val KEY_LAST_SEEN_VER = "pro13_last_seen_ver"
+  private const val KEY_BG_UPDATE_BLOCKED = "pro13_bg_update_blocked"
+  private const val KEY_PENDING_OTA_JSON = "pro13_pending_ota_queue_json"
+  private const val KEY_LAST_RETAINED_OTA_VER = "pro13_last_retained_ota_ver"
+  private const val KEY_LAST_RETAINED_OTA_TS = "pro13_last_retained_ota_ts"
+
+  data class PendingRemoteUpdateRecord(
+    val childId: Long,
+    val targetVersion: String,
+    val downloadUrl: String,
+    val queuedAtMs: Long,
+    val lastDispatchedAtMs: Long = 0L
+  )
+
+  internal fun detectBlockedBackgroundUpdateStart(
+    previousSeenVersionCode: Int,
+    currentVersionCode: Int,
+    lastBackgroundStartVersionCode: Int
+  ): Boolean {
+    return previousSeenVersionCode in 1 until currentVersionCode &&
+      lastBackgroundStartVersionCode < currentVersionCode
+  }
+
+  fun recordBackgroundStartupForVersion(context: Context?, versionCode: Int, source: String) {
+    if (context == null || versionCode <= 0) return
+    try {
+      prefs(context).edit()
+        .putInt(KEY_LAST_BG_START_VER, versionCode)
+        .putString(KEY_LAST_BG_START_SRC, source)
+        .putBoolean(KEY_BG_UPDATE_BLOCKED, false)
+        .commit()
+    } catch (_: Exception) {}
+  }
+
+  fun recordForegroundLaunchForVersion(context: Context?, versionCode: Int): Boolean {
+    if (context == null || versionCode <= 0) return false
+    return try {
+      val p = prefs(context)
+      val prevSeen = p.getInt(KEY_LAST_SEEN_VER, 0)
+      val lastBg = p.getInt(KEY_LAST_BG_START_VER, 0)
+      val blocked = detectBlockedBackgroundUpdateStart(prevSeen, versionCode, lastBg)
+      val editor = p.edit().putInt(KEY_LAST_SEEN_VER, versionCode)
+      if (blocked) {
+        editor.putBoolean(KEY_BG_UPDATE_BLOCKED, true)
+      }
+      editor.commit()
+      blocked
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  fun wasBackgroundStartBlockedAfterLastUpdate(context: Context?): Boolean {
+    if (context == null) return false
+    return try {
+      prefs(context).getBoolean(KEY_BG_UPDATE_BLOCKED, false)
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  fun clearBackgroundStartBlockedFlag(context: Context?) {
+    if (context == null) return
+    try {
+      prefs(context).edit().putBoolean(KEY_BG_UPDATE_BLOCKED, false).commit()
+    } catch (_: Exception) {}
+  }
+
+  fun savePendingRemoteUpdate(context: Context?, record: PendingRemoteUpdateRecord) {
+    if (context == null || record.childId <= 0L || record.downloadUrl.isBlank()) return
+    try {
+      val map = loadAllPendingRemoteUpdates(context).toMutableMap()
+      map[record.childId] = record
+      persistPendingRemoteUpdatesMap(context, map)
+    } catch (_: Exception) {}
+  }
+
+  fun removePendingRemoteUpdate(context: Context?, childId: Long) {
+    if (context == null || childId <= 0L) return
+    try {
+      val map = loadAllPendingRemoteUpdates(context).toMutableMap()
+      if (map.remove(childId) != null) {
+        persistPendingRemoteUpdatesMap(context, map)
+      }
+    } catch (_: Exception) {}
+  }
+
+  fun loadAllPendingRemoteUpdates(
+    context: Context?,
+    nowMs: Long = System.currentTimeMillis(),
+    maxAgeMs: Long = 48L * 3600_000L
+  ): Map<Long, PendingRemoteUpdateRecord> {
+    if (context == null) return emptyMap()
+    return try {
+      val raw = prefs(context).getString(KEY_PENDING_OTA_JSON, "")?.trim().orEmpty()
+      if (raw.isBlank()) return emptyMap()
+      val root = org.json.JSONObject(raw)
+      val result = mutableMapOf<Long, PendingRemoteUpdateRecord>()
+      var pruned = false
+      val keys = root.keys()
+      while (keys.hasNext()) {
+        val k = keys.next()
+        val cid = k.toLongOrNull() ?: continue
+        val obj = root.optJSONObject(k) ?: continue
+        val ver = obj.optString("targetVersion", "").trim()
+        val url = obj.optString("downloadUrl", "").trim()
+        val queuedAt = obj.optLong("queuedAtMs", 0L)
+        val lastDisp = obj.optLong("lastDispatchedAtMs", 0L)
+        val expired = queuedAt > 0L && (nowMs - queuedAt) > maxAgeMs
+        if (url.isNotBlank() && !expired) {
+          result[cid] = PendingRemoteUpdateRecord(
+            childId = cid,
+            targetVersion = ver,
+            downloadUrl = url,
+            queuedAtMs = if (queuedAt > 0L) queuedAt else nowMs,
+            lastDispatchedAtMs = lastDisp
+          )
+        } else {
+          pruned = true
+        }
+      }
+      if (pruned) {
+        persistPendingRemoteUpdatesMap(context, result)
+      }
+      result
+    } catch (_: Exception) {
+      emptyMap()
+    }
+  }
+
+  private fun persistPendingRemoteUpdatesMap(context: Context, map: Map<Long, PendingRemoteUpdateRecord>) {
+    val root = org.json.JSONObject()
+    for ((cid, rec) in map) {
+      root.put(
+        cid.toString(),
+        org.json.JSONObject().apply {
+          put("targetVersion", rec.targetVersion)
+          put("downloadUrl", rec.downloadUrl)
+          put("queuedAtMs", rec.queuedAtMs)
+          put("lastDispatchedAtMs", rec.lastDispatchedAtMs)
+        }
+      )
+    }
+    prefs(context).edit().putString(KEY_PENDING_OTA_JSON, root.toString()).commit()
+  }
+
+  fun getLastRetainedUpdateTriggered(context: Context?): Pair<String, Long> {
+    if (context == null) return Pair("", 0L)
+    return try {
+      val p = prefs(context)
+      Pair(
+        p.getString(KEY_LAST_RETAINED_OTA_VER, "").orEmpty(),
+        p.getLong(KEY_LAST_RETAINED_OTA_TS, 0L)
+      )
+    } catch (_: Exception) {
+      Pair("", 0L)
+    }
+  }
+
+  fun recordLastRetainedUpdateTriggered(context: Context?, versionName: String, nowMs: Long = System.currentTimeMillis()) {
+    if (context == null || versionName.isBlank()) return
+    try {
+      prefs(context).edit()
+        .putString(KEY_LAST_RETAINED_OTA_VER, versionName.trim())
+        .putLong(KEY_LAST_RETAINED_OTA_TS, nowMs)
+        .commit()
+    } catch (_: Exception) {}
+  }
+
   fun load(context: Context): BootConfig {
     return try {
       val p = prefs(context)

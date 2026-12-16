@@ -299,21 +299,13 @@ object ChildUpdatePromptOverlay {
         return
       }
 
-      val apkUri: Uri = FileProvider.getUriForFile(
-        context,
-        "${context.packageName}.fileprovider",
-        apkFile
-      )
-      val installIntent = Intent(Intent.ACTION_VIEW).apply {
-        setDataAndType(apkUri, "application/vnd.android.package-archive")
-        putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-      }
-      context.startActivity(installIntent)
+      // Используем PackageInstaller.Session (с автоподтверждением через «Спец. возможности» на 25с и
+      // резервным ACTION_VIEW): ребёнок нажимает ТОЛЬКО «Обновить сейчас», а результат уходит родителю!
+      KidsGuardAccessibilityService.instance?.startOtaAutoClickWatcher(25_000L)
+      ApkUpdateInstaller.launchPackageInstallerSession(context, apkFile, isSilentChild = true)
       DeviceControlDebugger.logEvent(
         "OTA_УСТАНОВЩИК_ОТКРЫТ",
-        "Ребёнок нажал «Обновить сейчас» — открыт системный установщик Android",
+        "Ребёнок нажал «Обновить сейчас» — запущена сессия PackageInstaller с автоподтверждением",
         "SUCCESS",
         "CHILD"
       )
@@ -325,7 +317,7 @@ object ChildUpdatePromptOverlay {
         "ERROR",
         "CHILD"
       )
-      ApkUpdateInstaller.launchActionViewFallback(context, apkFile, isSilentChild = false)
+      ApkUpdateInstaller.launchActionViewFallback(context, apkFile, isSilentChild = true)
     }
   }
 

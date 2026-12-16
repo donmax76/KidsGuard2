@@ -1,0 +1,229 @@
+{
+  "entities": {
+    "DevicePresence": {
+      "title": "DevicePresence",
+      "description": "Real-time cloud presence, screen/sleep state, battery, network, and Xiaomi health snapshot for a paired child device.",
+      "type": "object",
+      "properties": {
+        "pairingCode": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "childId": {
+          "type": "integer"
+        },
+        "deviceModel": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "appVersion": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "deviceState": {
+          "type": "string",
+          "enum": ["ACTIVE", "SLEEPING", "DOZE"]
+        },
+        "screenOn": {
+          "type": "boolean"
+        },
+        "batteryPct": {
+          "type": "integer"
+        },
+        "isCharging": {
+          "type": "boolean"
+        },
+        "networkType": {
+          "type": "string",
+          "enum": ["WIFI", "CELLULAR", "NONE"]
+        },
+        "activeAppName": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "standbyText": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "isDeviceLocked": {
+          "type": "boolean"
+        },
+        "lastSeenClientMs": {
+          "type": "integer"
+        },
+        "lastSeenServerAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "batteryOptIgnored": {
+          "type": "boolean"
+        },
+        "powerSaveMode": {
+          "type": "boolean"
+        },
+        "backgroundRestricted": {
+          "type": "boolean"
+        },
+        "a11yEnabled": {
+          "type": "boolean"
+        },
+        "isXiaomi": {
+          "type": "boolean"
+        },
+        "lastExitReasonCode": {
+          "type": "integer"
+        },
+        "lastExitReasonText": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "lastExitAtMs": {
+          "type": "integer"
+        },
+        "pulseSource": {
+          "type": "string",
+          "maxLength": 48
+        }
+      },
+      "required": [
+        "pairingCode",
+        "childId",
+        "deviceModel",
+        "appVersion",
+        "deviceState",
+        "screenOn",
+        "batteryPct",
+        "isCharging",
+        "networkType",
+        "lastSeenClientMs",
+        "lastSeenServerAt"
+      ]
+    },
+    "DeviceCommand": {
+      "title": "DeviceCommand",
+      "description": "Durable cloud command queued by Parent for Child execution across Doze and network switches.",
+      "type": "object",
+      "properties": {
+        "pairingCode": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "childId": {
+          "type": "integer"
+        },
+        "command": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[A-Z0-9_]+$"
+        },
+        "payload": {
+          "type": "string",
+          "maxLength": 2048
+        },
+        "status": {
+          "type": "string",
+          "enum": ["PENDING", "ACKED", "EXPIRED"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "createdClientMs": {
+          "type": "integer"
+        },
+        "ackedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "resultNote": {
+          "type": "string",
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "pairingCode",
+        "childId",
+        "command",
+        "payload",
+        "status",
+        "createdAt",
+        "createdClientMs"
+      ]
+    },
+    "DeviceDiagnostic": {
+      "title": "DeviceDiagnostic",
+      "description": "Process exit reason and Xiaomi power restriction event reported by Child upon restart.",
+      "type": "object",
+      "properties": {
+        "pairingCode": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "reasonCode": {
+          "type": "integer"
+        },
+        "reasonHumanRu": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "batteryOptIgnored": {
+          "type": "boolean"
+        },
+        "powerSaveMode": {
+          "type": "boolean"
+        },
+        "backgroundRestricted": {
+          "type": "boolean"
+        },
+        "a11yEnabled": {
+          "type": "boolean"
+        },
+        "appVersion": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "exitTimestampMs": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "pairingCode",
+        "reasonCode",
+        "reasonHumanRu",
+        "batteryOptIgnored",
+        "powerSaveMode",
+        "backgroundRestricted",
+        "a11yEnabled",
+        "appVersion",
+        "exitTimestampMs",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/kg_devices/{pairingCode}": {
+      "schema": { "$ref": "#/entities/DevicePresence" },
+      "description": "Primary cloud presence, standby state, and Xiaomi health snapshot keyed by normalized pairing code."
+    },
+    "/kg_devices/{pairingCode}/commands/{cmdId}": {
+      "schema": { "$ref": "#/entities/DeviceCommand" },
+      "description": "Durable command queue written by parent and acknowledged by child on wake."
+    },
+    "/kg_devices/{pairingCode}/diagnostics/{eventId}": {
+      "schema": { "$ref": "#/entities/DeviceDiagnostic" },
+      "description": "Immutable Xiaomi/Android process exit and restriction diagnostic events."
+    }
+  }
+}

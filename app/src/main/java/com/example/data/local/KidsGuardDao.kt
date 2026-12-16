@@ -345,6 +345,12 @@ interface KidsGuardDao {
   @Query("DELETE FROM chat_messages WHERE childId = :childId")
   suspend fun deleteChatMessagesForChild(childId: Long)
 
+  @Query("DELETE FROM chat_messages")
+  suspend fun deleteAllChatMessages()
+
+  @Query("DELETE FROM chat_messages WHERE (:childId <= 0 OR childId = :childId) AND (senderName LIKE '%ПК%' OR senderName LIKE '%💻%')")
+  suspend fun deletePcChatMessagesForChild(childId: Long)
+
   // Offline Activity Logs (Phone & PC Store-and-Forward + Date-Range Aggregation)
   @Query("SELECT * FROM offline_activity_logs WHERE childId = :childId ORDER BY timestamp DESC LIMIT 250")
   fun getOfflineActivityLogsForChild(childId: Long): Flow<List<OfflineActivityLogEntity>>

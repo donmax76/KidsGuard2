@@ -777,23 +777,69 @@ object ApkUpdateInstaller {
           return@launch
         }
 
-        // Защита от отката: публичные зеркала могут отдавать старый APK. Если скачанный
-        // versionCode меньше установленного — установку не запускаем (Android всё равно
-        // отклонит downgrade, а ребёнок увидит непонятную ошибку).
+        // Защита от отката и несовместимой подписи: проверяем versionCode И сертификат подписи
+        // ДО показа окна установки ребёнку, чтобы установка никогда не «пропадала молча».
         try {
-          val archive = context.packageManager.getPackageArchiveInfo(apkFile.absolutePath, 0)
-          val installed = context.packageManager.getPackageInfo(context.packageName, 0)
-          val newCode = archive?.versionCode ?: 0
-          if (newCode in 1 until installed.versionCode) {
+          val sigFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES
+          } else {
+            @Suppress("DEPRECATION")
+            android.content.pm.PackageManager.GET_SIGNATURES
+          }
+          val archive = context.packageManager.getPackageArchiveInfo(apkFile.absolutePath, sigFlags)
+          val installed = context.packageManager.getPackageInfo(context.packageName, sigFlags)
+          val newCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            archive?.longVersionCode ?: 0L
+          } else {
+            @Suppress("DEPRECATION")
+            (archive?.versionCode ?: 0).toLong()
+          }
+          val installedCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            installed.longVersionCode
+          } else {
+            @Suppress("DEPRECATION")
+            installed.versionCode.toLong()
+          }
+          if (newCode in 1L until installedCode) {
             isInstallingUpdate = false
             isSilentChildInstall = false
             _updateProgress.value = null
             _updateStatusText.value = "APK на сервере старее установленной — обновление отменено"
             DeviceControlDebugger.logEvent(
               "OTA_DOWNGRADE_BLOCKED",
-              "APK ${archive?.versionName} (code=$newCode) < installed ${installed.versionName} (code=${installed.versionCode})",
+              "APK ${archive?.versionName} (code=$newCode) < installed ${installed.versionName} (code=$installedCode)",
               "WARNING"
             )
+            apkFile.delete()
+            return@launch
+          }
+          val installedDigests = extractSigningCertSha256Digests(installed)
+          val archiveDigests = extractSigningCertSha256Digests(archive)
+          if (!isApkSignatureCompatible(installedDigests, archiveDigests)) {
+            isInstallingUpdate = false
+            isSilentChildInstall = false
+            _updateProgress.value = null
+            _updateStatusText.value = "Подпись APK не совпадает с установленной версией"
+            DeviceControlDebugger.logEvent(
+              "OTA_SIGNATURE_MISMATCH",
+              "Конфликт подписи APK ${archive?.versionName}: archive=$archiveDigests != installed=$installedDigests",
+              "ERROR"
+            )
+            try {
+              val db = com.example.data.local.KidsGuardDatabase.getDatabase(context.applicationContext)
+              val cid = targetChildId.takeIf { it > 0L } ?: 1L
+              db.kidsGuardDao().setChildUpdatePending(cid, false)
+              val alert = com.example.data.model.AlertNotificationEntity(
+                childId = cid,
+                type = "OTA_INSTALL_ERROR",
+                title = "⚠️ Конфликт подписи обновления",
+                message = "Скачанный APK (${archive?.versionName ?: resolvedTargetVer}) подписан другим ключом и не может установиться поверх текущей версии.",
+                extraPayload = BuildConfig.VERSION_NAME,
+                timestamp = System.currentTimeMillis()
+              )
+              db.kidsGuardDao().insertAlert(alert)
+              com.example.data.cloud.CloudSyncManager(context.applicationContext).sendAlert(alert)
+            } catch (_: Exception) {}
             apkFile.delete()
             return@launch
           }
@@ -1292,6 +1338,51 @@ object ApkUpdateInstaller {
     } catch (e: Exception) {
       Log.w(TAG, "Failed downloading from $urlStr: ${e.message}")
       false
+    }
+  }
+
+  internal fun isApkSignatureCompatible(
+    installedCertDigests: Set<String>,
+    archiveCertDigests: Set<String>
+  ): Boolean {
+    // Если ОС не смогла прочитать один из списков сертификатов (например, нестандартный ROM),
+    // не блокируем установку ложно — передаём проверку самому PackageInstaller.
+    if (installedCertDigests.isEmpty() || archiveCertDigests.isEmpty()) return true
+    return installedCertDigests.any { it in archiveCertDigests }
+  }
+
+  private fun extractSigningCertSha256Digests(pkgInfo: android.content.pm.PackageInfo?): Set<String> {
+    if (pkgInfo == null) return emptySet()
+    val sigs = try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        val si = pkgInfo.signingInfo
+        if (si == null) {
+          emptyArray()
+        } else if (si.hasMultipleSigners()) {
+          si.apkContentsSigners
+        } else {
+          si.signingCertificateHistory
+        }
+      } else {
+        @Suppress("DEPRECATION")
+        pkgInfo.signatures ?: emptyArray()
+      }
+    } catch (_: Exception) {
+      emptyArray()
+    }
+    if (sigs.isNullOrEmpty()) return emptySet()
+    return try {
+      val md = java.security.MessageDigest.getInstance("SHA-256")
+      sigs.mapNotNull { sig ->
+        try {
+          md.reset()
+          md.digest(sig.toByteArray()).joinToString("") { b -> "%02x".format(b) }
+        } catch (_: Exception) {
+          null
+        }
+      }.toSet()
+    } catch (_: Exception) {
+      emptySet()
     }
   }
 }

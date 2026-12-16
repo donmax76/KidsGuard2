@@ -1,5 +1,7 @@
+import errno
 import os
 import signal
+import sys
 import threading
 import time
 from sync_server import ReusableThreadingTCPServer, CustomHandler, PORT, mqtt_bridge_worker
@@ -14,12 +16,43 @@ def _safe_mqtt_worker():
             time.sleep(3)
 
 
+def _resolve_port():
+    argv = sys.argv[1:]
+    for i, arg in enumerate(argv):
+        if arg in ("--port", "-p") and i + 1 < len(argv):
+            try:
+                return int(argv[i + 1])
+            except ValueError:
+                pass
+        if arg.startswith("--port="):
+            try:
+                return int(arg.split("=", 1)[1])
+            except ValueError:
+                pass
+    return int(os.environ.get("KIDSGUARD_PORT") or PORT or 3000)
+
+
+def _bind_server(listen_port):
+    last_err = None
+    for attempt in range(10):
+        try:
+            return ReusableThreadingTCPServer(("0.0.0.0", listen_port), CustomHandler)
+        except OSError as exc:
+            last_err = exc
+            if exc.errno == errno.EADDRINUSE and attempt < 9:
+                time.sleep(0.25)
+                continue
+            raise
+    raise last_err
+
+
 if __name__ == "__main__":
     os.chdir(os.path.dirname(os.path.abspath(__file__)) or ".")
-    listen_port = int(os.environ.get("KIDSGUARD_PORT") or PORT or 3000)
+    listen_port = _resolve_port()
+    httpd = _bind_server(listen_port)
+
     t = threading.Thread(target=_safe_mqtt_worker, daemon=True)
     t.start()
-    httpd = ReusableThreadingTCPServer(("0.0.0.0", listen_port), CustomHandler)
 
     def _handle_shutdown(signum, frame):
         threading.Thread(target=httpd.shutdown, daemon=True).start()
@@ -29,7 +62,7 @@ if __name__ == "__main__":
 
     try:
         print(f"Serving at http://0.0.0.0:{listen_port}", flush=True)
-        httpd.serve_forever()
+        httpd.serve_forever(poll_interval=0.1)
     finally:
         httpd.server_close()
 

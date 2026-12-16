@@ -21,8 +21,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Chat
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -32,6 +34,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -69,12 +72,14 @@ fun FamilyChatScreen(
   isParentRole: Boolean,
   onSendMessage: (String) -> Unit,
   onSendAttentionSignal: () -> Unit = {},
+  onClearChat: () -> Unit = {},
   onTriggerSilentUpdate: (Long) -> Unit = {},
   isRemoteUpdating: Boolean = false,
   modifier: Modifier = Modifier
 ) {
   val context = androidx.compose.ui.platform.LocalContext.current
   var messageInput by remember { mutableStateOf("") }
+  var showClearConfirmDialog by remember { mutableStateOf(false) }
   var lastTypingSentMs by remember { mutableStateOf(0L) }
   // Получатель для Родителя: PHONE (телефон ребёнка), PC (экран Windows ПК), BOTH (телефон + ПК)
   var parentChatTarget by remember { mutableStateOf("PHONE") }
@@ -192,19 +197,79 @@ fun FamilyChatScreen(
         }
 
         if (isParentRole) {
-          Button(
-            onClick = onSendAttentionSignal,
-            colors = ButtonDefaults.buttonColors(containerColor = RoseLock),
-            shape = RoundedCornerShape(8.dp),
-            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-            modifier = Modifier.height(32.dp)
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
           ) {
-            Icon(Icons.Default.NotificationsActive, contentDescription = null, modifier = Modifier.size(14.dp))
-            Spacer(modifier = Modifier.width(4.dp))
-            Text("Звук", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+            if (messages.isNotEmpty()) {
+              IconButton(
+                onClick = { showClearConfirmDialog = true },
+                modifier = Modifier
+                  .size(32.dp)
+                  .clip(RoundedCornerShape(8.dp))
+                  .background(RoseLock.copy(alpha = 0.16f))
+                  .testTag("family_chat_clear_button")
+              ) {
+                Icon(
+                  imageVector = Icons.Default.Delete,
+                  contentDescription = "Очистить чат",
+                  tint = RoseLock,
+                  modifier = Modifier.size(16.dp)
+                )
+              }
+            }
+            Button(
+              onClick = onSendAttentionSignal,
+              colors = ButtonDefaults.buttonColors(containerColor = RoseLock),
+              shape = RoundedCornerShape(8.dp),
+              contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+              modifier = Modifier.height(32.dp)
+            ) {
+              Icon(Icons.Default.NotificationsActive, contentDescription = null, modifier = Modifier.size(14.dp))
+              Spacer(modifier = Modifier.width(4.dp))
+              Text("Звук", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+            }
           }
         }
       }
+    }
+
+    if (showClearConfirmDialog) {
+      AlertDialog(
+        onDismissRequest = { showClearConfirmDialog = false },
+        containerColor = Slate900,
+        title = {
+          Text(
+            text = "Очистить историю чата?",
+            color = Color.White,
+            fontWeight = FontWeight.Bold,
+            fontSize = 16.sp
+          )
+        },
+        text = {
+          Text(
+            text = "Вся переписка будет удалена сразу у вас, на телефоне ребёнка и в чате на компьютере.",
+            color = Slate200,
+            fontSize = 13.5.sp
+          )
+        },
+        confirmButton = {
+          Button(
+            onClick = {
+              showClearConfirmDialog = false
+              onClearChat()
+            },
+            colors = ButtonDefaults.buttonColors(containerColor = RoseLock)
+          ) {
+            Text("Очистить везде", color = Color.White, fontWeight = FontWeight.Bold)
+          }
+        },
+        dismissButton = {
+          TextButton(onClick = { showClearConfirmDialog = false }) {
+            Text("Отмена", color = Slate400)
+          }
+        }
+      )
     }
 
     // Messages List

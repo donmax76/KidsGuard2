@@ -157,9 +157,18 @@ fun ParentDashboardScreen(
   val childPowerStats by com.example.data.cloud.ChildPowerStats.byChild.collectAsState()
   val childEnergyPercent = currentChild?.id?.let { childPowerStats[it]?.appPercent } ?: -1
   val childOnlineMap by com.example.data.cloud.RealtimeCloudRelay.childOnlineFlow.collectAsState()
+  val childLastSeenMap by com.example.data.cloud.RealtimeCloudRelay.childLastSeenFlow.collectAsState()
   val childIsOnline = currentChild?.id?.let { childId ->
     childOnlineMap[childId] ?: com.example.data.cloud.RealtimeCloudRelay.isChildOnline(childId)
   } ?: false
+  val childLastSeenMs = currentChild?.id?.let { childId ->
+    childLastSeenMap[childId] ?: com.example.data.cloud.RealtimeCloudRelay.getChildLastSeenMs(childId)
+  } ?: 0L
+  val cloudConnected by com.example.data.cloud.FirestoreCloudBridge.cloudConnectedFlow.collectAsState()
+  val xiaomiHealthMap by com.example.data.cloud.FirestoreCloudBridge.xiaomiHealthByChildFlow.collectAsState()
+  val activeXiaomiHealth = currentChild?.id?.let { cid -> xiaomiHealthMap[cid] }
+  val queuedCmdMap by com.example.data.cloud.FirestoreCloudBridge.queuedCommandByChildFlow.collectAsState()
+  val activeQueuedCmd = currentChild?.id?.let { cid -> queuedCmdMap[cid] }
   val childPermsMap by com.example.data.cloud.RealtimeCloudRelay.childPermissionsFlow.collectAsState()
   val activeChildPerms = currentChild?.id?.let { cid ->
     childPermsMap[cid] ?: com.example.data.cloud.RealtimeCloudRelay.getChildPermissions(cid)
@@ -168,8 +177,10 @@ fun ParentDashboardScreen(
   val activeFrameLabel = currentChild?.id?.let { liveFramesMap[it]?.first }.orEmpty()
   val isChildStandbyScreenOff = currentChild?.id?.let { cid ->
     com.example.data.cloud.RealtimeCloudRelay.isChildInStandbyScreenOff(cid) ||
+      activeXiaomiHealth?.screenOn == false ||
       activeFrameLabel.contains("Экран выключен", ignoreCase = true) ||
-      activeFrameLabel.contains("Телефон не используется", ignoreCase = true)
+      activeFrameLabel.contains("Телефон не используется", ignoreCase = true) ||
+      activeFrameLabel.contains("Спящий режим", ignoreCase = true)
   } ?: false
   val childStandbyText = currentChild?.id?.let { cid ->
     com.example.data.cloud.RealtimeCloudRelay.getChildStandbyDescription(cid)
@@ -190,46 +201,159 @@ fun ParentDashboardScreen(
       HeroBannerCard(
         childName = if (hasChildren) "$childName (${currentChild?.age ?: 10} лет)" else "Семейный контроль активен",
         isLocked = isLocked,
-        batteryPercent = currentChild?.batteryLevel ?: -1,
+        batteryPercent = activeXiaomiHealth?.batteryPct?.takeIf { it in 1..100 } ?: currentChild?.batteryLevel ?: -1,
         appEnergyPercent = childEnergyPercent,
         isOnline = childIsOnline,
         isStandbyScreenOff = isChildStandbyScreenOff,
         standbyStatusText = childStandbyText,
+        lastSeenMs = maxOf(childLastSeenMs, activeXiaomiHealth?.lastSeenServerMs ?: 0L),
+        cloudConnected = cloudConnected,
         onWakeOrPingClick = {
           val cid = currentChild?.id ?: 0L
           if (cid > 0L) {
             val cName = currentChild?.name?.ifBlank { "Ребёнок" } ?: "Ребёнок"
+            val pCode = currentChild?.pairingCode.orEmpty()
             val p2pSt = com.example.data.cloud.DirectP2pSocketEngine.status.value
-            val wanSummary = com.example.data.cloud.DirectP2pSocketEngine.getConnectedWanSummary()
+            val wanSummary = com.example.data.cloud.DirectP2pSocketEngine.getConnectedChildWanSummary()
             com.example.util.DeviceControlDebugger.logEvent(
               action = "БУДИЛЬНИК_РЕБЁНКА",
-              details = "Ручное переподключение и пробуждение «$cName» (#$cid, код=${currentChild?.pairingCode.orEmpty()}). Каналы=$wanSummary, Брокер=${if (p2pSt.isGlobalTcpSocketConnected) "ОНЛАЙН" else "ОФЛАЙН"}, LAN=${if (p2pSt.isLanSocketConnected) "ДА" else "НЕТ"}",
+              details = "Облачный пинг Firebase + переподключение MQTT для «$cName» (#$cid, код=$pCode). Firebase=${if (cloudConnected) "ДА" else "ОЖИД"}, Каналы=$wanSummary, LAN=${if (p2pSt.isLanSocketConnected) "ДА" else "НЕТ"}",
               status = "INFO",
-              source = "P2P"
+              source = "FIREBASE"
             )
             android.widget.Toast.makeText(
               localContext,
-              if (!childIsOnline) "🔄 Переподключаем каналы (WSS:443 / P2P) и будим «$cName»..."
-              else "🔄 Сигнал пробуждения и запрос связи отправлены для «$cName»...",
+              if (!childIsOnline) "☁️ Облачный пинг Firebase поставлен в очередь для «$cName»..."
+              else "☁️ Сигнал пробуждения и запрос связи отправлены для «$cName»...",
               android.widget.Toast.LENGTH_SHORT
             ).show()
             val needHardReset = !childIsOnline
             pingScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-              com.example.data.cloud.DirectP2pSocketEngine.ensureConnectedAndWake(forceHardReset = needHardReset)
+              if (pCode.length >= 6) {
+                com.example.data.cloud.FirestoreCloudBridge.startParentPresenceListener(localContext, cid, pCode)
+              }
               if (needHardReset) {
-                kotlinx.coroutines.delay(900L)
+                com.example.data.cloud.DirectP2pSocketEngine.probeOrReconnectWanForWake(
+                  forceResetFirst = true,
+                  maxProbeWaitMs = 1_500L,
+                  maxReconnectWaitMs = 5_000L
+                )
+              } else {
+                com.example.data.cloud.DirectP2pSocketEngine.probeOrReconnectWanForWake(
+                  forceResetFirst = false,
+                  maxProbeWaitMs = 2_000L,
+                  maxReconnectWaitMs = 4_500L
+                )
               }
               com.example.data.cloud.RealtimeCloudRelay.publishRemoteCommand(cid, "PING", "WAKE")
               com.example.data.cloud.RealtimeCloudRelay.publishRemoteCommand(cid, "PARENT_SESSION_START", "")
               com.example.data.cloud.RealtimeCloudRelay.publishRemoteCommand(cid, "REQUEST_DEBUG_LOGS", "1")
-              if (needHardReset) {
-                kotlinx.coroutines.delay(2_200L)
-                com.example.data.cloud.RealtimeCloudRelay.publishRemoteCommand(cid, "PING", "WAKE_RETRY")
-              }
             }
           }
         }
       )
+    }
+
+    // Pro 15: Индикатор облачной очереди команд (показывает, ждёт ли команда пробуждения или уже выполнена)
+    if (hasChildren && activeQueuedCmd != null && (System.currentTimeMillis() - activeQueuedCmd.updatedAtMs) < 15L * 60_000L) {
+      item {
+        val isPending = activeQueuedCmd.status == "PENDING"
+        Card(
+          modifier = Modifier.fillMaxWidth(),
+          shape = RoundedCornerShape(14.dp),
+          colors = CardDefaults.cardColors(
+            containerColor = if (isPending) Color(0xFF0C2340) else Color(0xFF062C22)
+          ),
+          border = androidx.compose.foundation.BorderStroke(
+            1.dp,
+            if (isPending) CyanLight.copy(alpha = 0.55f) else EmeraldShieldLight.copy(alpha = 0.55f)
+          )
+        ) {
+          Text(
+            text = activeQueuedCmd.labelRu,
+            color = if (isPending) CyanLight else EmeraldShieldLight,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+          )
+        }
+      }
+    }
+
+    // Pro 15: Компактная карточка диагностики сна и Xiaomi (ApplicationExitInfo + состояние батареи/фона)
+    if (hasChildren && currentChild != null && activeXiaomiHealth != null) {
+      item {
+        val h = activeXiaomiHealth
+        val hasPowerWarning = !h.batteryOptIgnored || h.powerSaveMode || h.backgroundRestricted || !h.a11yEnabled
+        val exitTimeStr = if (h.lastExitAtMs > 0L) {
+          " (" + java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date(h.lastExitAtMs)) + ")"
+        } else ""
+        val netLabel = when (h.networkType) {
+          "WIFI" -> "Wi-Fi"
+          "CELLULAR" -> "4G/Мобильная"
+          else -> "Нет сети"
+        }
+        Card(
+          modifier = Modifier.fillMaxWidth(),
+          shape = RoundedCornerShape(16.dp),
+          colors = CardDefaults.cardColors(containerColor = Slate900),
+          border = androidx.compose.foundation.BorderStroke(
+            1.dp,
+            if (hasPowerWarning) AmberWarning.copy(alpha = 0.5f) else CyanLight.copy(alpha = 0.25f)
+          )
+        ) {
+          Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+          ) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically
+            ) {
+              Text(
+                text = if (h.isXiaomi) "🛡️ Состояние защиты Xiaomi" else "🛡️ Состояние фоновой связи",
+                color = Color.White,
+                fontWeight = FontWeight.Bold,
+                fontSize = 13.sp
+              )
+              Text(
+                text = "☁️ Firebase • $netLabel",
+                color = CyanLight,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold
+              )
+            }
+            Text(
+              text = "Причина последней паузы: ${h.lastExitReasonText}$exitTimeStr",
+              color = if (h.lastExitReasonCode != 0 && h.lastExitReasonCode != 10) AmberWarning else Slate200,
+              fontSize = 12.sp
+            )
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+              Text(
+                text = if (h.batteryOptIgnored) "✅ Батарея: без огранич." else "⚠️ Батарея ограничена",
+                color = if (h.batteryOptIgnored) EmeraldShieldLight else AmberWarning,
+                fontSize = 11.sp
+              )
+              Text(
+                text = if (h.a11yEnabled) "✅ Спец. возм." else "⚠️ Спец. возм. выкл",
+                color = if (h.a11yEnabled) EmeraldShieldLight else RoseLock,
+                fontSize = 11.sp
+              )
+              if (h.powerSaveMode || h.backgroundRestricted) {
+                Text(
+                  text = "⚠️ Энергосбер.",
+                  color = AmberWarning,
+                  fontSize = 11.sp
+                )
+              }
+            }
+          }
+        }
+      }
     }
 
     // REAL-TIME TAMPER & LOCK HEALTH WARNING BANNER
