@@ -560,48 +560,76 @@ object ScreenShotManager {
               val finishedAt = System.currentTimeMillis()
               lastAttemptTimeMs = finishedAt
               isTakingScreenshot = false
-              var softBmp: Bitmap? = null
-              val hwBuffer = try { screenshot.hardwareBuffer } catch (_: Exception) { null }
+              var compactBmp: Bitmap? = null
+              val hwBuffer = try { screenshot.hardwareBuffer } catch (_: Throwable) { null }
               try {
                 if (hwBuffer != null) {
-                  val colorSpace = try { screenshot.colorSpace } catch (_: Exception) { null }
+                  val colorSpace = try { screenshot.colorSpace } catch (_: Throwable) { null }
                   val wrapped = Bitmap.wrapHardwareBuffer(hwBuffer, colorSpace)
                   if (wrapped != null) {
-                    // КРИТИЧНО: копируем пиксели ДО закрытия hwBuffer!
-                    softBmp = wrapped.copy(Bitmap.Config.ARGB_8888, false)
-                    wrapped.recycle()
+                    var fullSoft: Bitmap? = null
+                    try {
+                      // Копируем пиксели ДО закрытия hwBuffer и сразу уменьшаем до ~540px,
+                      // чтобы не держать 10-МБ ARGB_8888 кадр в RAM и не провоцировать LMK/MIUI убить AccessibilityService!
+                      fullSoft = wrapped.copy(Bitmap.Config.RGB_565, false)
+                        ?: wrapped.copy(Bitmap.Config.ARGB_8888, false)
+                    } finally {
+                      try { wrapped.recycle() } catch (_: Throwable) {}
+                    }
+                    if (fullSoft != null) {
+                      val maxW = 540
+                      if (fullSoft.width > maxW && fullSoft.width > 0 && fullSoft.height > 0) {
+                        val ratio = maxW.toFloat() / fullSoft.width.toFloat()
+                        val targetH = (fullSoft.height * ratio).toInt().coerceAtLeast(1)
+                        val scaled = Bitmap.createScaledBitmap(fullSoft, maxW, targetH, true)
+                        if (scaled !== fullSoft) {
+                          try { fullSoft.recycle() } catch (_: Throwable) {}
+                        }
+                        compactBmp = scaled
+                      } else {
+                        compactBmp = fullSoft
+                      }
+                    }
                   }
                 }
-              } catch (e: Exception) {
-                Log.e(TAG, "HardwareBuffer copy error: ${e.message}")
+              } catch (t: Throwable) {
+                Log.e(TAG, "HardwareBuffer low-RAM copy error: ${t.message}")
               } finally {
-                try { hwBuffer?.close() } catch (_: Exception) {}
+                try { hwBuffer?.close() } catch (_: Throwable) {}
               }
 
-              val capturedBmp = softBmp
+              val capturedBmp = compactBmp
               if (capturedBmp != null) {
+                val prevBmp = lastHardwareBitmap
                 lastHardwareBitmap = capturedBmp
                 lastHardwareBitmapMs = finishedAt
                 lastCaptureDeliveredMs = finishedAt
+                if (prevBmp != null && prevBmp !== capturedBmp && !prevBmp.isRecycled) {
+                  try { prevBmp.recycle() } catch (_: Throwable) {}
+                }
                 screenshotExecutor.execute {
-                  val b64 = bitmapToBase64(capturedBmp)
-                  saveLastBase64ToDiskIfNeeded(svc.applicationContext, b64)
-                  val item = CapturedScreenItem(
-                    activeAppName = appName,
-                    timestamp = finishedAt,
-                    statusNote = "Реальный экран устройства ($appName)",
-                    base64Bitmap = b64
-                  )
-                  addCapturedItem(item)
-                  if (saveToDeviceGallery) {
-                    saveBitmapToGallery(svc.applicationContext, capturedBmp, "KidsGuard_${finishedAt}")
-                  }
-                  if (pendingCallbacks.isNotEmpty()) {
-                    deliverToPendingCallbacks(item)
-                  }
-                  if (b64.isNotBlank()) {
-                    val cid = com.example.data.cloud.DirectP2pSocketEngine.thisDeviceBoundChildId.takeIf { it > 0L } ?: 1L
-                    com.example.data.cloud.DirectP2pSocketEngine.pushDirectScreenFrame(cid, appName, b64)
+                  try {
+                    val b64 = bitmapToBase64(capturedBmp)
+                    saveLastBase64ToDiskIfNeeded(svc.applicationContext, b64)
+                    val item = CapturedScreenItem(
+                      activeAppName = appName,
+                      timestamp = finishedAt,
+                      statusNote = "Реальный экран устройства ($appName)",
+                      base64Bitmap = b64
+                    )
+                    addCapturedItem(item)
+                    if (saveToDeviceGallery) {
+                      saveBitmapToGallery(svc.applicationContext, capturedBmp, "KidsGuard_${finishedAt}")
+                    }
+                    if (pendingCallbacks.isNotEmpty()) {
+                      deliverToPendingCallbacks(item)
+                    }
+                    if (b64.isNotBlank()) {
+                      val cid = com.example.data.cloud.DirectP2pSocketEngine.thisDeviceBoundChildId.takeIf { it > 0L } ?: 1L
+                      com.example.data.cloud.DirectP2pSocketEngine.pushDirectScreenFrame(cid, appName, b64)
+                    }
+                  } catch (t: Throwable) {
+                    Log.e(TAG, "Screenshot encode/dispatch error: ${t.message}")
                   }
                 }
                 return
@@ -629,7 +657,7 @@ object ScreenShotManager {
           }
         )
         return
-      } catch (_: Exception) {
+      } catch (_: Throwable) {
         isTakingScreenshot = false
       }
     }

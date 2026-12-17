@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -304,6 +305,35 @@ fun ActiveAppMonitoringCard(
             softWrap = false,
             overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
           )
+        }
+      }
+
+      val xiaomiHealthMap by com.example.data.cloud.FirestoreCloudBridge.xiaomiHealthByChildFlow.collectAsState()
+      val childA11yHealth = child?.id?.let { xiaomiHealthMap[it] }
+      if (childA11yHealth != null && !childA11yHealth.a11yEnabled) {
+        Spacer(modifier = Modifier.height(8.dp))
+        Box(
+          modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color(0xFF451A03))
+            .border(1.dp, Color(0xFFF59E0B), RoundedCornerShape(12.dp))
+            .padding(horizontal = 10.dp, vertical = 8.dp)
+        ) {
+          Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(
+              text = "⚠️ Служба «Спец. возможности» остановлена ${if (childA11yHealth.isXiaomi) "Xiaomi/MIUI" else "системой"}",
+              color = Color(0xFFFDE68A),
+              fontWeight = FontWeight.Bold,
+              fontSize = 11.5.sp
+            )
+            Text(
+              text = "Поэтому сейчас отображается только название программы («$foregroundApp») без картинки экрана. На телефоне ребёнка включите «Автозапуск», «Питание → Нет ограничений» и заново включите тумблер «Спец. возможности» для KidsGuard.",
+              color = Color(0xFFE2E8F0),
+              fontSize = 10.5.sp,
+              lineHeight = 14.sp
+            )
+          }
         }
       }
 

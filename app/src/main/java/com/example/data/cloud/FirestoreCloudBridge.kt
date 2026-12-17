@@ -86,6 +86,7 @@ object FirestoreCloudBridge {
   private val parentPresenceListeners = ConcurrentHashMap<String, ListenerRegistration>()
   private val parentCmdListeners = ConcurrentHashMap<String, ListenerRegistration>()
   private val processedCommandIds = ConcurrentHashMap.newKeySet<String>()
+  private val lastParentA11yAlertByChild = ConcurrentHashMap<Long, Long>()
 
   private val _cloudConnectedFlow = MutableStateFlow(false)
   val cloudConnectedFlow: StateFlow<Boolean> = _cloudConnectedFlow.asStateFlow()
@@ -595,6 +596,46 @@ object FirestoreCloudBridge {
     updatedHealth[childId] = healthSnap
     _xiaomiHealthByChildFlow.value = updatedHealth
     _cloudConnectedFlow.value = true
+
+    // Pro 15: Если по облачному пульсу Firebase видно, что «Спец. возможности» на телефоне ребёнка
+    // остановлены/сброшены системой (a11yEnabled == false), гарантированно уведомляем родителя
+    // (даже если телефон родителя был в фоне и пропустил MQTT-алерт, который ушёл только на Lampa TV!).
+    if (!a11yEnabled && (System.currentTimeMillis() - effectiveLastSeenMs) <= 45L * 60_000L) {
+      val nowAlertMs = System.currentTimeMillis()
+      val prevAlertMs = lastParentA11yAlertByChild[childId] ?: 0L
+      if (nowAlertMs - prevAlertMs >= 15L * 60_000L) {
+        lastParentA11yAlertByChild[childId] = nowAlertMs
+        val oemHint = if (isXiaomi) {
+          "На Xiaomi/MIUI включите «Автозапуск в фоне», «Контроль активности → Нет ограничений» и заново включите «Спец. возможности» для KidsGuard."
+        } else {
+          "Включите «Спец. возможности» для KidsGuard на телефоне ребёнка."
+        }
+        val reasonMsg = if (lastExitText.isNotBlank() && !lastExitText.contains("стабильно", ignoreCase = true)) {
+          "Система остановила «Спец. возможности» ($lastExitText). Захват экрана временно недоступен. $oemHint"
+        } else {
+          "Служба «Спец. возможности» не активна на телефоне ребёнка — видна только активная программа без картинки экрана. $oemHint"
+        }
+        bridgeScope.launch {
+          try {
+            val dao = com.example.data.local.KidsGuardDatabase.getDatabase(context).kidsGuardDao()
+            com.example.data.repository.ParentalControlRepository.ingestIncomingAlertIfNew(
+              context = context,
+              dao = dao,
+              alert = com.example.data.model.AlertNotificationEntity(
+                id = 0,
+                childId = childId,
+                type = "TAMPER_A11Y_RESET_AFTER_BOOT",
+                title = "⚠️ Система отключила «Спец. возможности» у ребёнка",
+                message = reasonMsg,
+                extraPayload = "FIREBASE_A11Y_HEALTH",
+                timestamp = nowAlertMs,
+                isRead = false
+              )
+            )
+          } catch (_: Exception) {}
+        }
+      }
+    }
 
     RealtimeCloudRelay.applyFirestoreCloudPresence(
       context = context,

@@ -605,7 +605,12 @@ class KidsGuardAccessibilityService : AccessibilityService() {
     }
   }
 
-  private val serviceScope = CoroutineScope(Dispatchers.Main + Job())
+  private val serviceExceptionHandler = kotlinx.coroutines.CoroutineExceptionHandler { _, throwable ->
+    Log.e(TAG, "Recovered uncaught AccessibilityService coroutine error: ${throwable.message}")
+  }
+  private val serviceScope = CoroutineScope(
+    Dispatchers.Main + kotlinx.coroutines.SupervisorJob() + serviceExceptionHandler
+  )
   private var windowManager: WindowManager? = null
   private var overlayView: View? = null
 

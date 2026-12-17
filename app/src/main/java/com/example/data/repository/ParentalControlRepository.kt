@@ -165,10 +165,66 @@ class ParentalControlRepository(private val context: Context) {
             isSosAlert = true
           )
         }
+        if (alert.type == "SOS" ||
+            alert.type.startsWith("TAMPER_A11Y") ||
+            alert.type.startsWith("MIUI_AUTOSTART") ||
+            alert.type == "PIN_BRUTE_FORCE") {
+          postParentSecurityNotification(
+            context = context,
+            notifId = (alert.type.hashCode() and 0x7FFF) + 41000,
+            title = alert.title.ifBlank { "⚠️ Тревога защиты KidsGuard" },
+            message = alert.message
+          )
+        }
         return true
       } finally {
         alertDedupMutex.unlock()
       }
+    }
+
+    fun postParentSecurityNotification(
+      context: Context,
+      notifId: Int,
+      title: String,
+      message: String
+    ) {
+      try {
+        val appCtx = context.applicationContext
+        val channelId = "kidsguard_security_alerts"
+        val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager ?: return
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+          if (nm.getNotificationChannel(channelId) == null) {
+            val ch = android.app.NotificationChannel(
+              channelId,
+              "Тревоги защиты KidsGuard",
+              android.app.NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+              description = "Уведомления о сбое спецвозможностей, ограничениях Xiaomi и сигналах SOS"
+              enableVibration(true)
+            }
+            nm.createNotificationChannel(ch)
+          }
+        }
+        val openIntent = android.content.Intent(appCtx, com.example.MainActivity::class.java).apply {
+          addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
+        val piFlags = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+          android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
+        } else {
+          android.app.PendingIntent.FLAG_UPDATE_CURRENT
+        }
+        val pi = android.app.PendingIntent.getActivity(appCtx, notifId, openIntent, piFlags)
+        val notif = androidx.core.app.NotificationCompat.Builder(appCtx, channelId)
+          .setSmallIcon(android.R.drawable.ic_dialog_alert)
+          .setContentTitle(title)
+          .setContentText(message)
+          .setStyle(androidx.core.app.NotificationCompat.BigTextStyle().bigText(message))
+          .setPriority(androidx.core.app.NotificationCompat.PRIORITY_HIGH)
+          .setAutoCancel(true)
+          .setContentIntent(pi)
+          .build()
+        nm.notify(notifId, notif)
+      } catch (_: Exception) {}
     }
   }
 

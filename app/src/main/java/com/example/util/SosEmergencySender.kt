@@ -212,6 +212,18 @@ object SosEmergencySender {
           dao?.insertAlert(entity.copy(id = 0))
         } catch (_: Exception) {}
         RealtimeCloudRelay.publishAlert(entity)
+        try {
+          val pCode = allChildren.firstOrNull { it.id == boundId }?.pairingCode?.trim()?.takeIf { it.length >= 6 }
+            ?: bootCfg.pairingCode
+          if (pCode.length >= 6) {
+            com.example.data.cloud.FirestoreCloudBridge.publishConfirmedChildPulse(
+              context = appContext,
+              childId = boundId,
+              rawPairingCode = pCode,
+              pulseSource = "ALERT_${alertType.take(28)}"
+            )
+          }
+        } catch (_: Exception) {}
         Log.w(TAG, "Tamper alert sent ($alertType): $title -> $message")
       } catch (e: Exception) {
         Log.e(TAG, "sendTamperAlert failed: ${e.message}")
