@@ -852,7 +852,7 @@ object FirestoreCloudBridge {
         if (newest != null && currentChild != null && newest.timestamp > currentChild.lastLocationTime) {
           val newestFullAddr = offlineEntities.maxByOrNull { it.timestamp }?.address ?: newest.title
           dao.updateChildLocation(
-            childId = childId,
+            id = childId,
             lat = newest.latitude,
             lng = newest.longitude,
             address = newestFullAddr,
