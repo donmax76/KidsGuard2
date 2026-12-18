@@ -169,6 +169,8 @@ fun ParentDashboardScreen(
   val activeXiaomiHealth = currentChild?.id?.let { cid -> xiaomiHealthMap[cid] }
   val queuedCmdMap by com.example.data.cloud.FirestoreCloudBridge.queuedCommandByChildFlow.collectAsState()
   val activeQueuedCmd = currentChild?.id?.let { cid -> queuedCmdMap[cid] }
+  val brokerRendezvousMap by com.example.data.cloud.FirestoreCloudBridge.brokerRendezvousByChildFlow.collectAsState()
+  val activeChildBroker = currentChild?.id?.let { cid -> brokerRendezvousMap[cid]?.activeBroker }.orEmpty()
   val childPermsMap by com.example.data.cloud.RealtimeCloudRelay.childPermissionsFlow.collectAsState()
   val activeChildPerms = currentChild?.id?.let { cid ->
     childPermsMap[cid] ?: com.example.data.cloud.RealtimeCloudRelay.getChildPermissions(cid)
@@ -208,6 +210,7 @@ fun ParentDashboardScreen(
         standbyStatusText = childStandbyText,
         lastSeenMs = maxOf(childLastSeenMs, activeXiaomiHealth?.lastSeenServerMs ?: 0L),
         cloudConnected = cloudConnected,
+        activeChildBroker = activeChildBroker,
         onWakeOrPingClick = {
           val cid = currentChild?.id ?: 0L
           if (cid > 0L) {

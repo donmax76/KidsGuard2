@@ -210,6 +210,7 @@ object BootPrefs {
   private const val KEY_DEVICE_LOCKED = "deviceLocked"
   private const val KEY_DEVICE_LOCK_REASON = "deviceLockReason"
   private const val KEY_DEVICE_LOCK_UPDATED_AT = "deviceLockUpdatedAtMs"
+  private const val KEY_DEVICE_LOCK_UPDATED_BY = "deviceLockUpdatedByRole"
   private const val KEY_PROTECT_SETTINGS = "protectSettings"
   private const val KEY_ALLOW_LOCAL_PIN_UNLOCK = "allowLocalPinUnlock"
   private const val KEY_PIN_FAIL_COUNT = "pinFailCount"
@@ -230,19 +231,29 @@ object BootPrefs {
   @Volatile
   private var cachedDeviceLockUpdatedAtMs: Long = 0L
 
+  @Volatile
+  private var cachedDeviceLockUpdatedByRole: String? = null
+
   fun saveDeviceLockState(
     context: Context?,
     isLocked: Boolean,
     reason: String? = null,
-    updatedAtMs: Long = System.currentTimeMillis()
+    updatedAtMs: Long = System.currentTimeMillis(),
+    updatedByRole: String = "SYSTEM"
   ) {
     if (context == null) return
+    val cleanRole = when (updatedByRole.trim().uppercase()) {
+      "PARENT", "CHILD" -> updatedByRole.trim().uppercase()
+      else -> "SYSTEM"
+    }
     try {
       cachedDeviceLocked = isLocked
       cachedDeviceLockUpdatedAtMs = updatedAtMs
+      cachedDeviceLockUpdatedByRole = cleanRole
       val editor = prefs(context).edit()
         .putBoolean(KEY_DEVICE_LOCKED, isLocked)
         .putLong(KEY_DEVICE_LOCK_UPDATED_AT, updatedAtMs)
+        .putString(KEY_DEVICE_LOCK_UPDATED_BY, cleanRole)
       if (!reason.isNullOrBlank()) {
         editor.putString(KEY_DEVICE_LOCK_REASON, reason.trim())
       }
@@ -282,6 +293,19 @@ object BootPrefs {
       v
     } catch (_: Exception) {
       0L
+    }
+  }
+
+  fun getDeviceLockUpdatedByRole(context: Context?): String {
+    cachedDeviceLockUpdatedByRole?.let { return it }
+    if (context == null) return "SYSTEM"
+    return try {
+      val raw = prefs(context).getString(KEY_DEVICE_LOCK_UPDATED_BY, "SYSTEM").orEmpty().uppercase()
+      val clean = if (raw == "PARENT" || raw == "CHILD") raw else "SYSTEM"
+      cachedDeviceLockUpdatedByRole = clean
+      clean
+    } catch (_: Exception) {
+      "SYSTEM"
     }
   }
 

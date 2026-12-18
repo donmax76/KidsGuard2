@@ -884,6 +884,72 @@ class KidsGuardBackgroundService : Service() {
         }
       }
 
+      // 1б. Pro 16: Постоянный фоновый трекер маршрута (каждые 5 мин или при смене сотовой вышки / сдвиге >= 150 м).
+      // Работает ДАЖЕ при выключенном GPS (по сотовым вышкам мобильного оператора и Wi-Fi),
+      // сохраняет точки локально в оффлайне и при появлении Wi-Fi/сети выгружает маршрут в Firebase всем родителям!
+      launch(Dispatchers.IO) {
+        var lastCellSig = ""
+        var lastSampleMs = 0L
+        while (isActive) {
+          try {
+            if (!com.example.location.LiveLocationTracker.isEmulator()) {
+              val latestCfg = dao.getFamilyConfigOnce()
+              val bootCfgNow = com.example.util.BootPrefs.load(applicationContext)
+              val isChildNow = (latestCfg?.selectedRole == "CHILD") ||
+                (latestCfg == null && (bootCfgNow.permanentHardwareRole == "CHILD" || bootCfgNow.role == "CHILD"))
+              if (isChildNow && com.example.util.DeviceSecurityPermissionHelper.hasLocationPermission(applicationContext)) {
+                val nowMs = System.currentTimeMillis()
+                val curCellSig = com.example.location.LiveLocationTracker.readServingCellSignature(applicationContext)
+                val cellChanged = curCellSig.isNotBlank() && lastCellSig.isNotBlank() && curCellSig != lastCellSig
+                val due5Min = lastSampleMs == 0L || (nowMs - lastSampleMs) >= 5L * 60_000L
+                if (cellChanged || due5Min) {
+                  if (curCellSig.isNotBlank()) lastCellSig = curCellSig
+                  lastSampleMs = nowMs
+                  val sampledLoc = if (com.example.location.LiveLocationTracker.isGpsTrackingAllowed) {
+                    com.example.location.LiveLocationTracker.awaitHighAccuracyLocation(applicationContext, 8_000L)
+                  } else {
+                    com.example.location.LiveLocationTracker.awaitLowPowerNetworkOrCellLocation(applicationContext, 7_000L)
+                  }
+                  if (sampledLoc != null) {
+                    val cid = latestCfg?.thisDeviceChildId?.takeIf { it > 0L }
+                      ?: bootCfgNow.childId.takeIf { it > 0L }
+                      ?: activeChildId.takeIf { it > 0L }
+                      ?: 1L
+                    val src = if (com.example.location.LiveLocationTracker.isGpsTrackingAllowed) {
+                      com.example.location.LiveLocationTracker.classifyLocationSource(sampledLoc.provider)
+                    } else {
+                      if (cellChanged) "CELL" else com.example.location.LiveLocationTracker.classifyLocationSource(sampledLoc.provider)
+                    }
+                    val addr = if (com.example.data.cloud.DirectP2pSocketEngine.childNetworkAllowed()) {
+                      com.example.location.LiveLocationTracker.reverseGeocodeExact(
+                        applicationContext, sampledLoc.latitude, sampledLoc.longitude
+                      )
+                    } else {
+                      "Точка маршрута (%.4f, %.4f)".format(java.util.Locale.US, sampledLoc.latitude, sampledLoc.longitude)
+                    }
+                    dao.updateChildLocation(cid, sampledLoc.latitude, sampledLoc.longitude, addr, nowMs)
+                    com.example.data.cloud.OfflineStoreAndForwardManager.recordChildLocationOffline(
+                      context = applicationContext,
+                      childId = cid,
+                      lat = sampledLoc.latitude,
+                      lng = sampledLoc.longitude,
+                      address = addr,
+                      speedKmh = (sampledLoc.speed * 3.6f).coerceAtLeast(0f),
+                      accuracyMeters = if (sampledLoc.accuracy > 0f) sampledLoc.accuracy else 250f,
+                      source = src
+                    )
+                  } else if (com.example.data.cloud.DirectP2pSocketEngine.childNetworkAllowed()) {
+                    val cid = activeChildId.takeIf { it > 0L } ?: bootCfgNow.childId.takeIf { it > 0L } ?: 1L
+                    com.example.data.cloud.OfflineStoreAndForwardManager.flushUnsyncedHistoryToParent(applicationContext, cid)
+                  }
+                }
+              }
+            }
+          } catch (_: Exception) {}
+          delay(60_000L) // Проверяем смену сотовой вышки раз в 60 с; точку пишем по правилу 5 мин или >= 150 м
+        }
+      }
+
       // 2. Fallback Foreground App, Anti-Tamper Reboot Shield & Block Enforcement Loop (энергосберегающий адаптивный интервал!)
       launch(Dispatchers.IO) {
         var lastUploadedAppLabel = ""
@@ -1895,13 +1961,13 @@ class KidsGuardBackgroundService : Service() {
               }
             }
             fusedCallback = cb
-            val intervalMs = if (wantHighAccuracy) 15_000L else 600_000L
-            val minIntervalMs = if (wantHighAccuracy) 10_000L else 300_000L
+            val intervalMs = if (wantHighAccuracy) 15_000L else 300_000L
+            val minIntervalMs = if (wantHighAccuracy) 10_000L else 120_000L
             val minDistanceM = if (wantHighAccuracy) 10f else 150f
             val reqPriority = if (wantHighAccuracy) {
               com.google.android.gms.location.Priority.PRIORITY_HIGH_ACCURACY
             } else {
-              com.google.android.gms.location.Priority.PRIORITY_PASSIVE
+              com.google.android.gms.location.Priority.PRIORITY_BALANCED_POWER_ACCURACY
             }
             val req = com.google.android.gms.location.LocationRequest.Builder(reqPriority, intervalMs)
               .setMinUpdateIntervalMillis(minIntervalMs)
@@ -2032,7 +2098,9 @@ class KidsGuardBackgroundService : Service() {
           lng = loc.longitude,
           address = address,
           speedKmh = (loc.speed * 3.6f).coerceAtLeast(0f),
-          accuracyMeters = if (loc.accuracy > 0f) loc.accuracy else 10f
+          accuracyMeters = if (loc.accuracy > 0f) loc.accuracy else 10f,
+          source = com.example.location.LiveLocationTracker.classifyLocationSource(loc.provider),
+          forceRecord = forceUpload
         )
         cloudSync.updateLocation(childId, loc.latitude, loc.longitude, address)
         publishLiveDiagnostics(childId)

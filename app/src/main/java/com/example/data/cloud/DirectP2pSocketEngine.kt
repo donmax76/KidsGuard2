@@ -300,6 +300,72 @@ object DirectP2pSocketEngine {
     return if (labels.isEmpty()) "НЕТ (EMQX/HiveMQ не подключены)" else labels.joinToString(", ")
   }
 
+  fun getPrimaryActiveBrokerLabel(): String {
+    val labels = activeChildCompatibleBrokerLabels().toList()
+    return selectBestSingleChannelBroker(labels, pcCompatibleOnly = true) ?: "NONE"
+  }
+
+  fun isChildLanServerActive(): Boolean = childTcpServerRunning.get() && childServerSocket != null
+
+  private val cloudPreferredBrokerByChild = ConcurrentHashMap<Long, String>()
+
+  /**
+   * Pro 16 Broker Rendezvous (Parent side):
+   * Получает из Firebase Firestore точный P2P/MQTT брокер и локальный LAN IP, на котором сейчас
+   * находится телефон ребёнка, и автоматически выравнивает родительское подключение на тот же сервер.
+   */
+  fun applyCloudBrokerRendezvous(
+    childId: Long,
+    brokerLabel: String,
+    lanIp: String,
+    lanPort: Int,
+    updatedAtMs: Long
+  ) {
+    if (currentRole == "CHILD") return
+    val cleanBroker = brokerLabel.trim()
+    val cleanLan = lanIp.trim()
+    val now = System.currentTimeMillis()
+    val isFresh = updatedAtMs <= 0L || (now - updatedAtMs) <= 20L * 60_000L
+
+    if (cleanBroker.isNotBlank() && !cleanBroker.equals("NONE", ignoreCase = true)) {
+      cloudPreferredBrokerByChild[childId] = cleanBroker
+      val wantedFamily = brokerFamilyOf(cleanBroker)
+      val parentHasWanted = activeChildCompatibleBrokerLabels().any { brokerFamilyOf(it) == wantedFamily }
+      if (isFresh && !parentHasWanted && isChildCompatibleBrokerLabel(cleanBroker)) {
+        Log.i(TAG, "Cloud rendezvous: Child #$childId is on $cleanBroker, waking parent broker reconnect")
+        signalNetworkWake()
+      }
+    }
+    if (isFresh && cleanLan.isNotBlank() && lanPort > 0 && cleanLan != getLocalIpv4Address() &&
+        !cleanLan.startsWith("127.") && !cleanLan.startsWith("0.")) {
+      val knownLan = childLanIps[childId]
+      if (knownLan != cleanLan || !_status.value.isLanSocketConnected) {
+        childLanIps[childId] = cleanLan
+        connectToChildLanIp(cleanLan, childId)
+      }
+    }
+  }
+
+  /**
+   * Pro 16 Broker Rendezvous (Child side):
+   * Получив команду WAKE_P2P_BROKER из Firebase Firestore, ребёнок проверяет, подключён ли он
+   * к указанному родителем рабочему брокеру, и немедленно поднимает P2P/MQTT-канал.
+   */
+  fun handleParentWakeBrokerRequest(preferredBrokerLabel: String) {
+    if (currentRole != "CHILD") return
+    val wanted = preferredBrokerLabel.trim()
+    val wantedFamily = if (wanted.isNotBlank()) brokerFamilyOf(wanted) else ""
+    val alreadyOnWanted = if (wantedFamily.isNotBlank()) {
+      activeChildCompatibleBrokerLabels().any { brokerFamilyOf(it) == wantedFamily }
+    } else {
+      hasAnyChildCompatibleWanConnected()
+    }
+    Log.i(TAG, "Received WAKE_P2P_BROKER from Firebase (wanted='$wanted', alreadyConnected=$alreadyOnWanted)")
+    if (!alreadyOnWanted) {
+      signalNetworkWake()
+    }
+  }
+
   fun isVpsRelayConnected(): Boolean = vpsEnabled && vpsConnected
 
   fun isVpsRelayEnabled(): Boolean = vpsEnabled
@@ -693,7 +759,7 @@ object DirectP2pSocketEngine {
    * Для ребёнка в режиме «Только Wi-Fi» требует наличие Wi-Fi.
    * При полном отсутствии сети возвращает false (циклы тихо спят без нагрузки на MIUI/Doze!).
    */
-  private fun childNetworkAllowed(): Boolean {
+  fun childNetworkAllowed(): Boolean {
     refreshNetworkState()
     if (currentRole != "CHILD") return hasAnyNetwork
     if (allowMobileData) return hasAnyNetwork
@@ -891,7 +957,18 @@ object DirectP2pSocketEngine {
         if (currentRole == "CHILD" && hasAnyChildCompatibleWanConnected()) {
           RealtimeCloudRelay.hydrateCacheFromLocalDbIfEmpty()
           RealtimeCloudRelay.publishChildPong(cid)
-          Log.d(TAG, "Auto-announced CHILD_PONG on $sourceLabel connect (childId=$cid)")
+          appContext?.let { ctx ->
+            val pCode = com.example.util.BootPrefs.getPairingCode(ctx)
+            if (pCode.isNotBlank()) {
+              FirestoreCloudBridge.publishChildBrokerOrLockUpdateAsync(
+                context = ctx,
+                childId = cid,
+                rawPairingCode = pCode,
+                source = "BROKER_CONNECTED"
+              )
+            }
+          }
+          Log.d(TAG, "Auto-announced CHILD_PONG + Firebase broker on $sourceLabel connect (childId=$cid)")
         }
       } catch (_: Exception) {}
     }

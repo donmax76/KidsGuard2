@@ -514,6 +514,9 @@ interface KidsGuardDao {
   @Query("SELECT * FROM offline_location_points WHERE childId = :childId AND isSyncedToParent = 0 ORDER BY timestamp ASC LIMIT 120")
   suspend fun getUnsyncedLocationPoints(childId: Long): List<OfflineLocationPointEntity>
 
+  @Query("SELECT * FROM offline_location_points WHERE childId = :childId ORDER BY timestamp DESC LIMIT :limit")
+  suspend fun getRecentOfflineLocationPoints(childId: Long, limit: Int = 250): List<OfflineLocationPointEntity>
+
   @Insert(onConflict = OnConflictStrategy.REPLACE)
   suspend fun insertOfflineLocationPoint(point: OfflineLocationPointEntity): Long
 

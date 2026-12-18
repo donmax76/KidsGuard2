@@ -153,11 +153,18 @@ fun LiveMapScreen(
   val powerStatsMap by ChildPowerStats.byChild.collectAsState()
   val childDiag = child?.id?.let { powerStatsMap[it] }
 
-  // Request immediate GPS update + live diagnostics from Child phone when Map opens, and reverse-geocode exact street if needed
+  // Request immediate GPS update + cloud 24h route history from Firebase + live diagnostics when Map opens
   LaunchedEffect(child?.id, effectiveLat, effectiveLng) {
     onRefreshLocation()
-    child?.id?.let { cid ->
-      try { cloudSync.sendRemoteCommand(cid, "REQUEST_POWER_STATS", "1") } catch (_: Exception) {}
+    child?.let { c ->
+      if (c.pairingCode.length >= 6) {
+        withContext(Dispatchers.IO) {
+          try {
+            com.example.data.cloud.FirestoreCloudBridge.refreshCloudLocationHistory24h(context, c.id, c.pairingCode)
+          } catch (_: Exception) {}
+        }
+      }
+      try { cloudSync.sendRemoteCommand(c.id, "REQUEST_POWER_STATS", "1") } catch (_: Exception) {}
     }
     if (effectiveLat != 0.0 && effectiveLng != 0.0) {
       val existingAddr = child?.lastLocationAddress.orEmpty()

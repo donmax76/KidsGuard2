@@ -109,17 +109,19 @@ fun HeroBannerCard(
   isLocked: Boolean,
   batteryPercent: Int,
   appEnergyPercent: Int = -1,
-  /** Честный онлайн по Firebase/PING/PONG, а не «batteryLevel > 0». */
+  /** Честный онлайн по Firebase/PING/PONG (0–3м Онлайн, 3–20м Спящий, >20м Офлайн). */
   isOnline: Boolean = false,
   isStandbyScreenOff: Boolean = false,
   standbyStatusText: String = "",
   lastSeenMs: Long = 0L,
   cloudConnected: Boolean = false,
+  activeChildBroker: String = "",
   onWakeOrPingClick: (() -> Unit)? = null,
   modifier: Modifier = Modifier
 ) {
   val pulseAgo = formatPulseAgoLabel(lastSeenMs)
   val transportLabel = if (cloudConnected) "Firebase" else "MQTT"
+  val brokerBadge = activeChildBroker.trim().takeIf { it.isNotBlank() && !it.equals("NONE", ignoreCase = true) }
 
   Card(
     modifier = modifier
@@ -206,7 +208,7 @@ fun HeroBannerCard(
             Text(
               text = when {
                 isLocked -> "ДОСТУП ОГРАНИЧЕН"
-                isOnline && isStandbyScreenOff -> "В СЕТИ • СПЯЩИЙ РЕЖИМ"
+                isOnline && isStandbyScreenOff -> "СПЯЩИЙ РЕЖИМ (DOZE)"
                 isOnline -> "В СЕТИ • АКТИВЕН ($transportLabel)"
                 else -> "НЕТ СВЯЗИ • ОФЛАЙН"
               },
@@ -236,6 +238,7 @@ fun HeroBannerCard(
           Text(
             text = when {
               !isOnline && batteryPercent !in 1..100 -> "🔴 Офлайн • 🔄 разбудить"
+              !isOnline && pulseAgo.isNotBlank() -> "🔴 Офлайн • 🔋$batteryPercent% ($pulseAgo)"
               !isOnline -> "🔴 Офлайн • 🔋 $batteryPercent% • 🔄"
               isStandbyScreenOff && batteryPercent in 1..100 -> "🌙 Сон • 🔋 $batteryPercent% • 🔄"
               isStandbyScreenOff -> "🌙 Спящий режим • 🔄"
@@ -263,7 +266,11 @@ fun HeroBannerCard(
           .padding(horizontal = 16.dp, vertical = 14.dp)
       ) {
         Text(
-          text = "KIDSGUARD PRO 15 • ОБЛАКО 24/7 ($transportLabel)",
+          text = if (brokerBadge != null && isOnline) {
+            "KIDSGUARD PRO 16 • $transportLabel • P2P: $brokerBadge"
+          } else {
+            "KIDSGUARD PRO 16 • ОБЛАКО 24/7 ($transportLabel)"
+          },
           color = CyanLight,
           fontSize = 10.sp,
           fontWeight = FontWeight.ExtraBold,
@@ -283,14 +290,17 @@ fun HeroBannerCard(
         val pulseSuffix = if (pulseAgo.isNotBlank()) " • пульс $pulseAgo" else ""
         Text(
           text = when {
-            isLocked -> "Экран устройства заблокирован родителем$pulseSuffix"
+            isLocked -> "Экран устройства заблокирован$pulseSuffix"
             isOnline && isStandbyScreenOff -> {
-              val base = standbyStatusText.ifBlank { "🌙 В сети (Спящий режим) • Экран выключен" }
+              val base = standbyStatusText.ifBlank { "🌙 Спящий режим • Команды пойдут через Firebase" }
               if (pulseAgo.isNotBlank() && !base.contains("пульс", ignoreCase = true)) "$base • пульс $pulseAgo" else base
             }
-            isOnline -> "🟢 На связи ($transportLabel)$pulseSuffix"
-            pulseAgo.isNotBlank() -> "Последний пульс: $pulseAgo • Нажмите 🔄 для облачного пинга"
-            else -> "Геолокация GPS, контроль времени и экран в реальном времени"
+            isOnline -> {
+              val p2pNote = if (brokerBadge != null) " • сервер $brokerBadge" else " • подключение видеоканала"
+              "🟢 На связи ($transportLabel)$p2pNote$pulseSuffix"
+            }
+            pulseAgo.isNotBlank() -> "Последний пульс: $pulseAgo • Нажмите 🔄 для пробуждения через Firebase"
+            else -> "Геолокация GPS/Сеть, контроль времени и экран через Firebase"
           },
           color = when {
             isOnline && isStandbyScreenOff -> CyanLight

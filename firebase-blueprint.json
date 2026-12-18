@@ -2,7 +2,7 @@
   "entities": {
     "DevicePresence": {
       "title": "DevicePresence",
-      "description": "Real-time cloud presence, screen/sleep state, battery, network, and Xiaomi health snapshot for a paired child device.",
+      "description": "Real-time cloud presence, screen/sleep state, multi-parent lock state, active P2P/MQTT broker rendezvous, battery, network, and Xiaomi health snapshot for a paired child device.",
       "type": "object",
       "properties": {
         "pairingCode": {
@@ -32,6 +32,9 @@
         "batteryPct": {
           "type": "integer"
         },
+        "batteryUpdatedAtMs": {
+          "type": "integer"
+        },
         "isCharging": {
           "type": "boolean"
         },
@@ -49,6 +52,28 @@
         },
         "isDeviceLocked": {
           "type": "boolean"
+        },
+        "lockUpdatedAtMs": {
+          "type": "integer"
+        },
+        "lockUpdatedByRole": {
+          "type": "string",
+          "enum": ["PARENT", "CHILD", "SYSTEM"],
+          "maxLength": 16
+        },
+        "activeBroker": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "activeLanIp": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "activeLanPort": {
+          "type": "integer"
+        },
+        "brokerUpdatedAtMs": {
+          "type": "integer"
         },
         "lastSeenClientMs": {
           "type": "integer"
@@ -103,7 +128,7 @@
     },
     "DeviceCommand": {
       "title": "DeviceCommand",
-      "description": "Durable cloud command queued by Parent for Child execution across Doze and network switches.",
+      "description": "Durable cloud command queued by any Parent for Child execution across Doze, broker switches, and network handoffs.",
       "type": "object",
       "properties": {
         "pairingCode": {
@@ -210,20 +235,79 @@
         "exitTimestampMs",
         "createdAt"
       ]
+    },
+    "DeviceLocationPoint": {
+      "title": "DeviceLocationPoint",
+      "description": "Immutable route breadcrumb recorded by Child (GPS, Wi-Fi/Network, or Cell tower) and synced to all paired Parents for 24h polyline route history.",
+      "type": "object",
+      "properties": {
+        "pairingCode": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "childId": {
+          "type": "integer"
+        },
+        "lat": {
+          "type": "number"
+        },
+        "lng": {
+          "type": "number"
+        },
+        "accuracyMeters": {
+          "type": "number"
+        },
+        "speedKmh": {
+          "type": "number"
+        },
+        "source": {
+          "type": "string",
+          "enum": ["GPS", "NETWORK", "CELL", "PASSIVE", "FUSED"]
+        },
+        "address": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "recordedAtMs": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "pairingCode",
+        "childId",
+        "lat",
+        "lng",
+        "accuracyMeters",
+        "speedKmh",
+        "source",
+        "address",
+        "recordedAtMs",
+        "createdAt"
+      ]
     }
   },
   "firestore": {
     "/kg_devices/{pairingCode}": {
       "schema": { "$ref": "#/entities/DevicePresence" },
-      "description": "Primary cloud presence, standby state, and Xiaomi health snapshot keyed by normalized pairing code."
+      "description": "Primary cloud presence, multi-parent lock state, active P2P/MQTT broker rendezvous, and Xiaomi health snapshot keyed by normalized pairing code."
     },
     "/kg_devices/{pairingCode}/commands/{cmdId}": {
       "schema": { "$ref": "#/entities/DeviceCommand" },
-      "description": "Durable command queue written by parent and acknowledged by child on wake."
+      "description": "Durable command queue written by any parent and acknowledged by child on wake."
     },
     "/kg_devices/{pairingCode}/diagnostics/{eventId}": {
       "schema": { "$ref": "#/entities/DeviceDiagnostic" },
       "description": "Immutable Xiaomi/Android process exit and restriction diagnostic events."
+    },
+    "/kg_devices/{pairingCode}/locations/{pointId}": {
+      "schema": { "$ref": "#/entities/DeviceLocationPoint" },
+      "description": "Immutable 24h route waypoints recorded by child (GPS or cell/Wi-Fi offline buffer) and synced to all paired parents."
     }
   }
 }

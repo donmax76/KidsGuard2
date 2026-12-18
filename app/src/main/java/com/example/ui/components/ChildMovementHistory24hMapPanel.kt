@@ -116,6 +116,14 @@ fun ChildMovementHistory24hMapPanel(
       cloudHistory24h = emptyList()
       return@LaunchedEffect
     }
+    val pCode = child.pairingCode
+    if (pCode.length >= 6) {
+      withContext(Dispatchers.IO) {
+        try {
+          com.example.data.cloud.FirestoreCloudBridge.refreshCloudLocationHistory24h(context, cId, pCode)
+        } catch (_: Exception) {}
+      }
+    }
     cloudSync.observeLocationHistory24h(cId).collect { list ->
       cloudHistory24h = list
     }

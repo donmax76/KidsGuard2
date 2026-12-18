@@ -65,7 +65,18 @@ object DeviceTotalLockManager {
         }
         isCurrentlyLocked = true
         if (persistToBootPrefs) {
-          BootPrefs.saveDeviceLockState(appContext, true, reason)
+          BootPrefs.saveDeviceLockState(appContext, true, reason, updatedByRole = "PARENT")
+          val cid = bootCfg.childId.takeIf { it > 0L } ?: 1L
+          val pCode = bootCfg.pairingCode
+          if (pCode.isNotBlank()) {
+            com.example.data.cloud.FirestoreCloudBridge.publishChildBrokerOrLockUpdateAsync(
+              context = appContext,
+              childId = cid,
+              rawPairingCode = pCode,
+              source = "CHILD_LOCK",
+              force = true
+            )
+          }
         }
         DeviceControlDebugger.logEvent(
           "ЗАМОК_ВКЛЮЧЁН",
@@ -116,7 +127,7 @@ object DeviceTotalLockManager {
     val unlockNowMs = System.currentTimeMillis()
     isCurrentlyLocked = false
     if (persistToBootPrefs) {
-      BootPrefs.saveDeviceLockState(appContext, false, updatedAtMs = unlockNowMs)
+      BootPrefs.saveDeviceLockState(appContext, false, updatedAtMs = unlockNowMs, updatedByRole = "CHILD")
     }
     CoroutineScope(Dispatchers.IO).launch {
       try {
@@ -134,6 +145,16 @@ object DeviceTotalLockManager {
         }
         if (persistToBootPrefs) {
           com.example.data.cloud.RealtimeCloudRelay.publishAuthoritativeLock(cid, false)
+          val pCode = bootCfg.pairingCode
+          if (pCode.isNotBlank()) {
+            com.example.data.cloud.FirestoreCloudBridge.publishChildBrokerOrLockUpdateAsync(
+              context = appContext,
+              childId = cid,
+              rawPairingCode = pCode,
+              source = "CHILD_UNLOCK",
+              force = true
+            )
+          }
         }
       } catch (_: Exception) {}
     }

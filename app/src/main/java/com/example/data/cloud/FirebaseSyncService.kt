@@ -386,18 +386,45 @@ class FirebaseSyncService(context: Context) {
   fun observeLocationHistory24h(childId: Long): Flow<List<com.example.data.model.LocationBreadcrumb>> = callbackFlow {
     var lastEmittedSig = 0
     val pollerJob = launch(Dispatchers.IO) {
+      val dao = try {
+        com.example.data.local.KidsGuardDatabase.getDatabase(appContext).kidsGuardDao()
+      } catch (_: Exception) { null }
       while (isActive) {
         if (DirectP2pSocketEngine.currentRole == "CHILD") {
           delay(180_000L)
           continue
         }
-        val list = RealtimeCloudRelay.getCachedHistory24h(childId)
-        val sig = list.hashCode()
+        val cutoff24h = System.currentTimeMillis() - 24L * 3600L * 1000L
+        val merged = mutableListOf<com.example.data.model.LocationBreadcrumb>()
+        merged.addAll(RealtimeCloudRelay.getCachedHistory24h(childId))
+        try {
+          val dbPoints = dao?.getRecentOfflineLocationPoints(childId, 250).orEmpty()
+          for (pt in dbPoints) {
+            if (pt.timestamp < cutoff24h) continue
+            if (pt.latitude == 0.0 && pt.longitude == 0.0) continue
+            if (com.example.location.LiveLocationTracker.isEmulatorSyntheticUsLocation(pt.latitude, pt.longitude)) continue
+            if (merged.none { kotlin.math.abs(it.timestamp - pt.timestamp) < 3_000L }) {
+              merged.add(
+                com.example.data.model.LocationBreadcrumb(
+                  latitude = pt.latitude,
+                  longitude = pt.longitude,
+                  timestamp = pt.timestamp,
+                  title = pt.address.substringBefore(","),
+                  speedKmh = pt.speedKmh
+                )
+              )
+            }
+          }
+        } catch (_: Exception) {}
+        val sorted = merged
+          .filter { it.timestamp >= cutoff24h }
+          .sortedBy { it.timestamp }
+        val sig = sorted.hashCode()
         if (sig != lastEmittedSig) {
           lastEmittedSig = sig
-          trySend(list)
+          trySend(sorted)
         }
-        delay(30_000L)
+        delay(3_000L)
       }
     }
     awaitClose { pollerJob.cancel() }

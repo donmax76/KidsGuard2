@@ -254,12 +254,11 @@ object RealtimeCloudRelay {
   private val _liveChildrenFlow = MutableStateFlow<List<ChildProfileEntity>>(emptyList())
   val liveChildrenFlow: StateFlow<List<ChildProfileEntity>> = _liveChildrenFlow.asStateFlow()
 
-  // Pro 15: 3-уровневый порог связи (Активен <= 5 мин, Спящий режим <= 45 мин, Нет связи > 45 мин).
-  // Согласован с Doze-будильником и облачным пульсом Firebase Firestore, чтобы в спящем режиме телефон
-  // ребёнка честно отображался «В сети (Спящий режим)» без ложного офлайна после закрытия приложения родителя!
-  private const val CHILD_ONLINE_TIMEOUT_MS = 45L * 60L * 1000L
-  private const val CHILD_ACTIVE_WINDOW_MS = 5L * 60L * 1000L
-  private const val PARENT_PRESENCE_PREFS = "kidsguard_parent_presence_v15"
+  // Pro 16: Честный 3-уровневый порог связи (подтверждено пользователем):
+  // 0–3 мин — Онлайн, 3–20 мин — Спящий режим (Doze), > 20 мин — честный Офлайн!
+  private const val CHILD_ONLINE_TIMEOUT_MS = 20L * 60L * 1000L
+  private const val CHILD_ACTIVE_WINDOW_MS = 3L * 60L * 1000L
+  private const val PARENT_PRESENCE_PREFS = "kidsguard_parent_presence_v16"
   private val childLastSeenMs = ConcurrentHashMap<Long, Long>()
   // Хранит статус режима ожидания ребёнка: childId -> Pair(isScreenOffStandby, standbyStatusText)
   private val childStandbyStateMap = ConcurrentHashMap<Long, Pair<Boolean, String>>()
@@ -375,7 +374,10 @@ object RealtimeCloudRelay {
     standbyDesc: String,
     activeAppName: String,
     batteryLevel: Int,
-    appVersion: String
+    appVersion: String,
+    cloudIsDeviceLocked: Boolean? = null,
+    cloudLockUpdatedAtMs: Long = 0L,
+    cloudLockUpdatedByRole: String = ""
   ) {
     if (childId <= 0L || lastSeenMs <= 0L) return
     val canon = try { resolveCanonicalChildId(childId, pairingCode) } catch (_: Exception) { childId }
@@ -387,6 +389,23 @@ object RealtimeCloudRelay {
     val standbyInfo = Pair(!screenInteractive, standbyDesc)
     childStandbyStateMap[childId] = standbyInfo
     if (canon > 0L) childStandbyStateMap[canon] = standbyInfo
+
+    // Pro 16: Многородительская синхронизация блокировки из Firebase Firestore!
+    // Если Родитель №2 заблокировал телефон или ребёнок сам разблокировал его локально,
+    // Родитель №1 (и все остальные родители) мгновенно получают актуальное состояние без залипания до утра.
+    val now = System.currentTimeMillis()
+    if (cloudIsDeviceLocked != null && DirectP2pSocketEngine.currentRole != "CHILD") {
+      val inLocalGrace = now < (lockToggleGraceUntilMs[childId] ?: 0L) || now < (lockToggleGraceUntilMs[canon] ?: 0L)
+      val currentAuth = authoritativeLockState[childId] ?: authoritativeLockState[canon]
+      val currentAuthTs = currentAuth?.second ?: 0L
+      val incomingTs = if (cloudLockUpdatedAtMs > 0L) cloudLockUpdatedAtMs else lastSeenMs
+      val isNewerOrFirst = currentAuth == null || incomingTs > currentAuthTs ||
+        (cloudLockUpdatedByRole == "CHILD" && incomingTs >= currentAuthTs && currentAuth.first != cloudIsDeviceLocked)
+      if (!inLocalGrace && isNewerOrFirst) {
+        setLocalAuthoritativeLock(childId, cloudIsDeviceLocked, incomingTs)
+        persistParentLocalLockToRoomAsync(childId, cloudIsDeviceLocked)
+      }
+    }
 
     val existingChild = childrenCache[childId] ?: childrenCache[canon]
     if (existingChild != null) {
@@ -1494,7 +1513,14 @@ object RealtimeCloudRelay {
           else -> -1
         }
         val authLock = getAuthoritativeLock(id)
-        val resolvedLock = authLock?.first ?: (prev?.isDeviceLocked ?: msg.optBoolean("isDeviceLocked", false))
+        val inParentGrace = now < (lockToggleGraceUntilMs[id] ?: 0L)
+        val resolvedLock = when {
+          inParentGrace && authLock != null -> authLock.first
+          isFromChild && msg.has("isDeviceLocked") && (authLock == null || pktTs > authLock.second) ->
+            msg.optBoolean("isDeviceLocked", false)
+          authLock != null -> authLock.first
+          else -> prev?.isDeviceLocked ?: msg.optBoolean("isDeviceLocked", false)
+        }
         val msgAppVer = msg.optString("appVersion").takeIf { it.isNotBlank() }
         val resolvedAppVersion = if (isFromChild && !msgAppVer.isNullOrBlank()) {
           normalizeAppVersion(msgAppVer).also { realVer ->
@@ -2976,12 +3002,36 @@ object RealtimeCloudRelay {
         retain = shouldRetain
       )
     }
-    // Pro 15: Гарантированная облачная очередь Firebase Firestore для всех важных команд родителя
-    // (выполнятся ребёнком при ближайшем Doze-пульсе, даже если MQTT был заморожен Xiaomi!)
+    // Pro 16: 100% команд управления, экрана, геолокации и пробуждения проходят через Firebase Firestore!
     if (cmdAuthCode.isNotBlank()) {
       DirectP2pSocketEngine.appContext?.let { ctx ->
         try {
-          FirestoreCloudBridge.enqueueParentCommandIfDurable(
+          if (commandType == "LOCK" || commandType == "UNLOCK") {
+            FirestoreCloudBridge.publishParentLockStateSync(
+              context = ctx,
+              rawPairingCode = cmdAuthCode,
+              isLocked = (commandType == "LOCK"),
+              updatedAtMs = now
+            )
+          }
+          // Если родитель просит экран/пинг, а у ребёнка в Firebase брокер NONE или отличается — будим его на наш брокер!
+          if (commandType == "START_LIVE_STREAM" || commandType == "TAKE_SCREENSHOT" || (commandType == "PING" && payload == "WAKE")) {
+            val parentBroker = DirectP2pSocketEngine.getPrimaryActiveBrokerLabel()
+            val childBroker = FirestoreCloudBridge.getBrokerRendezvousForChild(targetId)?.activeBroker.orEmpty()
+            val brokersDiffer = parentBroker != "NONE" &&
+              (childBroker.isBlank() || childBroker.equals("NONE", ignoreCase = true) ||
+                DirectP2pSocketEngine.brokerFamilyOf(childBroker) != DirectP2pSocketEngine.brokerFamilyOf(parentBroker))
+            if (brokersDiffer) {
+              FirestoreCloudBridge.enqueueParentCommand(
+                context = ctx,
+                childId = targetId,
+                rawPairingCode = cmdAuthCode,
+                command = "WAKE_P2P_BROKER",
+                payload = parentBroker
+              )
+            }
+          }
+          FirestoreCloudBridge.enqueueParentCommand(
             context = ctx,
             childId = targetId,
             rawPairingCode = cmdAuthCode,

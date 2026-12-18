@@ -5,6 +5,9 @@ import android.os.Build
 import android.util.Log
 import com.example.BuildConfig
 import com.example.R
+import com.example.data.local.KidsGuardDatabase
+import com.example.data.model.LocationBreadcrumb
+import com.example.data.model.OfflineLocationPointEntity
 import com.example.util.BootPrefs
 import com.example.util.DeviceControlDebugger
 import com.example.util.XiaomiDiagnosticsHelper
@@ -15,7 +18,6 @@ import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.ListenerRegistration
 import com.google.firebase.firestore.Query
-import com.google.firebase.firestore.SetOptions
 import com.google.firebase.firestore.Source
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -35,19 +37,21 @@ import kotlin.coroutines.resumeWithException
 private const val TAG = "FirestoreCloudBridge"
 
 /**
- * Основной 24/7 облачный транспорт KidsGuard Pro 15 на базе Firebase Firestore
- * (именованная база `firestore_database_id` из ресурсов проекта).
- *
- * Решает корневую проблему Xiaomi MIUI / HyperOS:
- * 1. Ребёнок пишет компактный подтверждённый пульс (<1 КБ) с серверным временем `FieldValue.serverTimestamp()`.
- * 2. Родитель мгновенно читает статус и «Спящий режим» даже после закрытия приложения на 1+ час.
- * 3. Команды родителя сохраняются в облачную очередь `commands/{cmdId}` и исполняются ребёнком при ближайшем
- *    пробуждении Doze-будильника, даже если MQTT-сокет был заморожен Xiaomi.
+ * Единый облачный центр KidsGuard Pro 16 на базе Firebase Firestore:
+ * 1. Честный подтверждённый пульс ребёнка (3 мин Онлайн / до 20 мин Спящий / далее Офлайн).
+ * 2. 100% команд управления и пробуждения доставляются через облачную очередь `commands/{cmdId}`.
+ * 3. P2P/MQTT Broker Rendezvous: ребёнок публикует активный брокер и LAN IP, чтобы все родители
+ *    подключались к тому же самому серверу для живого экрана.
+ * 4. Многородительская синхронизация блокировки (`isDeviceLocked`, `lockUpdatedAtMs`, `lockUpdatedByRole`)
+ *    без подмены серверного времени онлайна.
+ * 5. Облачная история маршрута 24ч (`locations/{pointId}`) для синхронизации линий трекинга
+ *    (GPS + мобильная сеть / Wi-Fi без GPS) между 2, 3 и более родителями.
  */
 object FirestoreCloudBridge {
   private const val COLLECTION_DEVICES = "kg_devices"
   private const val SUBCOL_COMMANDS = "commands"
   private const val SUBCOL_DIAGNOSTICS = "diagnostics"
+  private const val SUBCOL_LOCATIONS = "locations"
 
   enum class OperationType(val wire: String) {
     CREATE("create"),
@@ -66,6 +70,23 @@ object FirestoreCloudBridge {
     val labelRu: String
   )
 
+  data class CloudBrokerRendezvous(
+    val activeBroker: String = "",
+    val activeLanIp: String = "",
+    val activeLanPort: Int = 0,
+    val updatedAtMs: Long = 0L
+  )
+
+  data class CloudLocationPointPayload(
+    val latitude: Double,
+    val longitude: Double,
+    val accuracyMeters: Float,
+    val speedKmh: Float,
+    val source: String, // "GPS", "NETWORK", "CELL", "PASSIVE", "FUSED"
+    val address: String,
+    val recordedAtMs: Long
+  )
+
   private val bridgeScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
   @Volatile
@@ -78,6 +99,9 @@ object FirestoreCloudBridge {
   private var lastConfirmedCloudPulseMs: Long = 0L
 
   @Volatile
+  private var lastBrokerAnnouncePulseMs: Long = 0L
+
+  @Volatile
   private var activeChildCode: String = ""
 
   @Volatile
@@ -85,8 +109,10 @@ object FirestoreCloudBridge {
 
   private val parentPresenceListeners = ConcurrentHashMap<String, ListenerRegistration>()
   private val parentCmdListeners = ConcurrentHashMap<String, ListenerRegistration>()
+  private val parentLocListeners = ConcurrentHashMap<String, ListenerRegistration>()
   private val processedCommandIds = ConcurrentHashMap.newKeySet<String>()
   private val lastParentA11yAlertByChild = ConcurrentHashMap<Long, Long>()
+  private val lastCommandWriteTs = ConcurrentHashMap<String, Long>()
 
   private val _cloudConnectedFlow = MutableStateFlow(false)
   val cloudConnectedFlow: StateFlow<Boolean> = _cloudConnectedFlow.asStateFlow()
@@ -99,18 +125,26 @@ object FirestoreCloudBridge {
   val queuedCommandByChildFlow: StateFlow<Map<Long, QueuedCommandUiState>> =
     _queuedCommandByChildFlow.asStateFlow()
 
-  // Команды, которые должны гарантированно доходить через облачную очередь (не засоряем базу секундными пингами)
-  private val DURABLE_QUEUE_COMMANDS = setOf(
-    "LOCK", "UNLOCK", "PING", "APP_UPDATE",
-    "BLOCK_APP", "UNBLOCK_APP", "LIMIT_APP", "SET_LIMIT",
-    "STUDY_ON", "STUDY_OFF", "NET_ALL", "NET_WIFI_ONLY",
-    "GPS_TRACKING_ON", "GPS_TRACKING_OFF",
-    "REQUEST_APPS", "TAKE_SCREENSHOT", "LOUD_RING",
-    "REQUEST_DEBUG_LOGS", "TOGGLE_SYSTEM_LOCATION",
-    "PROTECT_SETTINGS_ON", "PROTECT_SETTINGS_OFF",
+  private val _brokerRendezvousByChildFlow = MutableStateFlow<Map<Long, CloudBrokerRendezvous>>(emptyMap())
+  val brokerRendezvousByChildFlow: StateFlow<Map<Long, CloudBrokerRendezvous>> =
+    _brokerRendezvousByChildFlow.asStateFlow()
+
+  // Единственное исключение для облачной очереди — частые внутренние heartbeat-сигналы карты/сессии,
+  // чтобы не расходовать суточную квоту Firestore вхолостую. Все 100% реальных команд и пробуждений идут через Firebase!
+  private val SKIP_QUEUE_NOISE_COMMANDS = setOf(
+    "PARENT_ONLINE_HEARTBEAT",
+    "MAP_VIEWING"
+  )
+
+  private val POLICY_24H_TTL_COMMANDS = setOf(
+    "APP_UPDATE", "LOCK", "UNLOCK", "BLOCK_APP", "UNBLOCK_APP", "LIMIT_APP", "SET_LIMIT",
+    "STUDY_ON", "STUDY_OFF", "NET_ALL", "NET_WIFI_ONLY", "GPS_TRACKING_ON", "GPS_TRACKING_OFF",
+    "TOGGLE_SYSTEM_LOCATION", "PROTECT_SETTINGS_ON", "PROTECT_SETTINGS_OFF",
     "ALLOW_PIN_UNLOCK_ON", "ALLOW_PIN_UNLOCK_OFF",
     "A11Y_TAMPER_SHIELD_ON", "A11Y_TAMPER_SHIELD_OFF"
   )
+
+  private val VALID_LOCATION_SOURCES = setOf("GPS", "NETWORK", "CELL", "PASSIVE", "FUSED")
 
   fun normalizePairingCode(raw: String?): String {
     if (raw.isNullOrBlank()) return ""
@@ -118,7 +152,7 @@ object FirestoreCloudBridge {
     return if (cleaned.length in 6..32) cleaned else ""
   }
 
-  fun isLastCloudPulseFresh(maxAgeMs: Long = 4L * 60L * 1000L): Boolean {
+  fun isLastCloudPulseFresh(maxAgeMs: Long = 3L * 60L * 1000L): Boolean {
     val ts = lastConfirmedCloudPulseMs
     return ts > 0L && (System.currentTimeMillis() - ts) <= maxAgeMs
   }
@@ -127,6 +161,10 @@ object FirestoreCloudBridge {
 
   fun getHealthForChild(childId: Long): XiaomiDiagnosticsHelper.DeviceHealthSnapshot? {
     return _xiaomiHealthByChildFlow.value[childId]
+  }
+
+  fun getBrokerRendezvousForChild(childId: Long): CloudBrokerRendezvous? {
+    return _brokerRendezvousByChildFlow.value[childId]
   }
 
   private fun getDb(context: Context): FirebaseFirestore? {
@@ -175,7 +213,6 @@ object FirestoreCloudBridge {
       if (msg.contains("offline", ignoreCase = true)) {
         Log.w(TAG, "Firestore connection probe: client is offline")
       } else {
-        // Permission denied or not-found still proves server reachability; log structured info for diagnostics.
         if (msg.contains("PERMISSION_DENIED", ignoreCase = true)) {
           logStructuredFirestoreError(e, OperationType.GET, "test/connection")
         } else {
@@ -215,10 +252,9 @@ object FirestoreCloudBridge {
   // ==================== CHILD SIDE ====================
 
   /**
-   * Выполняет ПОДТВЕРЖДЁННУЮ запись пульса ребёнка в Firebase Firestore с серверным временем
-   * и сразу забирает накопившиеся команды родителя из облачной очереди.
-   *
-   * @return true ТОЛЬКО если сервер Firebase реально подтвердил запись!
+   * Выполняет ПОДТВЕРЖДЁННУЮ запись пульса ребёнка в Firebase Firestore с серверным временем,
+   * текущим активным P2P/MQTT-брокером (Broker Rendezvous) и авторитетным состоянием блокировки,
+   * а также сразу разбирает накопившиеся команды родителя из облачной очереди.
    */
   suspend fun publishConfirmedChildPulse(
     context: Context,
@@ -254,6 +290,12 @@ object FirestoreCloudBridge {
     }.take(200)
 
     val nowClientMs = System.currentTimeMillis()
+    val activeBroker = DirectP2pSocketEngine.getPrimaryActiveBrokerLabel().take(64)
+    val activeLanIp = DirectP2pSocketEngine.getLocalIpv4Address().take(64)
+    val activeLanPort = if (DirectP2pSocketEngine.isChildLanServerActive()) DirectP2pSocketEngine.TCP_PORT else 0
+    val lockUpdatedAtMs = BootPrefs.getDeviceLockUpdatedAtMs(appCtx).coerceAtLeast(0L)
+    val lockUpdatedByRole = BootPrefs.getDeviceLockUpdatedByRole(appCtx)
+
     val payload = hashMapOf<String, Any>(
       "pairingCode" to normCode,
       "childId" to childId.coerceAtLeast(1L),
@@ -262,11 +304,18 @@ object FirestoreCloudBridge {
       "deviceState" to health.deviceState,
       "screenOn" to health.screenOn,
       "batteryPct" to health.batteryPct,
+      "batteryUpdatedAtMs" to nowClientMs,
       "isCharging" to health.isCharging,
       "networkType" to health.networkType,
       "activeAppName" to activeApp,
       "standbyText" to standbyDesc,
       "isDeviceLocked" to BootPrefs.isDeviceLocked(appCtx),
+      "lockUpdatedAtMs" to lockUpdatedAtMs,
+      "lockUpdatedByRole" to lockUpdatedByRole,
+      "activeBroker" to activeBroker,
+      "activeLanIp" to activeLanIp,
+      "activeLanPort" to activeLanPort,
+      "brokerUpdatedAtMs" to nowClientMs,
       "lastSeenClientMs" to nowClientMs,
       "lastSeenServerAt" to FieldValue.serverTimestamp(),
       "batteryOptIgnored" to health.batteryOptIgnored,
@@ -300,16 +349,108 @@ object FirestoreCloudBridge {
       _cloudConnectedFlow.value = true
       DirectP2pSocketEngine.markChildPongPublishedNow(lastConfirmedCloudPulseMs)
 
-      // Записываем событие диагностики Xiaomi ТОЛЬКО если появилась новая причина перезапуска процесса
       if (health.lastExitAtMs > 0L && XiaomiDiagnosticsHelper.shouldUploadDiagnosticEvent(appCtx, health.lastExitAtMs)) {
         uploadDiagnosticEventOnce(appCtx, db, normCode, health, appVer)
       }
 
-      // Сразу разбираем облачную очередь команд (даже если телефон проснулся на 8 секунд по Doze-будильнику!)
       drainPendingCommandsOnce(appCtx, childId, normCode)
+      OfflineStoreAndForwardManager.flushUnsyncedHistoryToParent(appCtx, childId)
     }
 
     return writeOk
+  }
+
+  /**
+   * Мгновенно публикует смену P2P/MQTT-брокера или состояния блокировки на стороне ребёнка
+   * (с мягким троттлингом 8 с, чтобы не перегружать квоту при быстрых переключениях сокетов).
+   */
+  fun publishChildBrokerOrLockUpdateAsync(
+    context: Context,
+    childId: Long,
+    rawPairingCode: String,
+    source: String = "BROKER_SYNC",
+    force: Boolean = false
+  ) {
+    val now = System.currentTimeMillis()
+    if (!force && now - lastBrokerAnnouncePulseMs < 8_000L) return
+    lastBrokerAnnouncePulseMs = now
+    bridgeScope.launch {
+      try {
+        publishConfirmedChildPulse(
+          context = context.applicationContext,
+          childId = childId,
+          rawPairingCode = rawPairingCode,
+          pulseSource = source
+        )
+      } catch (_: Exception) {}
+    }
+  }
+
+  /**
+   * Выгружает пачку накопленных оффлайн/фоновых точек маршрута ребёнка в подколлекцию
+   * `/kg_devices/{pairingCode}/locations/{pointId}`, откуда её синхронно забирают ВСЕ родители (2, 3+).
+   */
+  suspend fun uploadLocationPointsBatch(
+    context: Context,
+    childId: Long,
+    rawPairingCode: String,
+    points: List<CloudLocationPointPayload>
+  ): Boolean {
+    if (points.isEmpty()) return true
+    val appCtx = context.applicationContext
+    val normCode = normalizePairingCode(rawPairingCode.ifBlank { BootPrefs.getPairingCode(appCtx) })
+    if (normCode.isBlank()) return false
+    val db = getDb(appCtx) ?: return false
+
+    val colRef = db.collection(COLLECTION_DEVICES)
+      .document(normCode)
+      .collection(SUBCOL_LOCATIONS)
+
+    val validPoints = points.filter { p ->
+      p.latitude in -90.0..90.0 &&
+        p.longitude in -180.0..180.0 &&
+        !(p.latitude == 0.0 && p.longitude == 0.0) &&
+        p.recordedAtMs > 0L
+    }
+    if (validPoints.isEmpty()) return true
+
+    val path = "$COLLECTION_DEVICES/$normCode/$SUBCOL_LOCATIONS"
+    return try {
+      // Отправляем порциями до 40 документов в одном WriteBatch
+      for (chunk in validPoints.chunked(40)) {
+        val batch = db.batch()
+        for ((idx, pt) in chunk.withIndex()) {
+          val docId = "loc_${pt.recordedAtMs}_${idx}"
+          val cleanSource = pt.source.trim().uppercase().let { src ->
+            if (src in VALID_LOCATION_SOURCES) src else "NETWORK"
+          }
+          val docData = hashMapOf<String, Any>(
+            "pairingCode" to normCode,
+            "childId" to childId.coerceAtLeast(1L),
+            "lat" to pt.latitude,
+            "lng" to pt.longitude,
+            "accuracyMeters" to pt.accuracyMeters.toDouble().coerceIn(0.0, 50_000.0),
+            "speedKmh" to pt.speedKmh.toDouble().coerceIn(0.0, 500.0),
+            "source" to cleanSource,
+            "address" to pt.address.ifBlank {
+              if (cleanSource == "GPS") "Точка маршрута GPS" else "Точка маршрута (Сеть / Вышки)"
+            }.take(200),
+            "recordedAtMs" to pt.recordedAtMs,
+            "createdAt" to FieldValue.serverTimestamp()
+          )
+          batch.set(colRef.document(docId), docData)
+        }
+        val ok = withTimeoutOrNull(10_000L) {
+          batch.commit().awaitResult()
+          true
+        } == true
+        if (!ok) return false
+      }
+      true
+    } catch (e: Exception) {
+      logStructuredFirestoreError(e, OperationType.CREATE, path)
+      false
+    }
   }
 
   private suspend fun uploadDiagnosticEventOnce(
@@ -436,18 +577,23 @@ object FirestoreCloudBridge {
     if (command.isBlank()) return false
 
     val now = System.currentTimeMillis()
-    val maxAgeMs = when (command) {
-      "APP_UPDATE", "LOCK", "UNLOCK", "BLOCK_APP", "UNBLOCK_APP", "LIMIT_APP", "SET_LIMIT",
-      "STUDY_ON", "STUDY_OFF", "NET_ALL", "NET_WIFI_ONLY", "GPS_TRACKING_ON", "GPS_TRACKING_OFF" ->
-        24L * 3600_000L // Критичные политики и обновления актуальны до 24 часов!
-      else -> 30L * 60_000L // Пинги/скриншоты/звонки актуальны 30 минут
+    val maxAgeMs = when {
+      command in POLICY_24H_TTL_COMMANDS -> 24L * 3600_000L
+      command in setOf("REQUEST_OFFLINE_SYNC", "REQUEST_APPS", "REQUEST_DEBUG_LOGS") -> 30L * 60_000L
+      else -> 3L * 60_000L // Живые команды (экран, снимок, пробуждение брокера, пинг) актуальны 3 минуты
     }
     val isExpired = createdMs > 0L && (now - createdMs) > maxAgeMs
     val newStatus = if (isExpired) "EXPIRED" else "ACKED"
 
     if (!isExpired) {
       Log.i(TAG, "Executing queued Firestore command $cmdId: $command for childId=$targetChildId")
-      DirectP2pSocketEngine.dispatchCloudCommandToChild(targetChildId, command, payload)
+      if (command == "WAKE_P2P_BROKER") {
+        // Родитель указал свой рабочий брокер — немедленно подключаемся к нему и подтверждаем в Firebase!
+        DirectP2pSocketEngine.handleParentWakeBrokerRequest(payload)
+        publishChildBrokerOrLockUpdateAsync(context, targetChildId, normCode, source = "WAKE_BROKER", force = true)
+      } else {
+        DirectP2pSocketEngine.dispatchCloudCommandToChild(targetChildId, command, payload)
+      }
     }
 
     val cmdPath = "$COLLECTION_DEVICES/$normCode/$SUBCOL_COMMANDS/$cmdId"
@@ -473,6 +619,44 @@ object FirestoreCloudBridge {
   }
 
   // ==================== PARENT SIDE ====================
+
+  /**
+   * Синхронизирует действие блокировки/разблокировки родителя в Firebase БЕЗ изменения серверного
+   * времени последнего пульса ребёнка (`lastSeenServerAt`), чтобы все остальные родители
+   * мгновенно увидели новое состояние блокировки и при этом видели честный статус онлайна ребёнка.
+   */
+  suspend fun publishParentLockStateSync(
+    context: Context,
+    rawPairingCode: String,
+    isLocked: Boolean,
+    updatedAtMs: Long = System.currentTimeMillis()
+  ): Boolean {
+    val appCtx = context.applicationContext
+    val normCode = normalizePairingCode(rawPairingCode)
+    if (normCode.isBlank()) return false
+    val db = getDb(appCtx) ?: return false
+
+    val path = "$COLLECTION_DEVICES/$normCode"
+    return try {
+      withTimeoutOrNull(6_000L) {
+        db.collection(COLLECTION_DEVICES)
+          .document(normCode)
+          .update(
+            mapOf(
+              "isDeviceLocked" to isLocked,
+              "lockUpdatedAtMs" to updatedAtMs,
+              "lockUpdatedByRole" to "PARENT"
+            )
+          )
+          .awaitResult()
+        true
+      } == true
+    } catch (e: Exception) {
+      // Если документ ребёнка ещё не создан в Firestore — не считаем критической ошибкой, команда LOCK уже в очереди
+      Log.w(TAG, "Parent lock sync notice ($path): ${e.message}")
+      false
+    }
+  }
 
   fun startParentPresenceListener(context: Context, childId: Long, rawPairingCode: String) {
     val appCtx = context.applicationContext
@@ -500,7 +684,7 @@ object FirestoreCloudBridge {
       }
     }
 
-    // 2. Живой слушатель изменений статуса/пульса ребёнка
+    // 2. Живой слушатель изменений статуса/пульса, блокировки и P2P-брокера ребёнка
     val reg = docRef.addSnapshotListener { snap, err ->
       if (err != null) {
         logStructuredFirestoreError(err, OperationType.GET, path)
@@ -511,7 +695,7 @@ object FirestoreCloudBridge {
     }
     parentPresenceListeners[listenerKey] = reg
 
-    // 3. Слушатель последней команды в облачной очереди (для индикатора «В очереди / Выполнено»)
+    // 3. Слушатель последней команды в облачной очереди (индикатор «В очереди / Выполнено»)
     if (!parentCmdListeners.containsKey(listenerKey)) {
       val cmdPath = "$COLLECTION_DEVICES/$normCode/$SUBCOL_COMMANDS"
       val cmdReg = docRef.collection(SUBCOL_COMMANDS)
@@ -519,7 +703,6 @@ object FirestoreCloudBridge {
         .limit(3)
         .addSnapshotListener { snap, err ->
           if (err != null) {
-            // Если индекс ещё строится или запрос отклонён, тихо логируем и не падаем
             Log.w(TAG, "Parent command status listener notice ($cmdPath): ${err.message}")
             return@addSnapshotListener
           }
@@ -541,6 +724,142 @@ object FirestoreCloudBridge {
           }
         }
       parentCmdListeners[listenerKey] = cmdReg
+    }
+
+    // 4. Слушатель 24-часовой истории маршрута (синхронизируется на ВСЕ родительские телефоны!)
+    if (!parentLocListeners.containsKey(listenerKey)) {
+      val locPath = "$COLLECTION_DEVICES/$normCode/$SUBCOL_LOCATIONS"
+      val locReg = docRef.collection(SUBCOL_LOCATIONS)
+        .orderBy("recordedAtMs", Query.Direction.DESCENDING)
+        .limit(250)
+        .addSnapshotListener { snap, err ->
+          if (err != null) {
+            Log.w(TAG, "Parent location history listener notice ($locPath): ${err.message}")
+            return@addSnapshotListener
+          }
+          if (snap == null || snap.isEmpty) return@addSnapshotListener
+          ingestCloudLocationDocumentsOnParent(appCtx, childId, snap.documents.mapNotNull { it.data })
+        }
+      parentLocListeners[listenerKey] = locReg
+    }
+  }
+
+  /**
+   * Разовый принудительный запрос 24-часового маршрута из Firebase (при нажатии «Обновить» на карте).
+   */
+  suspend fun refreshCloudLocationHistory24h(context: Context, childId: Long, rawPairingCode: String): Int {
+    val appCtx = context.applicationContext
+    val normCode = normalizePairingCode(rawPairingCode)
+    if (normCode.isBlank()) return 0
+    val db = getDb(appCtx) ?: return 0
+    val path = "$COLLECTION_DEVICES/$normCode/$SUBCOL_LOCATIONS"
+    return try {
+      val snap = withTimeoutOrNull(8_000L) {
+        db.collection(COLLECTION_DEVICES)
+          .document(normCode)
+          .collection(SUBCOL_LOCATIONS)
+          .orderBy("recordedAtMs", Query.Direction.DESCENDING)
+          .limit(250)
+          .get(Source.SERVER)
+          .awaitResult()
+      } ?: return 0
+      val docs = snap.documents.mapNotNull { it.data }
+      if (docs.isNotEmpty()) {
+        ingestCloudLocationDocumentsOnParent(appCtx, childId, docs)
+      }
+      docs.size
+    } catch (e: Exception) {
+      logStructuredFirestoreError(e, OperationType.LIST, path)
+      0
+    }
+  }
+
+  private fun ingestCloudLocationDocumentsOnParent(
+    context: Context,
+    childId: Long,
+    docs: List<Map<String, Any>>
+  ) {
+    if (docs.isEmpty()) return
+    bridgeScope.launch {
+      try {
+        val cutoff24h = System.currentTimeMillis() - 24L * 3600L * 1000L
+        val crumbs = mutableListOf<LocationBreadcrumb>()
+        val offlineEntities = mutableListOf<OfflineLocationPointEntity>()
+
+        for (d in docs) {
+          val lat = (d["lat"] as? Number)?.toDouble() ?: continue
+          val lng = (d["lng"] as? Number)?.toDouble() ?: continue
+          val ts = (d["recordedAtMs"] as? Number)?.toLong() ?: continue
+          if (ts < cutoff24h || (lat == 0.0 && lng == 0.0)) continue
+          if (com.example.location.LiveLocationTracker.isEmulatorSyntheticUsLocation(lat, lng)) continue
+
+          val acc = (d["accuracyMeters"] as? Number)?.toFloat() ?: 50f
+          val speed = (d["speedKmh"] as? Number)?.toFloat() ?: 0f
+          val source = (d["source"] as? String).orEmpty().uppercase()
+          val rawAddr = (d["address"] as? String).orEmpty().trim()
+          val sourceTag = when (source) {
+            "CELL" -> "Вышки связи"
+            "NETWORK", "PASSIVE" -> "Сеть / Wi-Fi"
+            "GPS" -> "GPS"
+            else -> ""
+          }
+          val displayTitle = when {
+            rawAddr.isNotBlank() && sourceTag.isNotBlank() && !rawAddr.contains(sourceTag, ignoreCase = true) && source != "GPS" ->
+              "${rawAddr.substringBefore(",")} ($sourceTag)"
+            rawAddr.isNotBlank() -> rawAddr.substringBefore(",")
+            sourceTag.isNotBlank() -> "Точка маршрута ($sourceTag)"
+            else -> "Точка маршрута"
+          }
+
+          crumbs.add(
+            LocationBreadcrumb(
+              latitude = lat,
+              longitude = lng,
+              timestamp = ts,
+              title = displayTitle,
+              speedKmh = speed
+            )
+          )
+          offlineEntities.add(
+            OfflineLocationPointEntity(
+              childId = childId,
+              latitude = lat,
+              longitude = lng,
+              address = if (rawAddr.isNotBlank()) rawAddr else displayTitle,
+              speedKmh = speed,
+              accuracyMeters = acc,
+              timestamp = ts,
+              isSyncedToParent = true
+            )
+          )
+        }
+
+        if (crumbs.isEmpty()) return@launch
+        val sortedCrumbs = crumbs.sortedBy { it.timestamp }
+        RealtimeCloudRelay.mergeOfflineBreadcrumbs(childId, sortedCrumbs)
+
+        val dao = KidsGuardDatabase.getDatabase(context).kidsGuardDao()
+        val existingLocs = dao.getRecentOfflineLocationPoints(childId, 300)
+        val existingTsSet = existingLocs.map { it.timestamp / 5_000L }.toHashSet()
+        val freshToInsert = offlineEntities.filter { existingTsSet.add(it.timestamp / 5_000L) }
+        if (freshToInsert.isNotEmpty()) {
+          dao.insertOfflineLocationPoints(freshToInsert)
+          dao.trimOfflineLocationPoints(childId)
+        }
+
+        val newest = sortedCrumbs.lastOrNull()
+        val currentChild = dao.getChildByIdOnce(childId)
+        if (newest != null && currentChild != null && newest.timestamp > currentChild.lastLocationTime) {
+          val newestFullAddr = offlineEntities.maxByOrNull { it.timestamp }?.address ?: newest.title
+          dao.updateChildLocation(
+            childId = childId,
+            lat = newest.latitude,
+            lng = newest.longitude,
+            address = newestFullAddr,
+            time = newest.timestamp
+          )
+        }
+      } catch (_: Exception) {}
     }
   }
 
@@ -574,6 +893,15 @@ object FirestoreCloudBridge {
     val lastExitAtMs = (data["lastExitAtMs"] as? Number)?.toLong() ?: 0L
     val pulseSource = (data["pulseSource"] as? String).orEmpty().ifBlank { "FIREBASE" }
 
+    val cloudIsLocked = data["isDeviceLocked"] as? Boolean
+    val cloudLockUpdatedAtMs = (data["lockUpdatedAtMs"] as? Number)?.toLong() ?: 0L
+    val cloudLockUpdatedBy = (data["lockUpdatedByRole"] as? String).orEmpty()
+
+    val activeBroker = (data["activeBroker"] as? String).orEmpty().trim()
+    val activeLanIp = (data["activeLanIp"] as? String).orEmpty().trim()
+    val activeLanPort = (data["activeLanPort"] as? Number)?.toInt() ?: 0
+    val brokerUpdatedAtMs = (data["brokerUpdatedAtMs"] as? Number)?.toLong() ?: effectiveLastSeenMs
+
     val healthSnap = XiaomiDiagnosticsHelper.DeviceHealthSnapshot(
       isXiaomi = isXiaomi,
       batteryOptIgnored = batteryOptIgnored,
@@ -597,10 +925,25 @@ object FirestoreCloudBridge {
     _xiaomiHealthByChildFlow.value = updatedHealth
     _cloudConnectedFlow.value = true
 
-    // Pro 15: Если по облачному пульсу Firebase видно, что «Спец. возможности» на телефоне ребёнка
-    // остановлены/сброшены системой (a11yEnabled == false), гарантированно уведомляем родителя
-    // (даже если телефон родителя был в фоне и пропустил MQTT-алерт, который ушёл только на Lampa TV!).
-    if (!a11yEnabled && (System.currentTimeMillis() - effectiveLastSeenMs) <= 45L * 60_000L) {
+    if (activeBroker.isNotBlank() || activeLanIp.isNotBlank()) {
+      val updatedBrokers = HashMap(_brokerRendezvousByChildFlow.value)
+      updatedBrokers[childId] = CloudBrokerRendezvous(
+        activeBroker = activeBroker,
+        activeLanIp = activeLanIp,
+        activeLanPort = activeLanPort,
+        updatedAtMs = brokerUpdatedAtMs
+      )
+      _brokerRendezvousByChildFlow.value = updatedBrokers
+      DirectP2pSocketEngine.applyCloudBrokerRendezvous(
+        childId = childId,
+        brokerLabel = activeBroker,
+        lanIp = activeLanIp,
+        lanPort = activeLanPort,
+        updatedAtMs = brokerUpdatedAtMs
+      )
+    }
+
+    if (!a11yEnabled && (System.currentTimeMillis() - effectiveLastSeenMs) <= 20L * 60_000L) {
       val nowAlertMs = System.currentTimeMillis()
       val prevAlertMs = lastParentA11yAlertByChild[childId] ?: 0L
       if (nowAlertMs - prevAlertMs >= 15L * 60_000L) {
@@ -617,7 +960,7 @@ object FirestoreCloudBridge {
         }
         bridgeScope.launch {
           try {
-            val dao = com.example.data.local.KidsGuardDatabase.getDatabase(context).kidsGuardDao()
+            val dao = KidsGuardDatabase.getDatabase(context).kidsGuardDao()
             com.example.data.repository.ParentalControlRepository.ingestIncomingAlertIfNew(
               context = context,
               dao = dao,
@@ -646,14 +989,18 @@ object FirestoreCloudBridge {
       standbyDesc = standbyText,
       activeAppName = activeAppName,
       batteryLevel = batt,
-      appVersion = appVersion
+      appVersion = appVersion,
+      cloudIsDeviceLocked = cloudIsLocked,
+      cloudLockUpdatedAtMs = cloudLockUpdatedAtMs,
+      cloudLockUpdatedByRole = cloudLockUpdatedBy
     )
   }
 
   /**
-   * Ставит важную команду родителя в облачную очередь Firestore (гарантированная доставка после Doze).
+   * Ставит ЛЮБУЮ команду родителя (100% команд управления, навигации, экрана и пробуждения)
+   * в надёжную облачную очередь Firestore.
    */
-  suspend fun enqueueParentCommandIfDurable(
+  suspend fun enqueueParentCommand(
     context: Context,
     childId: Long,
     rawPairingCode: String,
@@ -661,13 +1008,25 @@ object FirestoreCloudBridge {
     payload: String = ""
   ): Boolean {
     val cleanCmd = command.trim().uppercase()
-    if (cleanCmd !in DURABLE_QUEUE_COMMANDS) return false
+    if (cleanCmd.isBlank() || cleanCmd in SKIP_QUEUE_NOISE_COMMANDS) return false
+    if (!cleanCmd.matches(Regex("^[A-Z0-9_]{1,64}$"))) return false
+
     val appCtx = context.applicationContext
     val normCode = normalizePairingCode(rawPairingCode)
     if (normCode.isBlank()) return false
     val db = getDb(appCtx) ?: return false
 
     val now = System.currentTimeMillis()
+    val throttleKey = "${normCode}_${cleanCmd}_${payload.take(40)}"
+    val prevWriteMs = lastCommandWriteTs[throttleKey] ?: 0L
+    val minGapMs = when (cleanCmd) {
+      "START_LIVE_STREAM", "STOP_LIVE_STREAM", "TAKE_SCREENSHOT", "PING",
+      "QUERY_ACTIVE_APP", "REQUEST_POWER_STATS" -> 3_000L
+      else -> 400L
+    }
+    if (now - prevWriteMs in 0 until minGapMs) return true
+    lastCommandWriteTs[throttleKey] = now
+
     val cmdId = "cmd_${now}_${UUID.randomUUID().toString().take(6)}"
     val path = "$COLLECTION_DEVICES/$normCode/$SUBCOL_COMMANDS/$cmdId"
     val doc = hashMapOf<String, Any>(
@@ -709,21 +1068,40 @@ object FirestoreCloudBridge {
     return ok
   }
 
+  /**
+   * Обратная совместимость с вызовами Pro 15 — делегирует в единую очередь `enqueueParentCommand`.
+   */
+  suspend fun enqueueParentCommandIfDurable(
+    context: Context,
+    childId: Long,
+    rawPairingCode: String,
+    command: String,
+    payload: String = ""
+  ): Boolean = enqueueParentCommand(context, childId, rawPairingCode, command, payload)
+
   private fun formatCommandStatusRu(cmd: String, status: String, note: String): String {
     val cmdRu = when (cmd) {
       "LOCK" -> "Блокировка экрана"
       "UNLOCK" -> "Разблокировка"
       "PING" -> "Запрос связи"
+      "WAKE_P2P_BROKER" -> "Пробуждение P2P-канала"
+      "START_LIVE_STREAM" -> "Запуск живого экрана"
+      "STOP_LIVE_STREAM" -> "Остановка экрана"
       "APP_UPDATE" -> "Обновление KidsGuard"
       "BLOCK_APP" -> "Блокировка приложения"
       "UNBLOCK_APP" -> "Разблокировка приложения"
       "REQUEST_APPS" -> "Список приложений"
       "TAKE_SCREENSHOT" -> "Снимок экрана"
       "LOUD_RING" -> "Громкий сигнал"
+      "GPS_TRACKING_ON" -> "Включение GPS"
+      "GPS_TRACKING_OFF" -> "Выключение GPS"
+      "TOGGLE_SYSTEM_LOCATION" -> "Геолокация системы"
+      "REQUEST_GPS_NOW", "FORCE_GPS_FIX" -> "Обновление координат"
+      "REQUEST_OFFLINE_SYNC" -> "Синхронизация истории"
       else -> cmd
     }
     return when (status) {
-      "PENDING" -> "⏳ $cmdRu в облачной очереди — выполнится при ближайшем пробуждении"
+      "PENDING" -> "⏳ $cmdRu в очереди Firebase — выполнится при пробуждении"
       "ACKED" -> "✅ $cmdRu — ${note.ifBlank { "выполнено" }}"
       "EXPIRED" -> "⌛ $cmdRu — срок ожидания истёк"
       else -> "$cmdRu ($status)"
@@ -736,5 +1114,7 @@ object FirestoreCloudBridge {
     parentPresenceListeners.clear()
     parentCmdListeners.values.forEach { try { it.remove() } catch (_: Exception) {} }
     parentCmdListeners.clear()
+    parentLocListeners.values.forEach { try { it.remove() } catch (_: Exception) {} }
+    parentLocListeners.clear()
   }
 }

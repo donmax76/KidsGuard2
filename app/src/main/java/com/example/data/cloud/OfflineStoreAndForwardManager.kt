@@ -112,6 +112,16 @@ object OfflineStoreAndForwardManager {
     }
   }
 
+  @Volatile
+  private var lastRecordedLocLat: Double = 0.0
+  @Volatile
+  private var lastRecordedLocLng: Double = 0.0
+  @Volatile
+  private var lastRecordedLocMs: Long = 0L
+
+  private const val ROUTE_MIN_INTERVAL_MS = 5L * 60L * 1000L
+  private const val ROUTE_MIN_DISTANCE_METERS = 150.0
+
   fun recordChildLocationOffline(
     context: Context,
     childId: Long,
@@ -119,19 +129,50 @@ object OfflineStoreAndForwardManager {
     lng: Double,
     address: String,
     speedKmh: Float,
-    accuracyMeters: Float
+    accuracyMeters: Float,
+    source: String = "NETWORK",
+    forceRecord: Boolean = false
   ) {
     if (childId <= 0L || (lat == 0.0 && lng == 0.0)) return
+    if (com.example.location.LiveLocationTracker.isEmulatorSyntheticUsLocation(lat, lng)) return
     scope.launch {
       try {
         val now = System.currentTimeMillis()
+        val prevLat = lastRecordedLocLat
+        val prevLng = lastRecordedLocLng
+        val prevMs = lastRecordedLocMs
+        val hasPrev = prevLat != 0.0 || prevLng != 0.0
+        val movedM = if (hasPrev) {
+          com.example.location.LiveLocationTracker.haversineDistanceMeters(prevLat, prevLng, lat, lng)
+        } else {
+          Double.MAX_VALUE
+        }
+        val elapsedMs = if (prevMs > 0L) (now - prevMs).coerceAtLeast(0L) else Long.MAX_VALUE
+
+        // Подтверждённое правило Pro 16: сохраняем точку каждые 5 минут или при сдвиге на >= 150 м
+        if (!forceRecord && hasPrev && movedM < ROUTE_MIN_DISTANCE_METERS && elapsedMs < ROUTE_MIN_INTERVAL_MS) {
+          return@launch
+        }
+
+        lastRecordedLocLat = lat
+        lastRecordedLocLng = lng
+        lastRecordedLocMs = now
+
+        val cleanSource = source.trim().uppercase().ifBlank { "NETWORK" }
+        val taggedAddress = when {
+          cleanSource == "GPS" -> address.ifBlank { "Точка маршрута GPS" }
+          address.contains("Вышки", ignoreCase = true) || address.contains("Сеть", ignoreCase = true) -> address
+          address.isNotBlank() -> "$address [Сеть/Вышки]"
+          else -> "Точка маршрута [Сеть/Вышки]"
+        }.take(200)
+
         val dao = KidsGuardDatabase.getDatabase(context).kidsGuardDao()
         dao.insertOfflineLocationPoint(
           OfflineLocationPointEntity(
             childId = childId,
             latitude = lat,
             longitude = lng,
-            address = address,
+            address = taggedAddress,
             speedKmh = speedKmh,
             accuracyMeters = accuracyMeters,
             timestamp = now,
@@ -140,7 +181,9 @@ object OfflineStoreAndForwardManager {
         )
         dao.trimOfflineLocationPoints(childId)
         refreshPendingCounts(context, childId)
-        if (DirectP2pSocketEngine.isParentActivelyConnected()) {
+
+        // Выгружаем накопленный маршрут в Firebase сразу, как только разрешён интернет/Wi-Fi
+        if (DirectP2pSocketEngine.childNetworkAllowed()) {
           flushUnsyncedHistoryToParent(context, childId)
         }
       } catch (_: Exception) {}
@@ -155,9 +198,6 @@ object OfflineStoreAndForwardManager {
     base64Bitmap: String,
     deviceType: String = "PHONE"
   ) {
-    // Оффлайн-скриншоты экрана НЕ копим: они жгли батарею и память, а старые кадры
-    // (часами) всё равно неактуальны. При онлайне кадр идёт напрямую через
-    // pushDirectScreenFrame / uploadScreenSnapshot.
     if (childId <= 0L || base64Bitmap.isBlank()) return
   }
 
@@ -176,82 +216,119 @@ object OfflineStoreAndForwardManager {
   }
 
   /**
-   * Вызывается на устройстве ребёнка: перебрасывает все несинхронизированные записи из локальной БД Room
-   * родителю по прямому P2P TCP-сокету и помечает их как синхронизированные.
+   * Pro 16: Двухканальная синхронизация оффлайн-маршрута и активности ребёнка:
+   * 1. Точки маршрута (GPS + Сеть/Вышки) выгружаются пачкой в Firebase Firestore (`/locations`),
+   *    чтобы ВСЕ привязанные родители (2, 3+) гарантированно получили полную линию маршрута за 24ч,
+   *    даже если их телефоны были закрыты в момент возвращения ребёнка в зону Wi-Fi!
+   * 2. Логи активности (и быстрый дубль маршрута) дополнительно отправляются по активному P2P-каналу.
    */
   fun flushUnsyncedHistoryToParent(context: Context, childId: Long) {
     if (childId <= 0L) return
-    val status = DirectP2pSocketEngine.status.value
-    if (!status.isLanSocketConnected && !status.isGlobalTcpSocketConnected) {
-      return
-    }
+    if (!DirectP2pSocketEngine.childNetworkAllowed()) return
     scope.launch {
       try {
-        val dao = KidsGuardDatabase.getDatabase(context).kidsGuardDao()
+        val appCtx = context.applicationContext
+        val dao = KidsGuardDatabase.getDatabase(appCtx).kidsGuardDao()
         val cfg = dao.getFamilyConfigOnce()
-        if (cfg?.selectedRole != "CHILD") return@launch
+        val bootCfg = com.example.util.BootPrefs.load(appCtx)
+        if (cfg?.selectedRole != "CHILD" && bootCfg.permanentHardwareRole != "CHILD") return@launch
 
         val unsyncedLogs = dao.getUnsyncedActivityLogs(childId)
         val unsyncedLocs = dao.getUnsyncedLocationPoints(childId)
-        // Удаляем старые оффлайн-скриншоты, чтобы вчерашние снимки (например, за 22:36)
-        // никогда не прилетали родителю под видом текущего живого экрана!
         try { dao.deleteOfflineScreenshotsForChild(childId) } catch (_: Exception) {}
 
         if (unsyncedLogs.isEmpty() && unsyncedLocs.isEmpty()) {
           return@launch
         }
 
-        val logsArr = JSONArray()
-        for (l in unsyncedLogs) {
-          logsArr.put(JSONObject().apply {
-            put("deviceType", l.deviceType)
-            put("packageName", l.packageName)
-            put("appName", l.appName)
-            put("windowTitle", l.windowTitle)
-            put("durationSeconds", l.durationSeconds)
-            put("hourOfDay", l.hourOfDay)
-            put("dateIso", l.dateIso)
-            put("timestamp", l.timestamp)
-          })
+        // 1. Облачная выгрузка маршрута в Firebase Firestore для ВСЕХ родителей
+        var cloudLocsUploaded = false
+        val pairingCode = bootCfg.pairingCode.ifBlank {
+          dao.getChildByIdOnce(childId)?.pairingCode.orEmpty()
         }
-
-        val locsArr = JSONArray()
-        for (p in unsyncedLocs) {
-          locsArr.put(JSONObject().apply {
-            put("lat", p.latitude)
-            put("lng", p.longitude)
-            put("address", p.address)
-            put("speed", p.speedKmh.toDouble())
-            put("acc", p.accuracyMeters.toDouble())
-            put("ts", p.timestamp)
-          })
-        }
-
-        val packet = JSONObject().apply {
-          put("type", "OFFLINE_HISTORY_BUNDLE")
-          put("childId", childId)
-          put("activityLogs", logsArr)
-          put("locationPoints", locsArr)
-          put("screenshots", JSONArray())
-          put("ts", System.currentTimeMillis())
-        }
-
-        val sent = DirectP2pSocketEngine.publishTcpSocketPacket(
-          "${DirectP2pSocketEngine.TOPIC_DATA}/$childId",
-          packet,
-          retain = false
-        )
-        if (sent) {
-          if (unsyncedLogs.isNotEmpty()) {
-            dao.markActivityLogsSynced(unsyncedLogs.map { it.id })
+        if (unsyncedLocs.isNotEmpty() && pairingCode.isNotBlank()) {
+          val payloads = unsyncedLocs.map { pt ->
+            val inferredSrc = when {
+              pt.address.contains("Вышки", ignoreCase = true) -> "CELL"
+              pt.address.contains("Сеть", ignoreCase = true) -> "NETWORK"
+              pt.accuracyMeters > 120f -> "NETWORK"
+              else -> "GPS"
+            }
+            FirestoreCloudBridge.CloudLocationPointPayload(
+              latitude = pt.latitude,
+              longitude = pt.longitude,
+              accuracyMeters = pt.accuracyMeters,
+              speedKmh = pt.speedKmh,
+              source = inferredSrc,
+              address = pt.address,
+              recordedAtMs = pt.timestamp
+            )
           }
-          if (unsyncedLocs.isNotEmpty()) {
+          cloudLocsUploaded = FirestoreCloudBridge.uploadLocationPointsBatch(
+            context = appCtx,
+            childId = childId,
+            rawPairingCode = pairingCode,
+            points = payloads
+          )
+          if (cloudLocsUploaded) {
             dao.markLocationPointsSynced(unsyncedLocs.map { it.id })
           }
-          refreshPendingCounts(context, childId)
+        }
+
+        // 2. Быстрая P2P-доставка логов активности (и точек маршрута, если облако ещё не подтвердило)
+        val status = DirectP2pSocketEngine.status.value
+        val hasP2p = status.isLanSocketConnected || status.isGlobalTcpSocketConnected
+        if (hasP2p && (unsyncedLogs.isNotEmpty() || (!cloudLocsUploaded && unsyncedLocs.isNotEmpty()))) {
+          val logsArr = JSONArray()
+          for (l in unsyncedLogs) {
+            logsArr.put(JSONObject().apply {
+              put("deviceType", l.deviceType)
+              put("packageName", l.packageName)
+              put("appName", l.appName)
+              put("windowTitle", l.windowTitle)
+              put("durationSeconds", l.durationSeconds)
+              put("hourOfDay", l.hourOfDay)
+              put("dateIso", l.dateIso)
+              put("timestamp", l.timestamp)
+            })
+          }
+
+          val locsArr = JSONArray()
+          for (p in unsyncedLocs) {
+            locsArr.put(JSONObject().apply {
+              put("lat", p.latitude)
+              put("lng", p.longitude)
+              put("address", p.address)
+              put("speed", p.speedKmh.toDouble())
+              put("acc", p.accuracyMeters.toDouble())
+              put("ts", p.timestamp)
+            })
+          }
+
+          val packet = JSONObject().apply {
+            put("type", "OFFLINE_HISTORY_BUNDLE")
+            put("childId", childId)
+            put("activityLogs", logsArr)
+            put("locationPoints", locsArr)
+            put("screenshots", JSONArray())
+            put("ts", System.currentTimeMillis())
+          }
+
+          val sent = DirectP2pSocketEngine.publishTcpSocketPacket(
+            "${DirectP2pSocketEngine.TOPIC_DATA}/$childId",
+            packet,
+            retain = false
+          )
+          if (sent && unsyncedLogs.isNotEmpty()) {
+            dao.markActivityLogsSynced(unsyncedLogs.map { it.id })
+          }
+        }
+
+        refreshPendingCounts(appCtx, childId)
+        if (cloudLocsUploaded) {
           _syncStats.value = _syncStats.value.copy(
             lastSyncTimestampMs = System.currentTimeMillis(),
-            statusMessage = "Оффлайн-история успешно передана родителю по P2P"
+            statusMessage = "Маршрут (${unsyncedLocs.size} точек) выгружен в Firebase для всех родителей"
           )
         }
       } catch (_: Exception) {}

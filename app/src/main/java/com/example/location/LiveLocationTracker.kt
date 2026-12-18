@@ -459,6 +459,183 @@ class LiveLocationTracker(
       return getBestImmediateLocation(context)
     }
 
+    fun classifyLocationSource(provider: String?): String {
+      return when (provider?.trim()?.lowercase().orEmpty()) {
+        "gps" -> "GPS"
+        "cell" -> "CELL"
+        "network" -> "NETWORK"
+        "passive" -> "PASSIVE"
+        "fused" -> "FUSED"
+        else -> "NETWORK"
+      }
+    }
+
+    /**
+     * Считывает идентификатор текущей сотовой вышки мобильного оператора (MCC-MNC-LAC-CID / PCI)
+     * для обнаружения перемещения ребёнка в другой район даже при выключенном GPS и без интернета.
+     */
+    @SuppressLint("MissingPermission")
+    fun readServingCellSignature(context: Context): String {
+      if (isEmulator()) return ""
+      if (!com.example.util.DeviceSecurityPermissionHelper.hasLocationPermission(context)) return ""
+      return try {
+        val tm = context.applicationContext.getSystemService(Context.TELEPHONY_SERVICE) as? android.telephony.TelephonyManager
+          ?: return ""
+        val cells = tm.allCellInfo ?: return ""
+        val reg = cells.firstOrNull { it.isRegistered } ?: cells.firstOrNull() ?: return ""
+        when (reg) {
+          is android.telephony.CellInfoLte -> {
+            val id = reg.cellIdentity
+            val mcc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) id.mccString.orEmpty() else @Suppress("DEPRECATION") id.mcc.toString()
+            val mnc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) id.mncString.orEmpty() else @Suppress("DEPRECATION") id.mnc.toString()
+            "LTE:$mcc-$mnc-${id.tac}-${id.ci}"
+          }
+          is android.telephony.CellInfoGsm -> {
+            val id = reg.cellIdentity
+            val mcc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) id.mccString.orEmpty() else @Suppress("DEPRECATION") id.mcc.toString()
+            val mnc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) id.mncString.orEmpty() else @Suppress("DEPRECATION") id.mnc.toString()
+            "GSM:$mcc-$mnc-${id.lac}-${id.cid}"
+          }
+          is android.telephony.CellInfoWcdma -> {
+            val id = reg.cellIdentity
+            val mcc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) id.mccString.orEmpty() else @Suppress("DEPRECATION") id.mcc.toString()
+            val mnc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) id.mncString.orEmpty() else @Suppress("DEPRECATION") id.mnc.toString()
+            "WCDMA:$mcc-$mnc-${id.lac}-${id.cid}"
+          }
+          else -> {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && reg is android.telephony.CellInfoNr) {
+              val id = reg.cellIdentity as? android.telephony.CellIdentityNr
+              "NR:${id?.mccString ?: ""}-${id?.mncString ?: ""}-${id?.tac}-${id?.nci}"
+            } else {
+              reg.javaClass.simpleName
+            }
+          }
+        }
+      } catch (_: Exception) {
+        ""
+      }
+    }
+
+    /**
+     * Pro 16: Низкоэнергетический сбор координат для трекинга маршрута БЕЗ включения спутников GPS.
+     * Работает через сотовые вышки мобильного оператора и Wi-Fi (NETWORK_PROVIDER + Fused LOW_POWER/BALANCED + PASSIVE),
+     * сохраняет точки локально в оффлайне и расходует минимальный заряд батареи.
+     */
+    @SuppressLint("MissingPermission")
+    suspend fun awaitLowPowerNetworkOrCellLocation(context: Context, timeoutMs: Long = 7_000L): Location? {
+      if (isEmulator()) return null
+      if (!com.example.util.DeviceSecurityPermissionHelper.hasLocationPermission(context)) return null
+      val appCtx = context.applicationContext
+      val candidates = java.util.Collections.synchronizedList(mutableListOf<Location>())
+      val effectiveTimeout = timeoutMs.coerceIn(2_500L, 10_000L)
+
+      kotlinx.coroutines.coroutineScope {
+        val fusedNetJob = launch(Dispatchers.IO) {
+          val fused = try {
+            LocationServices.getFusedLocationProviderClient(appCtx)
+          } catch (_: Exception) { null } ?: return@launch
+          val fix = withTimeoutOrNull(effectiveTimeout) {
+            suspendCancellableCoroutine<Location?> { cont ->
+              val cts = CancellationTokenSource()
+              cont.invokeOnCancellation { cts.cancel() }
+              try {
+                val req = CurrentLocationRequest.Builder()
+                  .setPriority(Priority.PRIORITY_LOW_POWER)
+                  .setMaxUpdateAgeMillis(120_000L)
+                  .setDurationMillis(effectiveTimeout)
+                  .build()
+                fused.getCurrentLocation(req, cts.token)
+                  .addOnSuccessListener { loc ->
+                    if (cont.isActive) {
+                      if (loc != null && !isEmulatorSyntheticUsLocation(loc.latitude, loc.longitude) &&
+                          loc.latitude != 0.0 && loc.longitude != 0.0) {
+                        if (loc.provider.isNullOrBlank() || loc.provider.equals("fused", ignoreCase = true)) {
+                          loc.provider = "cell"
+                        }
+                        cont.resume(loc)
+                      } else {
+                        cont.resume(null)
+                      }
+                    }
+                  }
+                  .addOnFailureListener {
+                    if (cont.isActive) cont.resume(null)
+                  }
+              } catch (_: Exception) {
+                if (cont.isActive) cont.resume(null)
+              }
+            }
+          }
+          if (fix != null) candidates.add(fix)
+        }
+
+        val nativeNetJob = launch(Dispatchers.IO) {
+          val lm = appCtx.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return@launch
+          val hasNetProv = try { lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER) } catch (_: Exception) { false }
+          if (!hasNetProv) return@launch
+          val netFix = withTimeoutOrNull(effectiveTimeout) {
+            suspendCancellableCoroutine<Location?> { cont ->
+              var done = false
+              val cs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) android.os.CancellationSignal() else null
+              cont.invokeOnCancellation {
+                done = true
+                try { cs?.cancel() } catch (_: Exception) {}
+              }
+              try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && cs != null) {
+                  lm.getCurrentLocation(LocationManager.NETWORK_PROVIDER, cs, appCtx.mainExecutor) { loc ->
+                    if (!done && cont.isActive) {
+                      done = true
+                      if (loc != null && !isEmulatorSyntheticUsLocation(loc.latitude, loc.longitude) &&
+                          loc.latitude != 0.0 && loc.longitude != 0.0) {
+                        cont.resume(loc)
+                      } else {
+                        cont.resume(null)
+                      }
+                    }
+                  }
+                } else {
+                  val lastNet = lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
+                  if (cont.isActive) cont.resume(lastNet)
+                }
+              } catch (_: Exception) {
+                if (cont.isActive) cont.resume(null)
+              }
+            }
+          }
+          if (netFix != null) candidates.add(netFix)
+        }
+
+        val deadline = System.currentTimeMillis() + effectiveTimeout
+        while ((fusedNetJob.isActive || nativeNetJob.isActive) && System.currentTimeMillis() < deadline) {
+          val snap = synchronized(candidates) { candidates.toList() }
+          if (snap.isNotEmpty()) {
+            kotlinx.coroutines.delay(500L)
+            break
+          }
+          kotlinx.coroutines.delay(250L)
+        }
+        fusedNetJob.cancel()
+        nativeNetJob.cancel()
+      }
+
+      val best = selectFreshestCandidateLocation(synchronized(candidates) { candidates.toList() })
+      if (best != null) {
+        if (best.provider.isNullOrBlank()) best.provider = "network"
+        return best
+      }
+      // Последний резерв — свежий сетевой/пассивный кэш ОС (не старше 15 мин)
+      val lm = appCtx.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+      val passiveCandidates = listOf(LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER).mapNotNull { prov ->
+        try { lm?.getLastKnownLocation(prov) } catch (_: Exception) { null }
+      }.filter { loc ->
+        !isEmulatorSyntheticUsLocation(loc.latitude, loc.longitude) &&
+          loc.latitude != 0.0 && loc.longitude != 0.0 &&
+          (System.currentTimeMillis() - loc.time) in 0L..(15L * 60_000L)
+      }
+      return selectFreshestCandidateLocation(passiveCandidates)
+    }
+
     /**
      * Решает, принимать ли новую точку геолокации поверх предыдущей.
      * - Перемещение >= 300 м (например, ребёнок уехал в другой район города) ВСЕГДА принимается,

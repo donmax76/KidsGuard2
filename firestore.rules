@@ -28,7 +28,7 @@ service cloud.firestore {
       return resource.data;
     }
 
-    function isValidDevicePresence(data, pairingCode) {
+    function isValidDevicePresenceFields(data, pairingCode) {
       return data.keys().hasAll([
           'pairingCode', 'childId', 'deviceModel', 'appVersion',
           'deviceState', 'screenOn', 'batteryPct', 'isCharging',
@@ -36,8 +36,10 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'pairingCode', 'childId', 'deviceModel', 'appVersion',
-          'deviceState', 'screenOn', 'batteryPct', 'isCharging',
-          'networkType', 'activeAppName', 'standbyText', 'isDeviceLocked',
+          'deviceState', 'screenOn', 'batteryPct', 'batteryUpdatedAtMs',
+          'isCharging', 'networkType', 'activeAppName', 'standbyText',
+          'isDeviceLocked', 'lockUpdatedAtMs', 'lockUpdatedByRole',
+          'activeBroker', 'activeLanIp', 'activeLanPort', 'brokerUpdatedAtMs',
           'lastSeenClientMs', 'lastSeenServerAt',
           'batteryOptIgnored', 'powerSaveMode', 'backgroundRestricted',
           'a11yEnabled', 'isXiaomi', 'lastExitReasonCode',
@@ -50,13 +52,19 @@ service cloud.firestore {
         && data.deviceState in ['ACTIVE', 'SLEEPING', 'DOZE']
         && data.screenOn is bool
         && data.batteryPct is int && data.batteryPct >= -1 && data.batteryPct <= 100
+        && (!('batteryUpdatedAtMs' in data) || (data.batteryUpdatedAtMs is int && data.batteryUpdatedAtMs >= 0))
         && data.isCharging is bool
         && data.networkType in ['WIFI', 'CELLULAR', 'NONE']
         && (!('activeAppName' in data) || (data.activeAppName is string && data.activeAppName.size() <= 160))
         && (!('standbyText' in data) || (data.standbyText is string && data.standbyText.size() <= 200))
         && (!('isDeviceLocked' in data) || data.isDeviceLocked is bool)
+        && (!('lockUpdatedAtMs' in data) || (data.lockUpdatedAtMs is int && data.lockUpdatedAtMs >= 0))
+        && (!('lockUpdatedByRole' in data) || (data.lockUpdatedByRole is string && data.lockUpdatedByRole.size() <= 16 && data.lockUpdatedByRole in ['PARENT', 'CHILD', 'SYSTEM']))
+        && (!('activeBroker' in data) || (data.activeBroker is string && data.activeBroker.size() <= 64))
+        && (!('activeLanIp' in data) || (data.activeLanIp is string && data.activeLanIp.size() <= 64))
+        && (!('activeLanPort' in data) || (data.activeLanPort is int && data.activeLanPort >= 0 && data.activeLanPort <= 65535))
+        && (!('brokerUpdatedAtMs' in data) || (data.brokerUpdatedAtMs is int && data.brokerUpdatedAtMs >= 0))
         && data.lastSeenClientMs is int && data.lastSeenClientMs >= 0
-        && data.lastSeenServerAt == request.time
         && (!('batteryOptIgnored' in data) || data.batteryOptIgnored is bool)
         && (!('powerSaveMode' in data) || data.powerSaveMode is bool)
         && (!('backgroundRestricted' in data) || data.backgroundRestricted is bool)
@@ -110,6 +118,29 @@ service cloud.firestore {
         && data.createdAt == request.time;
     }
 
+    function isValidDeviceLocationPoint(data, pairingCode) {
+      return data.keys().hasAll([
+          'pairingCode', 'childId', 'lat', 'lng',
+          'accuracyMeters', 'speedKmh', 'source',
+          'address', 'recordedAtMs', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'pairingCode', 'childId', 'lat', 'lng',
+          'accuracyMeters', 'speedKmh', 'source',
+          'address', 'recordedAtMs', 'createdAt'
+        ])
+        && data.pairingCode == pairingCode
+        && data.childId is int && data.childId >= 0
+        && data.lat is number && data.lat >= -90.0 && data.lat <= 90.0
+        && data.lng is number && data.lng >= -180.0 && data.lng <= 180.0
+        && data.accuracyMeters is number && data.accuracyMeters >= 0.0 && data.accuracyMeters <= 50000.0
+        && data.speedKmh is number && data.speedKmh >= 0.0 && data.speedKmh <= 500.0
+        && data.source in ['GPS', 'NETWORK', 'CELL', 'PASSIVE', 'FUSED']
+        && data.address is string && data.address.size() <= 200
+        && data.recordedAtMs is int && data.recordedAtMs >= 0
+        && data.createdAt == request.time;
+    }
+
     // Connection probe document (read-only health check)
     match /test/connection {
       allow get: if true;
@@ -120,11 +151,24 @@ service cloud.firestore {
     match /kg_devices/{pairingCode} {
       allow list: if false;
       allow get: if isValidPairingCode(pairingCode);
-      allow create, update: if isValidPairingCode(pairingCode)
-        && isValidDevicePresence(incoming(), pairingCode);
+      allow create: if isValidPairingCode(pairingCode)
+        && isValidDevicePresenceFields(incoming(), pairingCode)
+        && incoming().lastSeenServerAt == request.time;
+      allow update: if isValidPairingCode(pairingCode)
+        && isValidDevicePresenceFields(incoming(), pairingCode)
+        && (
+          // Action 1: Child confirmed heartbeat / presence pulse (updates server timestamp)
+          (incoming().lastSeenServerAt == request.time) ||
+          // Action 2: Multi-parent lock state sync without faking child's online timestamp
+          (
+            incoming().lastSeenServerAt == existing().lastSeenServerAt
+            && incoming().lastSeenClientMs == existing().lastSeenClientMs
+            && incoming().diff(existing()).affectedKeys().hasOnly(['isDeviceLocked', 'lockUpdatedAtMs', 'lockUpdatedByRole'])
+          )
+        );
       allow delete: if false;
 
-      // Durable command queue scoped to a valid pairing code
+      // Durable command queue scoped to a valid pairing code (100% of commands + wakeups)
       match /commands/{cmdId} {
         allow get: if isValidPairingCode(pairingCode) && isValidDocId(cmdId);
         allow list: if isValidPairingCode(pairingCode)
@@ -158,6 +202,18 @@ service cloud.firestore {
         allow create: if isValidPairingCode(pairingCode)
           && isValidDocId(eventId)
           && isValidDeviceDiagnostic(incoming(), pairingCode);
+        allow update, delete: if false;
+      }
+
+      // Immutable 24h location route history (GPS, Network/Wi-Fi, Cell tower) synced to all paired parents
+      match /locations/{pointId} {
+        allow get: if isValidPairingCode(pairingCode) && isValidDocId(pointId);
+        allow list: if isValidPairingCode(pairingCode)
+          && request.query.limit != null
+          && request.query.limit <= 250;
+        allow create: if isValidPairingCode(pairingCode)
+          && isValidDocId(pointId)
+          && isValidDeviceLocationPoint(incoming(), pairingCode);
         allow update, delete: if false;
       }
     }
