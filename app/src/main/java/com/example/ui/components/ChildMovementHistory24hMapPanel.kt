@@ -84,6 +84,8 @@ fun ChildMovementHistory24hMapPanel(
   geofences: List<GeofenceZoneEntity>,
   onOpenFullMap: () -> Unit,
   onRefreshGps: () -> Unit = {},
+  onToggleGpsTracking: (Long) -> Unit = {},
+  onToggleNetworkLocation: (Long) -> Unit = {},
   modifier: Modifier = Modifier
 ) {
   val context = LocalContext.current
@@ -93,17 +95,34 @@ fun ChildMovementHistory24hMapPanel(
   var showRouteTrail by remember { mutableStateOf(true) }
   var selectedPoint by remember(child?.id) { mutableStateOf<LocationBreadcrumb?>(null) }
   var cloudHistory24h by remember(child?.id) { mutableStateOf<List<LocationBreadcrumb>>(emptyList()) }
+  var manualRefreshNonce by remember { mutableIntStateOf(0) }
 
-  val latestCloudPoint = cloudHistory24h.lastOrNull()
+  val latestCloudPoint = cloudHistory24h.maxByOrNull { it.timestamp }
+  val hasValidChildLoc = child != null &&
+    !(child.lastLocationLat == 0.0 && child.lastLocationLng == 0.0) &&
+    !LiveLocationTracker.isEmulatorSyntheticUsLocation(child.lastLocationLat, child.lastLocationLng)
+  val hasValidCloudLoc = latestCloudPoint != null &&
+    !(latestCloudPoint.latitude == 0.0 && latestCloudPoint.longitude == 0.0) &&
+    !LiveLocationTracker.isEmulatorSyntheticUsLocation(latestCloudPoint.latitude, latestCloudPoint.longitude)
+
+  // Pro 17: Всегда выбираем САМУЮ СВЕЖУЮ точку между Room и облачной историей Firebase!
+  // Если ребёнок вернулся домой и свежая точка пришла в историю/Firebase — маркер обновляется мгновенно.
+  val preferCloudNewest = hasValidCloudLoc && (
+    !hasValidChildLoc ||
+      (latestCloudPoint!!.timestamp > (child?.lastLocationTime ?: 0L))
+    )
+
   val effectiveLat = when {
-    child != null && !LiveLocationTracker.isEmulatorSyntheticUsLocation(child.lastLocationLat, child.lastLocationLng) -> child.lastLocationLat
-    latestCloudPoint != null && !LiveLocationTracker.isEmulatorSyntheticUsLocation(latestCloudPoint.latitude, latestCloudPoint.longitude) -> latestCloudPoint.latitude
+    preferCloudNewest -> latestCloudPoint!!.latitude
+    hasValidChildLoc -> child!!.lastLocationLat
+    hasValidCloudLoc -> latestCloudPoint!!.latitude
     else -> 0.0
   }
 
   val effectiveLng = when {
-    child != null && !LiveLocationTracker.isEmulatorSyntheticUsLocation(child.lastLocationLat, child.lastLocationLng) -> child.lastLocationLng
-    latestCloudPoint != null && !LiveLocationTracker.isEmulatorSyntheticUsLocation(latestCloudPoint.latitude, latestCloudPoint.longitude) -> latestCloudPoint.longitude
+    preferCloudNewest -> latestCloudPoint!!.longitude
+    hasValidChildLoc -> child!!.lastLocationLng
+    hasValidCloudLoc -> latestCloudPoint!!.longitude
     else -> 0.0
   }
 
@@ -111,7 +130,7 @@ fun ChildMovementHistory24hMapPanel(
     mutableStateOf<String?>(null)
   }
 
-  LaunchedEffect(child?.id) {
+  LaunchedEffect(child?.id, manualRefreshNonce) {
     val cId = child?.id ?: run {
       cloudHistory24h = emptyList()
       return@LaunchedEffect
@@ -131,8 +150,8 @@ fun ChildMovementHistory24hMapPanel(
 
   LaunchedEffect(effectiveLat, effectiveLng) {
     if (effectiveLat != 0.0 && effectiveLng != 0.0) {
-      val existingAddr = child?.lastLocationAddress.orEmpty()
-      if (LiveLocationTracker.isStaleOrDemoAddress(existingAddr) || existingAddr.startsWith("Точные координаты")) {
+      val existingAddr = if (preferCloudNewest) latestCloudPoint?.title.orEmpty() else child?.lastLocationAddress.orEmpty()
+      if (LiveLocationTracker.isStaleOrDemoAddress(existingAddr) || existingAddr.startsWith("Точные координаты") || existingAddr.startsWith("Точка маршрута")) {
         withContext(Dispatchers.IO) {
           val geocoded = LiveLocationTracker.reverseGeocodeExact(context, effectiveLat, effectiveLng)
           if (geocoded.isNotBlank()) {
@@ -144,20 +163,22 @@ fun ChildMovementHistory24hMapPanel(
   }
 
   val rawAddr = when {
-    child != null && child.lastLocationAddress.isNotBlank() && !LiveLocationTracker.isStaleOrDemoAddress(child.lastLocationAddress) -> child.lastLocationAddress
+    preferCloudNewest && !latestCloudPoint?.title.isNullOrBlank() -> latestCloudPoint!!.title
+    hasValidChildLoc && child!!.lastLocationAddress.isNotBlank() && !LiveLocationTracker.isStaleOrDemoAddress(child.lastLocationAddress) -> child.lastLocationAddress
     latestCloudPoint != null && latestCloudPoint.title.isNotBlank() -> latestCloudPoint.title
     else -> ""
   }
   val effectiveAddress = when {
     !resolvedStreetAddress.isNullOrBlank() -> resolvedStreetAddress!!
     effectiveLat != 0.0 && rawAddr.isNotBlank() && !LiveLocationTracker.isStaleOrDemoAddress(rawAddr) -> rawAddr
-    effectiveLat != 0.0 -> "Точные координаты GPS: %.5f, %.5f".format(effectiveLat, effectiveLng)
-    else -> "Ожидание точного GPS-сигнала с телефона ребёнка..."
+    effectiveLat != 0.0 -> "Координаты: %.5f, %.5f".format(effectiveLat, effectiveLng)
+    else -> "Ожидание сигнала геолокации с телефона ребёнка..."
   }
 
   val effectiveLastTimestamp = when {
-    child != null && child.lastLocationTime > 0 && !LiveLocationTracker.isEmulatorSyntheticUsLocation(child.lastLocationLat, child.lastLocationLng) -> child.lastLocationTime
-    latestCloudPoint != null && latestCloudPoint.timestamp > 0 -> latestCloudPoint.timestamp
+    preferCloudNewest && (latestCloudPoint?.timestamp ?: 0L) > 0L -> latestCloudPoint!!.timestamp
+    hasValidChildLoc && child!!.lastLocationTime > 0L -> child.lastLocationTime
+    hasValidCloudLoc && latestCloudPoint!!.timestamp > 0L -> latestCloudPoint.timestamp
     else -> 0L
   }
 
@@ -288,13 +309,14 @@ fun ChildMovementHistory24hMapPanel(
           IconButton(
             onClick = {
               selectedPoint = null
+              manualRefreshNonce += 1
               onRefreshGps()
             },
             modifier = Modifier.size(34.dp)
           ) {
             Icon(
               imageVector = Icons.Default.Refresh,
-              contentDescription = "Запросить свежий GPS",
+              contentDescription = "Запросить свежие координаты",
               tint = CyanLight,
               modifier = Modifier.size(18.dp)
             )
@@ -326,7 +348,57 @@ fun ChildMovementHistory24hMapPanel(
         }
       }
 
-      Spacer(modifier = Modifier.height(12.dp))
+      // Быстрые раздельные кнопки режимов геолокации прямо над мини-картой
+      if (child != null) {
+        Spacer(modifier = Modifier.height(8.dp))
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+          val gpsOn = child.gpsTrackingEnabled
+          val netOn = child.networkLocationEnabled
+          Box(
+            modifier = Modifier
+              .weight(1f)
+              .clip(RoundedCornerShape(10.dp))
+              .background(if (gpsOn) EmeraldShield.copy(alpha = 0.2f) else Slate800)
+              .border(1.dp, if (gpsOn) EmeraldShield else Slate400.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+              .clickable { onToggleGpsTracking(child.id) }
+              .padding(horizontal = 8.dp, vertical = 6.dp),
+            contentAlignment = Alignment.Center
+          ) {
+            Text(
+              text = if (gpsOn) "🛰️ GPS: ВКЛ" else "🛰️ GPS: ВЫКЛ",
+              color = if (gpsOn) EmeraldShieldLight else Slate400,
+              fontSize = 11.sp,
+              fontWeight = FontWeight.Bold,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis
+            )
+          }
+          Box(
+            modifier = Modifier
+              .weight(1f)
+              .clip(RoundedCornerShape(10.dp))
+              .background(if (netOn) CyanContainer else Slate800)
+              .border(1.dp, if (netOn) CyanLight else Slate400.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+              .clickable { onToggleNetworkLocation(child.id) }
+              .padding(horizontal = 8.dp, vertical = 6.dp),
+            contentAlignment = Alignment.Center
+          ) {
+            Text(
+              text = if (netOn) "📶 Сеть/Вышки: ВКЛ" else "📶 Сеть/Вышки: ВЫКЛ",
+              color = if (netOn) CyanLight else Slate400,
+              fontSize = 11.sp,
+              fontWeight = FontWeight.Bold,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis
+            )
+          }
+        }
+      }
+
+      Spacer(modifier = Modifier.height(10.dp))
 
       // 2. Embedded Interactive Google Map with 24h Route Polyline & Waypoints
       Box(

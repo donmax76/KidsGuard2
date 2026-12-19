@@ -31,7 +31,8 @@ data class ChildProfileEntity(
   val updatePending: Boolean = false,
   val uninstallProtected: Boolean = true,
   val allowMobileData: Boolean = true,
-  val gpsTrackingEnabled: Boolean = false
+  val gpsTrackingEnabled: Boolean = false,
+  val networkLocationEnabled: Boolean = true
 )
 
 @Entity(tableName = "family_config")
@@ -135,7 +136,8 @@ data class LocationBreadcrumb(
   val longitude: Double,
   val timestamp: Long,
   val title: String,
-  val speedKmh: Float = 0f
+  val speedKmh: Float = 0f,
+  val source: String = "NETWORK"
 )
 
 @Entity(tableName = "chat_messages")
@@ -180,7 +182,9 @@ data class OfflineLocationPointEntity(
   val speedKmh: Float = 0f,
   val accuracyMeters: Float = 10f,
   val timestamp: Long = System.currentTimeMillis(),
-  val isSyncedToParent: Boolean = false
+  val isSyncedToParent: Boolean = false,
+  val source: String = "NETWORK",
+  val cellSignature: String = ""
 )
 
 @Entity(tableName = "offline_screenshots")

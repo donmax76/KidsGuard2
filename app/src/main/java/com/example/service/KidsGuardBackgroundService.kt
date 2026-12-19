@@ -799,16 +799,12 @@ class KidsGuardBackgroundService : Service() {
           if (realApps.isNotEmpty()) {
             val bootBlockedSet = com.example.util.BootPrefs.getBlockedPackages(applicationContext).map { it.lowercase() }.toSet()
             val bootLimits = com.example.util.BootPrefs.getAppLimitsMap(applicationContext)
-            val allDbApps = dao.getAllAppsOnce()
-            val anyDbBlocked = allDbApps.filter { it.isBlocked }.map { it.packageName.trim().lowercase() }.toSet()
             val prevApps = dao.getAppsForChildOnce(activeChildId).associateBy { it.packageName.trim().lowercase() }
             val merged = realApps.map { app ->
               val key = app.packageName.trim().lowercase()
               val prev = prevApps[key]
-              val mustBeBlocked = (prev?.isBlocked == true) || (key in bootBlockedSet) || (key in anyDbBlocked)
-              if (mustBeBlocked) {
-                com.example.util.BootPrefs.saveBlockedPackage(applicationContext, app.packageName, true)
-              }
+              val mustBeBlocked = if (prev != null) prev.isBlocked else (key in bootBlockedSet)
+              com.example.util.BootPrefs.saveBlockedPackage(applicationContext, app.packageName, mustBeBlocked)
               val effectiveLimit = if ((prev?.dailyLimitMinutes ?: 0) > 0) {
                 prev!!.dailyLimitMinutes
               } else {
@@ -871,9 +867,13 @@ class KidsGuardBackgroundService : Service() {
               com.example.data.cloud.RealtimeCloudRelay.replaceCachedChildProfile(child)
             }
           }
-          // Pro.91: GPS по умолчанию ВЫКЛЮЧЕН (0% расхода), пока родитель явно не включил трекинг
-          val gpsEnabled = child?.gpsTrackingEnabled == true
+          // Pro 17: Два независимых режима геолокации — GPS (спутники, по умолчанию ВЫКЛ) и Сеть/Вышки (по умолчанию ВКЛ)
+          val gpsEnabled = child?.gpsTrackingEnabled ?: com.example.util.BootPrefs.isGpsTrackingEnabled(applicationContext)
+          val netEnabled = child?.networkLocationEnabled ?: com.example.util.BootPrefs.isNetworkLocationEnabled(applicationContext)
+          com.example.util.BootPrefs.setGpsTrackingEnabled(applicationContext, gpsEnabled)
+          com.example.util.BootPrefs.setNetworkLocationEnabled(applicationContext, netEnabled)
           com.example.location.LiveLocationTracker.setGpsTrackingAllowed(gpsEnabled)
+          com.example.location.LiveLocationTracker.setNetworkLocationAllowed(netEnabled)
           launch(Dispatchers.Main) {
             if (gpsEnabled) {
               if (!isGpsTrackingStarted) startGpsTracking(requestImmediateFix = false)
@@ -884,9 +884,10 @@ class KidsGuardBackgroundService : Service() {
         }
       }
 
-      // 1б. Pro 16: Постоянный фоновый трекер маршрута (каждые 5 мин или при смене сотовой вышки / сдвиге >= 150 м).
-      // Работает ДАЖЕ при выключенном GPS (по сотовым вышкам мобильного оператора и Wi-Fi),
-      // сохраняет точки локально в оффлайне и при появлении Wi-Fi/сети выгружает маршрут в Firebase всем родителям!
+      // 1б. Pro 17: Постоянный фоновый трекер маршрута (каждые 5 мин или при смене сотовой вышки / сдвиге >= 150 м).
+      // Уважает две независимые кнопки родителя: «GPS (спутники)» и «По сети и вышкам».
+      // Если включены оба — берёт GPS, а при отсутствии спутников автоматически падает на мобильную сеть/вышки.
+      // Если интернета нет — сохраняет координаты или сигнатуру сотовой вышки локально в Room и выгружает в Firebase при появлении сети!
       launch(Dispatchers.IO) {
         var lastCellSig = ""
         var lastSampleMs = 0L
@@ -897,7 +898,16 @@ class KidsGuardBackgroundService : Service() {
               val bootCfgNow = com.example.util.BootPrefs.load(applicationContext)
               val isChildNow = (latestCfg?.selectedRole == "CHILD") ||
                 (latestCfg == null && (bootCfgNow.permanentHardwareRole == "CHILD" || bootCfgNow.role == "CHILD"))
-              if (isChildNow && com.example.util.DeviceSecurityPermissionHelper.hasLocationPermission(applicationContext)) {
+              val cid = latestCfg?.thisDeviceChildId?.takeIf { it > 0L }
+                ?: bootCfgNow.childId.takeIf { it > 0L }
+                ?: activeChildId.takeIf { it > 0L }
+                ?: 1L
+              val gpsAllowed = com.example.location.LiveLocationTracker.isGpsTrackingAllowed
+              val netAllowed = com.example.location.LiveLocationTracker.isNetworkLocationAllowed
+
+              if (isChildNow && (gpsAllowed || netAllowed) &&
+                com.example.util.DeviceSecurityPermissionHelper.hasLocationPermission(applicationContext)
+              ) {
                 val nowMs = System.currentTimeMillis()
                 val curCellSig = com.example.location.LiveLocationTracker.readServingCellSignature(applicationContext)
                 val cellChanged = curCellSig.isNotBlank() && lastCellSig.isNotBlank() && curCellSig != lastCellSig
@@ -905,22 +915,34 @@ class KidsGuardBackgroundService : Service() {
                 if (cellChanged || due5Min) {
                   if (curCellSig.isNotBlank()) lastCellSig = curCellSig
                   lastSampleMs = nowMs
-                  val sampledLoc = if (com.example.location.LiveLocationTracker.isGpsTrackingAllowed) {
-                    com.example.location.LiveLocationTracker.awaitHighAccuracyLocation(applicationContext, 8_000L)
-                  } else {
-                    com.example.location.LiveLocationTracker.awaitLowPowerNetworkOrCellLocation(applicationContext, 7_000L)
+                  val sampledLoc = when {
+                    gpsAllowed && netAllowed -> {
+                      com.example.location.LiveLocationTracker.awaitHighAccuracyLocation(applicationContext, 8_000L)
+                        ?: com.example.location.LiveLocationTracker.awaitLowPowerNetworkOrCellLocation(applicationContext, 7_000L)
+                    }
+                    gpsAllowed -> {
+                      com.example.location.LiveLocationTracker.awaitHighAccuracyLocation(applicationContext, 8_000L)
+                    }
+                    else -> {
+                      com.example.location.LiveLocationTracker.awaitLowPowerNetworkOrCellLocation(applicationContext, 7_000L)
+                    }
                   }
                   if (sampledLoc != null) {
-                    val cid = latestCfg?.thisDeviceChildId?.takeIf { it > 0L }
-                      ?: bootCfgNow.childId.takeIf { it > 0L }
-                      ?: activeChildId.takeIf { it > 0L }
-                      ?: 1L
-                    val src = if (com.example.location.LiveLocationTracker.isGpsTrackingAllowed) {
-                      com.example.location.LiveLocationTracker.classifyLocationSource(sampledLoc.provider)
+                    com.example.location.LiveLocationTracker.lastFixProvider = sampledLoc.provider ?: if (gpsAllowed) "gps" else "network"
+                    com.example.location.LiveLocationTracker.lastFixAccuracyMeters = sampledLoc.accuracy
+                    com.example.location.LiveLocationTracker.lastFixReceivedAtMs = nowMs
+                    com.example.location.LiveLocationTracker.lastFixAttemptError = ""
+
+                    val provClassified = com.example.location.LiveLocationTracker.classifyLocationSource(sampledLoc.provider)
+                    val src = if (provClassified == "GPS") {
+                      "GPS"
+                    } else if (cellChanged || sampledLoc.provider.equals("cell", ignoreCase = true)) {
+                      "CELL"
                     } else {
-                      if (cellChanged) "CELL" else com.example.location.LiveLocationTracker.classifyLocationSource(sampledLoc.provider)
+                      provClassified
                     }
-                    val addr = if (com.example.data.cloud.DirectP2pSocketEngine.childNetworkAllowed()) {
+                    val onlineNow = com.example.data.cloud.DirectP2pSocketEngine.childNetworkAllowed()
+                    val addr = if (onlineNow) {
                       com.example.location.LiveLocationTracker.reverseGeocodeExact(
                         applicationContext, sampledLoc.latitude, sampledLoc.longitude
                       )
@@ -936,13 +958,36 @@ class KidsGuardBackgroundService : Service() {
                       address = addr,
                       speedKmh = (sampledLoc.speed * 3.6f).coerceAtLeast(0f),
                       accuracyMeters = if (sampledLoc.accuracy > 0f) sampledLoc.accuracy else 250f,
-                      source = src
+                      source = src,
+                      cellSignature = curCellSig
                     )
-                  } else if (com.example.data.cloud.DirectP2pSocketEngine.childNetworkAllowed()) {
-                    val cid = activeChildId.takeIf { it > 0L } ?: bootCfgNow.childId.takeIf { it > 0L } ?: 1L
-                    com.example.data.cloud.OfflineStoreAndForwardManager.flushUnsyncedHistoryToParent(applicationContext, cid)
+                    if (onlineNow) {
+                      cloudSync.updateLocation(cid, sampledLoc.latitude, sampledLoc.longitude, addr)
+                      com.example.data.cloud.FirestoreCloudBridge.publishChildBrokerOrLockUpdateAsync(
+                        context = applicationContext,
+                        childId = cid,
+                        rawPairingCode = bootCfgNow.pairingCode,
+                        source = "LOC_FIX",
+                        force = false
+                      )
+                    }
+                    publishLiveDiagnostics(cid)
+                  } else {
+                    if (netAllowed && curCellSig.isNotBlank()) {
+                      com.example.data.cloud.OfflineStoreAndForwardManager.recordOfflineCellTowerSighting(
+                        context = applicationContext,
+                        childId = cid,
+                        cellSignature = curCellSig
+                      )
+                    }
+                    if (com.example.data.cloud.DirectP2pSocketEngine.childNetworkAllowed()) {
+                      com.example.data.cloud.OfflineStoreAndForwardManager.flushUnsyncedHistoryToParent(applicationContext, cid)
+                    }
+                    publishLiveDiagnostics(cid)
                   }
                 }
+              } else if (isChildNow && com.example.data.cloud.DirectP2pSocketEngine.childNetworkAllowed()) {
+                com.example.data.cloud.OfflineStoreAndForwardManager.flushUnsyncedHistoryToParent(applicationContext, cid)
               }
             }
           } catch (_: Exception) {}
@@ -1104,8 +1149,11 @@ class KidsGuardBackgroundService : Service() {
               val appEntity = dao.getAppsForChildOnce(activeChildId).firstOrNull {
                 it.packageName.trim().lowercase() == activePkgLow
               }
-              val isPkgBlocked = (appEntity?.isBlocked == true) ||
+              val isPkgBlocked = if (appEntity != null) {
+                appEntity.isBlocked
+              } else {
                 com.example.util.BootPrefs.isPackageBlocked(applicationContext, activePkgLow)
+              }
               val bootLimitForPkg = com.example.util.BootPrefs.getAppLimitsMap(applicationContext)[activePkgLow] ?: 0
               val effectiveAppLimit = (appEntity?.dailyLimitMinutes ?: 0).takeIf { it > 0 } ?: bootLimitForPkg
               val isAppLimitExceeded = effectiveAppLimit in 1..(appEntity?.usedMinutesToday ?: 0)
@@ -1633,9 +1681,9 @@ class KidsGuardBackgroundService : Service() {
                         }
                         cloudSync.clearRemoteCommand(activeChildId)
                       }
-                      "PARENT_ONLINE_HEARTBEAT", "REQUEST_GPS_NOW", "REQUEST_OFFLINE_SYNC", "MAP_VIEWING" -> {
+                      "PARENT_ONLINE_HEARTBEAT", "REQUEST_GPS_NOW", "REQUEST_NETWORK_LOC_NOW", "REQUEST_OFFLINE_SYNC", "MAP_VIEWING" -> {
                         com.example.data.cloud.DirectP2pSocketEngine.markParentPresenceActive(activeChildId)
-                        val isImmediateGpsRequest = (cmd == "REQUEST_GPS_NOW" || cmd == "MAP_VIEWING")
+                        val isImmediateLocRequest = (cmd == "REQUEST_GPS_NOW" || cmd == "REQUEST_NETWORK_LOC_NOW" || cmd == "MAP_VIEWING")
                         val freshBatt = readBatteryLevel()
                         dao.updateChildBattery(activeChildId, freshBatt)
                         cloudSync.upsertBatteryLevel(activeChildId, freshBatt)
@@ -1645,18 +1693,34 @@ class KidsGuardBackgroundService : Service() {
                             cloudSync.updateActiveAppOnly(activeChildId, buildStandbyScreenOffLabel(freshBatt))
                           }
                         }
-                        if (isImmediateGpsRequest && com.example.location.LiveLocationTracker.isGpsTrackingAllowed) {
-                          launch(Dispatchers.Main) {
-                            startGpsTracking(requestImmediateFix = true)
+                        if (isImmediateLocRequest) {
+                          val gpsAllowed = com.example.location.LiveLocationTracker.isGpsTrackingAllowed
+                          val netAllowed = com.example.location.LiveLocationTracker.isNetworkLocationAllowed
+                          val freshLoc = when {
+                            gpsAllowed && cmd != "REQUEST_NETWORK_LOC_NOW" -> {
+                              launch(Dispatchers.Main) {
+                                startGpsTracking(requestImmediateFix = true)
+                              }
+                              com.example.location.LiveLocationTracker.awaitHighAccuracyLocation(applicationContext, 10_000L)
+                                ?: (if (netAllowed) com.example.location.LiveLocationTracker.awaitLowPowerNetworkOrCellLocation(applicationContext, 6_000L) else null)
+                                ?: com.example.location.LiveLocationTracker.getBestImmediateLocation(applicationContext)
+                            }
+                            netAllowed -> {
+                              com.example.location.LiveLocationTracker.awaitLowPowerNetworkOrCellLocation(applicationContext, 7_000L)
+                            }
+                            else -> null
                           }
-                          val freshLoc = com.example.location.LiveLocationTracker.awaitHighAccuracyLocation(applicationContext, 10_000L)
-                            ?: com.example.location.LiveLocationTracker.getBestImmediateLocation(applicationContext)
                           if (freshLoc != null) {
                             onNewLocation(freshLoc, forceUpload = true)
                           }
                           publishLiveDiagnostics(activeChildId)
-                        } else if (isImmediateGpsRequest) {
-                          publishLiveDiagnostics(activeChildId)
+                          com.example.data.cloud.FirestoreCloudBridge.publishChildBrokerOrLockUpdateAsync(
+                            context = applicationContext,
+                            childId = activeChildId,
+                            rawPairingCode = com.example.util.BootPrefs.getPairingCode(applicationContext),
+                            source = "LOC_REQ",
+                            force = true
+                          )
                         }
                         com.example.data.cloud.OfflineStoreAndForwardManager.flushUnsyncedHistoryToParent(applicationContext, activeChildId)
                       }
@@ -1665,11 +1729,12 @@ class KidsGuardBackgroundService : Service() {
                           activeChildId,
                           gpsTrackingEnabled = true
                         )
+                        com.example.util.BootPrefs.setGpsTrackingEnabled(applicationContext, true)
                         com.example.location.LiveLocationTracker.setGpsTrackingAllowed(true)
                         dao.setChildGpsTrackingEnabled(activeChildId, true)
                         com.example.util.DeviceControlDebugger.logEvent(
                           "РЕЖИМ_GPS",
-                          "Отслеживание GPS ВКЛЮЧЕНО родителем — включаем системную Location и запрашиваем свежие координаты",
+                          "Отслеживание GPS ВКЛЮЧЕНО родителем — включаем спутники и запрашиваем свежие координаты",
                           "SUCCESS",
                           "CHILD"
                         )
@@ -1682,11 +1747,21 @@ class KidsGuardBackgroundService : Service() {
                           }
                           serviceScope.launch(Dispatchers.IO) {
                             val freshLoc = com.example.location.LiveLocationTracker.awaitHighAccuracyLocation(applicationContext, 10_000L)
+                              ?: (if (com.example.location.LiveLocationTracker.isNetworkLocationAllowed) {
+                                com.example.location.LiveLocationTracker.awaitLowPowerNetworkOrCellLocation(applicationContext, 6_000L)
+                              } else null)
                               ?: com.example.location.LiveLocationTracker.getBestImmediateLocation(applicationContext)
                             if (freshLoc != null) {
                               onNewLocation(freshLoc, forceUpload = true)
                             }
                             publishLiveDiagnostics(activeChildId)
+                            com.example.data.cloud.FirestoreCloudBridge.publishChildBrokerOrLockUpdateAsync(
+                              context = applicationContext,
+                              childId = activeChildId,
+                              rawPairingCode = com.example.util.BootPrefs.getPairingCode(applicationContext),
+                              source = "GPS_ON",
+                              force = true
+                            )
                           }
                         }
                       }
@@ -1695,24 +1770,113 @@ class KidsGuardBackgroundService : Service() {
                           activeChildId,
                           gpsTrackingEnabled = false
                         )
+                        com.example.util.BootPrefs.setGpsTrackingEnabled(applicationContext, false)
                         com.example.location.LiveLocationTracker.setGpsTrackingAllowed(false)
                         dao.setChildGpsTrackingEnabled(activeChildId, false)
+                        val keepNetworkLoc = com.example.location.LiveLocationTracker.isNetworkLocationAllowed
                         com.example.util.DeviceControlDebugger.logEvent(
                           "РЕЖИМ_GPS",
-                          "Отслеживание GPS ВЫКЛЮЧЕНО родителем — останавливаем трекер и выключаем системную Location",
+                          if (keepNetworkLoc) {
+                            "Спутниковый GPS ВЫКЛЮЧЕН родителем — продолжаем лёгкий трекинг по мобильной сети и вышкам"
+                          } else {
+                            "Отслеживание GPS ВЫКЛЮЧЕНО родителем — останавливаем трекер"
+                          },
                           "WARNING",
                           "CHILD"
                         )
                         launch(Dispatchers.Main) {
                           stopGpsTracking()
                         }
-                        com.example.location.SystemLocationController.requestSystemLocationState(
-                          context = applicationContext,
-                          desiredEnabled = false
-                        ) { _, _ ->
+                        if (!keepNetworkLoc) {
+                          com.example.location.SystemLocationController.requestSystemLocationState(
+                            context = applicationContext,
+                            desiredEnabled = false
+                          ) { _, _ ->
+                            serviceScope.launch(Dispatchers.IO) {
+                              publishLiveDiagnostics(activeChildId)
+                              com.example.data.cloud.FirestoreCloudBridge.publishChildBrokerOrLockUpdateAsync(
+                                context = applicationContext,
+                                childId = activeChildId,
+                                rawPairingCode = com.example.util.BootPrefs.getPairingCode(applicationContext),
+                                source = "GPS_OFF",
+                                force = true
+                              )
+                            }
+                          }
+                        } else {
                           serviceScope.launch(Dispatchers.IO) {
                             publishLiveDiagnostics(activeChildId)
+                            com.example.data.cloud.FirestoreCloudBridge.publishChildBrokerOrLockUpdateAsync(
+                              context = applicationContext,
+                              childId = activeChildId,
+                              rawPairingCode = com.example.util.BootPrefs.getPairingCode(applicationContext),
+                              source = "GPS_OFF_NET_ON",
+                              force = true
+                            )
                           }
+                        }
+                      }
+                      "NETWORK_LOC_ON" -> {
+                        com.example.data.cloud.RealtimeCloudRelay.setAuthoritativeParentToggle(
+                          activeChildId,
+                          networkLocationEnabled = true
+                        )
+                        com.example.util.BootPrefs.setNetworkLocationEnabled(applicationContext, true)
+                        com.example.location.LiveLocationTracker.setNetworkLocationAllowed(true)
+                        dao.setChildNetworkLocationEnabled(activeChildId, true)
+                        com.example.util.DeviceControlDebugger.logEvent(
+                          "РЕЖИМ_СЕТЬ_ГЕО",
+                          "Геолокация по мобильной сети и вышкам ВКЛЮЧЕНА родителем — запрашиваем координаты без спутников",
+                          "SUCCESS",
+                          "CHILD"
+                        )
+                        serviceScope.launch(Dispatchers.IO) {
+                          val freshLoc = com.example.location.LiveLocationTracker.awaitLowPowerNetworkOrCellLocation(applicationContext, 7_000L)
+                          if (freshLoc != null) {
+                            onNewLocation(freshLoc, forceUpload = true)
+                          } else {
+                            val cellSig = com.example.location.LiveLocationTracker.readServingCellSignature(applicationContext)
+                            if (cellSig.isNotBlank()) {
+                              com.example.data.cloud.OfflineStoreAndForwardManager.recordOfflineCellTowerSighting(
+                                context = applicationContext,
+                                childId = activeChildId,
+                                cellSignature = cellSig
+                              )
+                            }
+                          }
+                          publishLiveDiagnostics(activeChildId)
+                          com.example.data.cloud.FirestoreCloudBridge.publishChildBrokerOrLockUpdateAsync(
+                            context = applicationContext,
+                            childId = activeChildId,
+                            rawPairingCode = com.example.util.BootPrefs.getPairingCode(applicationContext),
+                            source = "NET_LOC_ON",
+                            force = true
+                          )
+                        }
+                      }
+                      "NETWORK_LOC_OFF" -> {
+                        com.example.data.cloud.RealtimeCloudRelay.setAuthoritativeParentToggle(
+                          activeChildId,
+                          networkLocationEnabled = false
+                        )
+                        com.example.util.BootPrefs.setNetworkLocationEnabled(applicationContext, false)
+                        com.example.location.LiveLocationTracker.setNetworkLocationAllowed(false)
+                        dao.setChildNetworkLocationEnabled(activeChildId, false)
+                        com.example.util.DeviceControlDebugger.logEvent(
+                          "РЕЖИМ_СЕТЬ_ГЕО",
+                          "Геолокация по мобильной сети и вышкам ВЫКЛЮЧЕНА родителем",
+                          "WARNING",
+                          "CHILD"
+                        )
+                        serviceScope.launch(Dispatchers.IO) {
+                          publishLiveDiagnostics(activeChildId)
+                          com.example.data.cloud.FirestoreCloudBridge.publishChildBrokerOrLockUpdateAsync(
+                            context = applicationContext,
+                            childId = activeChildId,
+                            rawPairingCode = com.example.util.BootPrefs.getPairingCode(applicationContext),
+                            source = "NET_LOC_OFF",
+                            force = true
+                          )
                         }
                       }
                       "SET_DNS_FILTER" -> {
@@ -1726,20 +1890,16 @@ class KidsGuardBackgroundService : Service() {
                           if (realApps.isNotEmpty()) {
                             val bootBlockedSet = com.example.util.BootPrefs.getBlockedPackages(applicationContext).map { it.lowercase() }.toSet()
                             val bootLimits = com.example.util.BootPrefs.getAppLimitsMap(applicationContext)
-                            val allDbApps = dao.getAllAppsOnce()
-                            val anyDbBlocked = allDbApps.filter { it.isBlocked }.map { it.packageName.trim().lowercase() }.toSet()
                             val prevApps = dao.getAppsForChildOnce(activeChildId).associateBy { it.packageName.trim().lowercase() }
                             val merged = realApps.map { app ->
                               val key = app.packageName.trim().lowercase()
                               val prev = prevApps[key]
-                              val mustBeBlocked = (prev?.isBlocked == true) || (key in bootBlockedSet) || (key in anyDbBlocked)
-                              if (mustBeBlocked) {
-                                com.example.util.BootPrefs.saveBlockedPackage(applicationContext, app.packageName, true)
-                              }
+                              val mustBeBlocked = if (prev != null) prev.isBlocked else (key in bootBlockedSet)
+                              com.example.util.BootPrefs.saveBlockedPackage(applicationContext, app.packageName, mustBeBlocked)
                               val effectiveLimit = if ((prev?.dailyLimitMinutes ?: 0) > 0) {
                                 prev!!.dailyLimitMinutes
                               } else {
-                                bootLimits[app.packageName] ?: 0
+                                bootLimits[key] ?: 0
                               }
                               if (prev != null) {
                                 app.copy(
@@ -2156,8 +2316,11 @@ class KidsGuardBackgroundService : Service() {
         provider = provider,
         accuracyMeters = accuracyM,
         lastAttemptTimedOut = timedOut,
-        pendingSystemLocationToggle = com.example.location.SystemLocationController.getPendingState(applicationContext)
+        pendingSystemLocationToggle = com.example.location.SystemLocationController.getPendingState(applicationContext),
+        networkEnabledByParent = com.example.location.LiveLocationTracker.isNetworkLocationAllowed
       )
+      com.example.location.LiveLocationTracker.lastGpsDiagCode = diag.code
+      com.example.location.LiveLocationTracker.lastGpsDiagLabel = diag.label
       com.example.data.cloud.RealtimeCloudRelay.publishPowerStats(
         childId = childId,
         appPercent = powerReading?.appPercent ?: -1,

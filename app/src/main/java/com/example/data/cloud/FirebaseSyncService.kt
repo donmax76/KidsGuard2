@@ -253,6 +253,11 @@ class FirebaseSyncService(context: Context) {
     sendRemoteCommand(childId, if (enabled) "GPS_TRACKING_ON" else "GPS_TRACKING_OFF")
   }
 
+  suspend fun updateNetworkLocationEnabled(childId: Long, enabled: Boolean) {
+    safeUpdateChildFields(childId, mapOf("networkLocationEnabled" to enabled))
+    sendRemoteCommand(childId, if (enabled) "NETWORK_LOC_ON" else "NETWORK_LOC_OFF")
+  }
+
   suspend fun updateDailyLimit(childId: Long, limitMinutes: Int) {
     safeUpdateChildFields(childId, mapOf("dailyScreenLimitMinutes" to limitMinutes))
     sendRemoteCommand(childId, "SET_LIMIT", limitMinutes.toString())
@@ -410,7 +415,8 @@ class FirebaseSyncService(context: Context) {
                   longitude = pt.longitude,
                   timestamp = pt.timestamp,
                   title = pt.address.substringBefore(","),
-                  speedKmh = pt.speedKmh
+                  speedKmh = pt.speedKmh,
+                  source = pt.source.ifBlank { "NETWORK" }
                 )
               )
             }

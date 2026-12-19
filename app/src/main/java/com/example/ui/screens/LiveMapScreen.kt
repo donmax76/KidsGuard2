@@ -105,6 +105,7 @@ fun LiveMapScreen(
   onDeleteGeofence: (GeofenceZoneEntity) -> Unit,
   onRefreshLocation: () -> Unit = {},
   onToggleGpsTracking: (Long) -> Unit = {},
+  onToggleNetworkLocation: (Long) -> Unit = {},
   onEnableMobileData: (Long) -> Unit = {},
   modifier: Modifier = Modifier
 ) {
@@ -121,15 +122,31 @@ fun LiveMapScreen(
   val context = LocalContext.current
   val cloudSync = remember { CloudSyncManager(context) }
 
-  val latestCloudPoint = cloudHistory24h.lastOrNull()
+  val latestCloudPoint = cloudHistory24h.maxByOrNull { it.timestamp }
+  val hasValidChildLoc = child != null &&
+    !(child.lastLocationLat == 0.0 && child.lastLocationLng == 0.0) &&
+    !LiveLocationTracker.isEmulatorSyntheticUsLocation(child.lastLocationLat, child.lastLocationLng)
+  val hasValidCloudLoc = latestCloudPoint != null &&
+    !(latestCloudPoint.latitude == 0.0 && latestCloudPoint.longitude == 0.0) &&
+    !LiveLocationTracker.isEmulatorSyntheticUsLocation(latestCloudPoint.latitude, latestCloudPoint.longitude)
+
+  // Pro 17: Всегда выбираем САМУЮ СВЕЖУЮ точку между Room и облачной историей Firebase!
+  // Возвращение ребёнка домой мгновенно двигает маркер на новую позицию.
+  val preferCloudNewest = hasValidCloudLoc && (
+    !hasValidChildLoc ||
+      (latestCloudPoint!!.timestamp > (child?.lastLocationTime ?: 0L))
+    )
+
   val rawLat = when {
-    child != null && !LiveLocationTracker.isEmulatorSyntheticUsLocation(child.lastLocationLat, child.lastLocationLng) -> child.lastLocationLat
-    latestCloudPoint != null && !LiveLocationTracker.isEmulatorSyntheticUsLocation(latestCloudPoint.latitude, latestCloudPoint.longitude) -> latestCloudPoint.latitude
+    preferCloudNewest -> latestCloudPoint!!.latitude
+    hasValidChildLoc -> child!!.lastLocationLat
+    hasValidCloudLoc -> latestCloudPoint!!.latitude
     else -> 0.0
   }
   val rawLng = when {
-    child != null && !LiveLocationTracker.isEmulatorSyntheticUsLocation(child.lastLocationLat, child.lastLocationLng) -> child.lastLocationLng
-    latestCloudPoint != null && !LiveLocationTracker.isEmulatorSyntheticUsLocation(latestCloudPoint.latitude, latestCloudPoint.longitude) -> latestCloudPoint.longitude
+    preferCloudNewest -> latestCloudPoint!!.longitude
+    hasValidChildLoc -> child!!.lastLocationLng
+    hasValidCloudLoc -> latestCloudPoint!!.longitude
     else -> 0.0
   }
   val effectiveLat = rawLat
@@ -139,7 +156,7 @@ fun LiveMapScreen(
     mutableStateOf<String?>(null)
   }
 
-  // Observe 24-hour GPS route history from P2P in real-time
+  // Observe 24-hour GPS/Network route history from Room + Firebase in real-time
   LaunchedEffect(child?.id) {
     val cId = child?.id ?: run {
       cloudHistory24h = emptyList()
@@ -153,7 +170,7 @@ fun LiveMapScreen(
   val powerStatsMap by ChildPowerStats.byChild.collectAsState()
   val childDiag = child?.id?.let { powerStatsMap[it] }
 
-  // Request immediate GPS update + cloud 24h route history from Firebase + live diagnostics when Map opens
+  // Request immediate location update + cloud 24h route history from Firebase + live diagnostics when Map opens
   LaunchedEffect(child?.id, effectiveLat, effectiveLng) {
     onRefreshLocation()
     child?.let { c ->
@@ -167,8 +184,8 @@ fun LiveMapScreen(
       try { cloudSync.sendRemoteCommand(c.id, "REQUEST_POWER_STATS", "1") } catch (_: Exception) {}
     }
     if (effectiveLat != 0.0 && effectiveLng != 0.0) {
-      val existingAddr = child?.lastLocationAddress.orEmpty()
-      if (LiveLocationTracker.isStaleOrDemoAddress(existingAddr) || existingAddr.startsWith("Точные координаты")) {
+      val existingAddr = if (preferCloudNewest) latestCloudPoint?.title.orEmpty() else child?.lastLocationAddress.orEmpty()
+      if (LiveLocationTracker.isStaleOrDemoAddress(existingAddr) || existingAddr.startsWith("Точные координаты") || existingAddr.startsWith("Точка маршрута")) {
         withContext(Dispatchers.IO) {
           val geocoded = LiveLocationTracker.reverseGeocodeExact(context, effectiveLat, effectiveLng)
           if (geocoded.isNotBlank()) {
@@ -180,20 +197,22 @@ fun LiveMapScreen(
   }
 
   val rawAddr = when {
-    child != null && child.lastLocationAddress.isNotBlank() && !LiveLocationTracker.isStaleOrDemoAddress(child.lastLocationAddress) -> child.lastLocationAddress
+    preferCloudNewest && !latestCloudPoint?.title.isNullOrBlank() -> latestCloudPoint!!.title
+    hasValidChildLoc && child!!.lastLocationAddress.isNotBlank() && !LiveLocationTracker.isStaleOrDemoAddress(child.lastLocationAddress) -> child.lastLocationAddress
     latestCloudPoint != null && latestCloudPoint.title.isNotBlank() -> latestCloudPoint.title
     else -> ""
   }
   val effectiveAddress = when {
     !resolvedStreetAddress.isNullOrBlank() -> resolvedStreetAddress!!
     effectiveLat != 0.0 && rawAddr.isNotBlank() && !LiveLocationTracker.isStaleOrDemoAddress(rawAddr) -> rawAddr
-    effectiveLat != 0.0 -> "Точные координаты GPS: %.5f, %.5f".format(effectiveLat, effectiveLng)
-    else -> "Ожидание точного GPS-сигнала с телефона ребёнка..."
+    effectiveLat != 0.0 -> "Координаты: %.5f, %.5f".format(effectiveLat, effectiveLng)
+    else -> "Ожидание сигнала геолокации с телефона ребёнка..."
   }
   val batteryPercent = if (child != null && child.batteryLevel in 1..100) child.batteryLevel else -1
   val effectiveLastTimestamp = when {
-    child != null && child.lastLocationTime > 0 && !LiveLocationTracker.isEmulatorSyntheticUsLocation(child.lastLocationLat, child.lastLocationLng) -> child.lastLocationTime
-    latestCloudPoint != null && latestCloudPoint.timestamp > 0 -> latestCloudPoint.timestamp
+    preferCloudNewest && (latestCloudPoint?.timestamp ?: 0L) > 0L -> latestCloudPoint!!.timestamp
+    hasValidChildLoc && child!!.lastLocationTime > 0L -> child.lastLocationTime
+    hasValidCloudLoc && latestCloudPoint!!.timestamp > 0L -> latestCloudPoint.timestamp
     else -> 0L
   }
   val lastUpdatedTime = if (effectiveLastTimestamp > 0 && effectiveLat != 0.0) {
@@ -332,34 +351,6 @@ fun LiveMapScreen(
               verticalAlignment = Alignment.CenterVertically,
               horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-              // Toggle GPS Satellite Tracking ON/OFF (Battery Saving)
-              val gpsEnabled = child.gpsTrackingEnabled
-              Box(
-                modifier = Modifier
-                  .clip(RoundedCornerShape(8.dp))
-                  .background(if (gpsEnabled) EmeraldShield.copy(alpha = 0.2f) else AmberWarning.copy(alpha = 0.2f))
-                  .border(1.dp, if (gpsEnabled) EmeraldShield else AmberWarning, RoundedCornerShape(8.dp))
-                  .clickable { onToggleGpsTracking(child.id) }
-                  .padding(horizontal = 7.dp, vertical = 3.dp)
-                  .testTag("map_toggle_gps_tracking_chip")
-              ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                  Icon(
-                    imageVector = if (gpsEnabled) Icons.Default.LocationOn else Icons.Default.LocationOff,
-                    contentDescription = "Вкл/Выкл GPS",
-                    tint = if (gpsEnabled) EmeraldShieldLight else AmberWarning,
-                    modifier = Modifier.size(12.dp)
-                  )
-                  Text(
-                    text = if (gpsEnabled) "GPS ВКЛ" else "GPS ВЫКЛ",
-                    color = if (gpsEnabled) EmeraldShieldLight else AmberWarning,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1
-                  )
-                }
-              }
-
               // Toggle 24h Route Trail on Map
               Box(
                 modifier = Modifier
@@ -415,8 +406,68 @@ fun LiveMapScreen(
                 },
                 modifier = Modifier.size(28.dp)
               ) {
-                Icon(Icons.Default.Refresh, contentDescription = "Обновить GPS", tint = CyanLight, modifier = Modifier.size(18.dp))
+                Icon(Icons.Default.Refresh, contentDescription = "Обновить координаты", tint = CyanLight, modifier = Modifier.size(18.dp))
               }
+            }
+          }
+
+          // Pro 17: Две независимые кнопки режимов геолокации прямо на экране карты!
+          Spacer(modifier = Modifier.height(6.dp))
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+          ) {
+            val gpsEnabled = child.gpsTrackingEnabled
+            val netLocEnabled = child.networkLocationEnabled
+            Box(
+              modifier = Modifier
+                .weight(1f)
+                .clip(RoundedCornerShape(9.dp))
+                .background(if (gpsEnabled) EmeraldShield.copy(alpha = 0.22f) else AmberWarning.copy(alpha = 0.14f))
+                .border(1.dp, if (gpsEnabled) EmeraldShield else AmberWarning.copy(alpha = 0.65f), RoundedCornerShape(9.dp))
+                .clickable { onToggleGpsTracking(child.id) }
+                .padding(horizontal = 8.dp, vertical = 5.dp)
+                .testTag("map_toggle_gps_tracking_chip"),
+              contentAlignment = Alignment.Center
+            ) {
+              Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Icon(
+                  imageVector = if (gpsEnabled) Icons.Default.LocationOn else Icons.Default.LocationOff,
+                  contentDescription = "Вкл/Выкл GPS (спутники)",
+                  tint = if (gpsEnabled) EmeraldShieldLight else AmberWarning,
+                  modifier = Modifier.size(13.dp)
+                )
+                Text(
+                  text = if (gpsEnabled) "🛰️ GPS ВКЛ" else "🛰️ GPS ВЫКЛ",
+                  color = if (gpsEnabled) EmeraldShieldLight else AmberWarning,
+                  fontSize = 11.sp,
+                  fontWeight = FontWeight.Bold,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis
+                )
+              }
+            }
+
+            Box(
+              modifier = Modifier
+                .weight(1f)
+                .clip(RoundedCornerShape(9.dp))
+                .background(if (netLocEnabled) CyanContainer else Slate800)
+                .border(1.dp, if (netLocEnabled) CyanLight else Slate400.copy(alpha = 0.45f), RoundedCornerShape(9.dp))
+                .clickable { onToggleNetworkLocation(child.id) }
+                .padding(horizontal = 8.dp, vertical = 5.dp)
+                .testTag("map_toggle_network_location_chip"),
+              contentAlignment = Alignment.Center
+            ) {
+              Text(
+                text = if (netLocEnabled) "📶 Сеть/Вышки ВКЛ" else "📶 Сеть/Вышки ВЫКЛ",
+                color = if (netLocEnabled) CyanLight else Slate400,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+              )
             }
           }
 
@@ -467,17 +518,34 @@ fun LiveMapScreen(
             }
           }
 
-          // Живая строка диагностики GPS и текущего CPU% за последнюю минуту на телефоне ребёнка
+          // Живая строка диагностики GPS/Сети и текущего CPU% за последнюю минуту на телефоне ребёнка
           Spacer(modifier = Modifier.height(6.dp))
-          val diagCode = childDiag?.gpsStatusCode.orEmpty()
+          val rawDiagCode = childDiag?.gpsStatusCode.orEmpty()
+          val rawDiagLabel = childDiag?.gpsStatusLabel.orEmpty()
+          val anyGeoEnabledNow = child.gpsTrackingEnabled || child.networkLocationEnabled
+          // Pro 17: Никогда не показываем устаревший кэш «GPS выключен родителем», если родитель уже включил GPS или Сеть!
+          val isStaleDisabledDiag = anyGeoEnabledNow && (
+            rawDiagCode == "GPS_DISABLED_BY_PARENT" ||
+              rawDiagLabel.contains("выключен родителем", ignoreCase = true) ||
+              rawDiagLabel.contains("выключена родителем", ignoreCase = true)
+            )
+          val diagCode = if (isStaleDisabledDiag) "WAITING_FIX" else rawDiagCode
           val diagAccent = when (diagCode) {
             "OK" -> EmeraldShieldLight
             "SYSTEM_LOCATION_OFF", "NO_PERMISSION", "NO_BG_PERMISSION", "FIX_TIMEOUT" -> RoseLock
             "BATTERY_RESTRICTED", "GPS_DISABLED_BY_PARENT", "WIFI_ONLY_WAITING" -> AmberWarning
             else -> CyanLight
           }
-          val diagText = childDiag?.gpsStatusLabel?.takeIf { it.isNotBlank() }
-            ?: if (!child.gpsTrackingEnabled) "GPS выключен родителем" else "Запрос живой диагностики GPS ребёнка..."
+          val diagText = if (!isStaleDisabledDiag && rawDiagLabel.isNotBlank()) {
+            rawDiagLabel
+          } else {
+            when {
+              child.gpsTrackingEnabled && child.networkLocationEnabled -> "Режим GPS + Сеть активен — обновление координат..."
+              child.gpsTrackingEnabled -> "GPS (спутники) включён — поиск сигнала..."
+              child.networkLocationEnabled -> "Режим «По сети и вышкам» активен (работает без GPS)"
+              else -> "Геолокация выключена родителем (GPS и Сеть)"
+            }
+          }
           val cpuPct = childDiag?.cpuPercent1m ?: -1f
           val cpuColor = when {
             cpuPct < 0f -> Slate400

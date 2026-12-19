@@ -63,6 +63,9 @@ class LiveLocationTracker(
     @Volatile
     var isGpsTrackingAllowed: Boolean = false
 
+    @Volatile
+    var isNetworkLocationAllowed: Boolean = true
+
     private val activeInstances = java.util.Collections.synchronizedSet(java.util.LinkedHashSet<LiveLocationTracker>())
 
     /**
@@ -81,6 +84,11 @@ class LiveLocationTracker(
           tracker.stopLocationUpdates()
         }
       }
+    }
+
+    @JvmName("applyNetworkLocationAllowed")
+    fun setNetworkLocationAllowed(allowed: Boolean) {
+      isNetworkLocationAllowed = allowed
     }
 
     @Volatile
@@ -153,13 +161,19 @@ class LiveLocationTracker(
     @Volatile
     var lastFixAttemptError: String = ""
 
+    @Volatile
+    var lastGpsDiagCode: String = ""
+
+    @Volatile
+    var lastGpsDiagLabel: String = ""
+
     data class GpsDiagClassification(
       val code: String,
       val label: String
     )
 
     /**
-     * Классифицирует живое состояние GPS на телефоне ребёнка для диагностической строки родителя.
+     * Классифицирует живое состояние GPS и геолокации по мобильной сети/вышкам на телефоне ребёнка.
      */
     fun classifyGpsDiagStatus(
       gpsEnabledByParent: Boolean,
@@ -172,49 +186,79 @@ class LiveLocationTracker(
       provider: String,
       accuracyMeters: Int,
       lastAttemptTimedOut: Boolean,
-      pendingSystemLocationToggle: Boolean? = null
+      pendingSystemLocationToggle: Boolean? = null,
+      networkEnabledByParent: Boolean = isNetworkLocationAllowed
     ): GpsDiagClassification {
-      if (!gpsEnabledByParent) {
-        return GpsDiagClassification("GPS_DISABLED_BY_PARENT", "GPS выключен родителем")
+      if (!gpsEnabledByParent && !networkEnabledByParent) {
+        return GpsDiagClassification("GPS_DISABLED_BY_PARENT", "Геолокация выключена родителем (GPS и Сеть)")
       }
       if (!hasFineOrCoarsePermission) {
         return GpsDiagClassification("NO_PERMISSION", "Нет разрешения геолокации у ребёнка")
       }
+      val modePrefix = when {
+        gpsEnabledByParent && networkEnabledByParent -> "GPS + Сеть OK"
+        gpsEnabledByParent -> "GPS OK"
+        else -> "Сеть/Вышки OK"
+      }
+      val provLabel = when (provider.lowercase()) {
+        "gps" -> "Спутники GPS"
+        "cell" -> "Сотовая вышка"
+        "network" -> "Мобильная сеть / Wi-Fi"
+        "fused" -> if (gpsEnabledByParent) "GPS / Мобильная сеть" else "Мобильная сеть / Wi-Fi"
+        "passive" -> "Мобильная сеть (кэш)"
+        else -> if (provider.isNotBlank()) provider else if (gpsEnabledByParent) "GPS" else "Сеть/Вышки"
+      }
+      val accText = if (accuracyMeters > 0) "±${accuracyMeters}м" else ""
+
+      // Если спутники GPS выключены, но включён режим «По сети и вышкам» — показываем честный сетевой статус!
+      if (!gpsEnabledByParent && networkEnabledByParent) {
+        if (!isNetworkAllowed) {
+          return GpsDiagClassification("WIFI_ONLY_WAITING", "Сеть/Вышки: запись в офлайн-буфер (ждёт Wi-Fi)")
+        }
+        if (lastFixAgeSec in 0..900) {
+          val ageText = if (lastFixAgeSec < 60) "${lastFixAgeSec}с назад" else "${lastFixAgeSec / 60}м назад"
+          return GpsDiagClassification(
+            code = "OK",
+            label = listOf(modePrefix, provLabel, accText, ageText).filter { it.isNotBlank() }.joinToString(" • ")
+          )
+        }
+        return if (!isSystemLocationEnabled) {
+          GpsDiagClassification("OK", "Режим «По сети/вышкам» активен (сотовые вышки оператора)")
+        } else {
+          GpsDiagClassification("OK", "Режим «По сети/вышкам» активен • сбор каждые 5 мин")
+        }
+      }
+
       if (!isSystemLocationEnabled) {
         if (pendingSystemLocationToggle == true) {
           return GpsDiagClassification("PENDING_UNLOCK_LOCATION", "Location ВЫКЛ • авто-включение при разблокировке")
         }
-        return GpsDiagClassification("SYSTEM_LOCATION_OFF", "Геолокация выключена в шторке ребёнка")
+        return GpsDiagClassification(
+          "SYSTEM_LOCATION_OFF",
+          if (networkEnabledByParent) "GPS-спутники выкл в шторке • резерв по вышкам" else "Геолокация выключена в шторке ребёнка"
+        )
       }
       if (!isNetworkAllowed) {
-        return GpsDiagClassification("WIFI_ONLY_WAITING", "Только Wi-Fi: ждёт Wi-Fi для отправки")
+        return GpsDiagClassification("WIFI_ONLY_WAITING", "Только Wi-Fi: запись маршрута локально до Wi-Fi")
       }
       if (!hasBackgroundPermission) {
         return GpsDiagClassification("NO_BG_PERMISSION", "Нужно разрешение GPS «Разрешить всегда»")
       }
-      val provLabel = when (provider.lowercase()) {
-        "gps" -> "Спутники GPS"
-        "network" -> "Мобильная сеть / Wi-Fi"
-        "fused" -> "GPS / Мобильная сеть"
-        "passive" -> "Мобильная сеть (кэш)"
-        else -> if (provider.isNotBlank()) provider else "GPS"
-      }
-      val accText = if (accuracyMeters > 0) "±${accuracyMeters}м" else ""
-      if (lastFixAgeSec in 0..300) {
+      if (lastFixAgeSec in 0..600) {
         val batteryWarn = if (!isBatteryUnrestricted) " • Xiaomi фон ограничен" else ""
         val ageText = if (lastFixAgeSec < 60) "${lastFixAgeSec}с назад" else "${lastFixAgeSec / 60}м назад"
         return GpsDiagClassification(
           code = if (!isBatteryUnrestricted) "BATTERY_RESTRICTED" else "OK",
-          label = listOf("GPS OK", provLabel, accText, ageText).filter { it.isNotBlank() }.joinToString(" • ") + batteryWarn
+          label = listOf(modePrefix, provLabel, accText, ageText).filter { it.isNotBlank() }.joinToString(" • ") + batteryWarn
         )
       }
       if (!isBatteryUnrestricted) {
         return GpsDiagClassification("BATTERY_RESTRICTED", "Xiaomi режет фон — выберите «Нет ограничений»")
       }
       if (lastAttemptTimedOut) {
-        return GpsDiagClassification("FIX_TIMEOUT", "Таймаут GPS (слабый сигнал в помещении)")
+        return GpsDiagClassification("FIX_TIMEOUT", if (networkEnabledByParent) "Слабый GPS в помещении • переход на сеть/вышки" else "Таймаут GPS (слабый сигнал в помещении)")
       }
-      return GpsDiagClassification("WAITING_FIX", "Ожидание свежей точки GPS...")
+      return GpsDiagClassification("WAITING_FIX", "Ожидание свежей точки GPS/сети...")
     }
 
     /**
@@ -624,7 +668,7 @@ class LiveLocationTracker(
         if (best.provider.isNullOrBlank()) best.provider = "network"
         return best
       }
-      // Последний резерв — свежий сетевой/пассивный кэш ОС (не старше 15 мин)
+      // Резерв 1 — свежий сетевой/пассивный кэш ОС (не старше 15 мин)
       val lm = appCtx.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
       val passiveCandidates = listOf(LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER).mapNotNull { prov ->
         try { lm?.getLastKnownLocation(prov) } catch (_: Exception) { null }
@@ -633,7 +677,62 @@ class LiveLocationTracker(
           loc.latitude != 0.0 && loc.longitude != 0.0 &&
           (System.currentTimeMillis() - loc.time) in 0L..(15L * 60_000L)
       }
-      return selectFreshestCandidateLocation(passiveCandidates)
+      selectFreshestCandidateLocation(passiveCandidates)?.let { return it }
+
+      // Резерв 2 — прямое определение координат по текущей сотовой вышке мобильного оператора (MCC/MNC/LAC/CID),
+      // работает ДАЖЕ если спутники GPS и системная геолокация отключены!
+      if (com.example.data.cloud.DirectP2pSocketEngine.isChildNetworkAllowedNow()) {
+        val cellSig = readServingCellSignature(appCtx)
+        if (cellSig.isNotBlank()) {
+          resolveCellSignatureToLocationOnline(cellSig)?.let { return it }
+        }
+      }
+      return null
+    }
+
+    /**
+     * Pro 17: Преобразует сохранённый идентификатор сотовой вышки (`LTE:mcc-mnc-tac-ci` / `GSM:...` / `WCDMA:...`)
+     * в реальные координаты (lat/lng) при наличии интернета (Wi-Fi или мобильной сети).
+     * Используется как для живого фолбэка без GPS, так и для расшифровки оффлайн-вышек при возврате сети.
+     */
+    fun resolveCellSignatureToLocationOnline(cellSignature: String): Location? {
+      val trimmed = cellSignature.trim()
+      if (trimmed.isBlank() || !trimmed.contains(":")) return null
+      val body = trimmed.substringAfter(":")
+      val parts = body.split("-")
+      if (parts.size < 4) return null
+      val mcc = parts[0].toIntOrNull()?.takeIf { it in 100..999 } ?: return null
+      val mnc = parts[1].toIntOrNull()?.takeIf { it in 0..999 } ?: return null
+      val lac = parts[2].toIntOrNull()?.takeIf { it > 0 && it != Int.MAX_VALUE } ?: return null
+      val cid = parts[3].toLongOrNull()?.takeIf { it > 0L && it != Long.MAX_VALUE && it != Int.MAX_VALUE.toLong() } ?: return null
+      return try {
+        val url = "https://api.mylnikov.org/geolocation/cell?v=1.1&data=open&mcc=$mcc&mnc=$mnc&lac=$lac&cellid=$cid"
+        val req = Request.Builder()
+          .url(url)
+          .header("User-Agent", "KidsGuardAndroid/3.3.37")
+          .build()
+        geocodeHttpClient.newCall(req).execute().use { resp ->
+          if (!resp.isSuccessful) return null
+          val raw = resp.body?.string().orEmpty()
+          if (raw.isBlank()) return null
+          val root = JSONObject(raw)
+          if (root.optInt("result", 0) != 200) return null
+          val dataObj = root.optJSONObject("data") ?: return null
+          val lat = dataObj.optDouble("lat", 0.0)
+          val lng = dataObj.optDouble("lon", 0.0)
+          val range = dataObj.optDouble("range", 450.0).toFloat().coerceIn(50f, 5000f)
+          if (lat == 0.0 && lng == 0.0) return null
+          if (isEmulatorSyntheticUsLocation(lat, lng)) return null
+          Location("cell").apply {
+            latitude = lat
+            longitude = lng
+            accuracy = range
+            time = System.currentTimeMillis()
+          }
+        }
+      } catch (_: Exception) {
+        null
+      }
     }
 
     /**

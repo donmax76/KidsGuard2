@@ -43,7 +43,10 @@ service cloud.firestore {
           'lastSeenClientMs', 'lastSeenServerAt',
           'batteryOptIgnored', 'powerSaveMode', 'backgroundRestricted',
           'a11yEnabled', 'isXiaomi', 'lastExitReasonCode',
-          'lastExitReasonText', 'lastExitAtMs', 'pulseSource'
+          'lastExitReasonText', 'lastExitAtMs', 'pulseSource',
+          'gpsTrackingEnabled', 'networkLocationEnabled', 'geoConfigUpdatedAtMs',
+          'gpsDiagCode', 'gpsDiagLabel',
+          'lastLat', 'lastLng', 'lastAddress', 'lastLocationAtMs', 'lastLocationSource'
         ])
         && data.pairingCode == pairingCode
         && data.childId is int && data.childId >= 0
@@ -73,7 +76,17 @@ service cloud.firestore {
         && (!('lastExitReasonCode' in data) || data.lastExitReasonCode is int)
         && (!('lastExitReasonText' in data) || (data.lastExitReasonText is string && data.lastExitReasonText.size() <= 240))
         && (!('lastExitAtMs' in data) || (data.lastExitAtMs is int && data.lastExitAtMs >= 0))
-        && (!('pulseSource' in data) || (data.pulseSource is string && data.pulseSource.size() <= 48));
+        && (!('pulseSource' in data) || (data.pulseSource is string && data.pulseSource.size() <= 48))
+        && (!('gpsTrackingEnabled' in data) || data.gpsTrackingEnabled is bool)
+        && (!('networkLocationEnabled' in data) || data.networkLocationEnabled is bool)
+        && (!('geoConfigUpdatedAtMs' in data) || (data.geoConfigUpdatedAtMs is int && data.geoConfigUpdatedAtMs >= 0))
+        && (!('gpsDiagCode' in data) || (data.gpsDiagCode is string && data.gpsDiagCode.size() <= 48))
+        && (!('gpsDiagLabel' in data) || (data.gpsDiagLabel is string && data.gpsDiagLabel.size() <= 160))
+        && (!('lastLat' in data) || (data.lastLat is number && data.lastLat >= -90.0 && data.lastLat <= 90.0))
+        && (!('lastLng' in data) || (data.lastLng is number && data.lastLng >= -180.0 && data.lastLng <= 180.0))
+        && (!('lastAddress' in data) || (data.lastAddress is string && data.lastAddress.size() <= 200))
+        && (!('lastLocationAtMs' in data) || (data.lastLocationAtMs is int && data.lastLocationAtMs >= 0))
+        && (!('lastLocationSource' in data) || (data.lastLocationSource is string && data.lastLocationSource.size() <= 16 && data.lastLocationSource in ['GPS', 'NETWORK', 'CELL', 'PASSIVE', 'FUSED']));
     }
 
     function isValidDeviceCommand(data, pairingCode) {
@@ -164,6 +177,12 @@ service cloud.firestore {
             incoming().lastSeenServerAt == existing().lastSeenServerAt
             && incoming().lastSeenClientMs == existing().lastSeenClientMs
             && incoming().diff(existing()).affectedKeys().hasOnly(['isDeviceLocked', 'lockUpdatedAtMs', 'lockUpdatedByRole'])
+          ) ||
+          // Action 3: Multi-parent GPS / Network location toggle sync without faking child's online timestamp
+          (
+            incoming().lastSeenServerAt == existing().lastSeenServerAt
+            && incoming().lastSeenClientMs == existing().lastSeenClientMs
+            && incoming().diff(existing()).affectedKeys().hasOnly(['gpsTrackingEnabled', 'networkLocationEnabled', 'geoConfigUpdatedAtMs'])
           )
         );
       allow delete: if false;

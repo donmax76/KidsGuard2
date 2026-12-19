@@ -17,6 +17,9 @@ object BootPrefs {
   private const val KEY_FAMILY_ID = "familyId"
   private const val KEY_MASTER_PIN = "masterPin"
   private const val KEY_PAIRING_CODE = "pairingCode"
+  private const val KEY_GPS_TRACKING_ENABLED = "gpsTrackingEnabled"
+  private const val KEY_NETWORK_LOCATION_ENABLED = "networkLocationEnabled"
+  private const val KEY_GEO_CONFIG_UPDATED_AT = "geoConfigUpdatedAtMs"
 
   data class BootConfig(
     val role: String = "",
@@ -306,6 +309,53 @@ object BootPrefs {
       clean
     } catch (_: Exception) {
       "SYSTEM"
+    }
+  }
+
+  fun setGpsTrackingEnabled(context: Context?, enabled: Boolean, updatedAtMs: Long = System.currentTimeMillis()) {
+    if (context == null) return
+    try {
+      prefs(context).edit()
+        .putBoolean(KEY_GPS_TRACKING_ENABLED, enabled)
+        .putLong(KEY_GEO_CONFIG_UPDATED_AT, updatedAtMs)
+        .commit()
+    } catch (_: Exception) {}
+  }
+
+  fun isGpsTrackingEnabled(context: Context?): Boolean {
+    if (context == null) return false
+    return try {
+      prefs(context).getBoolean(KEY_GPS_TRACKING_ENABLED, false)
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  fun setNetworkLocationEnabled(context: Context?, enabled: Boolean, updatedAtMs: Long = System.currentTimeMillis()) {
+    if (context == null) return
+    try {
+      prefs(context).edit()
+        .putBoolean(KEY_NETWORK_LOCATION_ENABLED, enabled)
+        .putLong(KEY_GEO_CONFIG_UPDATED_AT, updatedAtMs)
+        .commit()
+    } catch (_: Exception) {}
+  }
+
+  fun isNetworkLocationEnabled(context: Context?): Boolean {
+    if (context == null) return true
+    return try {
+      prefs(context).getBoolean(KEY_NETWORK_LOCATION_ENABLED, true)
+    } catch (_: Exception) {
+      true
+    }
+  }
+
+  fun getGeoConfigUpdatedAtMs(context: Context?): Long {
+    if (context == null) return 0L
+    return try {
+      prefs(context).getLong(KEY_GEO_CONFIG_UPDATED_AT, 0L)
+    } catch (_: Exception) {
+      0L
     }
   }
 

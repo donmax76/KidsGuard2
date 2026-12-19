@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -128,6 +129,7 @@ fun ParentDashboardScreen(
   onTriggerSilentUpdate: (Long) -> Unit = {},
   onToggleMobileData: (Long) -> Unit = {},
   onToggleGpsTracking: (Long) -> Unit = {},
+  onToggleNetworkLocation: (Long) -> Unit = {},
   networkState: NetworkState = NetworkState(),
   trafficEstimates: List<TrafficConsumptionEstimate> = emptyList(),
   isRemoteUpdating: Boolean = false,
@@ -1460,80 +1462,118 @@ fun ParentDashboardScreen(
       }
     }
 
-    // GPS NAVIGATION & SATELLITE TRACKING TOGGLE (ВКЛ/ВЫКЛ GPS ДЛЯ ЭКОНОМИИ БАТАРЕИ)
+    // DUAL GEOLOCATION CONTROL: GPS (SATELLITES) + MOBILE NETWORK & CELL TOWERS (WORKS WITHOUT GPS)
     item {
       val gpsEnabled = currentChild?.gpsTrackingEnabled == true
+      val netLocEnabled = currentChild?.networkLocationEnabled ?: true
+      val anyGeoEnabled = gpsEnabled || netLocEnabled
       Card(
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = Slate900),
         border = androidx.compose.foundation.BorderStroke(
           1.5.dp,
-          if (gpsEnabled) EmeraldShield.copy(alpha = 0.55f) else AmberWarning.copy(alpha = 0.65f)
+          when {
+            gpsEnabled && netLocEnabled -> EmeraldShield.copy(alpha = 0.65f)
+            netLocEnabled -> CyanLight.copy(alpha = 0.6f)
+            gpsEnabled -> EmeraldShield.copy(alpha = 0.55f)
+            else -> AmberWarning.copy(alpha = 0.65f)
+          }
         ),
         modifier = Modifier
           .fillMaxWidth()
-          .height(232.dp)
           .testTag("gps_tracking_battery_card")
       ) {
         Column(
           modifier = Modifier
-            .fillMaxSize()
-            .padding(18.dp),
-          verticalArrangement = Arrangement.SpaceBetween
+            .fillMaxWidth()
+            .padding(16.dp),
+          verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+          ) {
+            Box(
+              modifier = Modifier
+                .size(40.dp)
+                .clip(CircleShape)
+                .background(if (anyGeoEnabled) EmeraldContainer else AmberWarning.copy(alpha = 0.2f)),
+              contentAlignment = Alignment.Center
+            ) {
+              Icon(
+                imageVector = Icons.Default.LocationOn,
+                contentDescription = null,
+                tint = if (anyGeoEnabled) EmeraldShieldLight else AmberWarning,
+                modifier = Modifier.size(22.dp)
+              )
+            }
+            Column(modifier = Modifier.weight(1f)) {
+              Text(
+                text = "Геолокация ребёнка (GPS и Сеть)",
+                color = Color.White,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.ExtraBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+              )
+              Text(
+                text = when {
+                  gpsEnabled && netLocEnabled -> "🟢 GPS + Мобильная сеть / Вышки (авто-переход)"
+                  gpsEnabled -> "🛰️ Только спутники GPS"
+                  netLocEnabled -> "📶 По мобильной сети и вышкам (без GPS)"
+                  else -> "🌙 Оба режима выключены родителем"
+                },
+                color = when {
+                  gpsEnabled -> EmeraldShieldLight
+                  netLocEnabled -> CyanLight
+                  else -> AmberWarning
+                },
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+              )
+            }
+          }
+
+          // Кнопка 1: GPS (спутники) — независимый тумблер
           Row(
             modifier = Modifier
               .fillMaxWidth()
-              .height(46.dp),
+              .clip(RoundedCornerShape(14.dp))
+              .background(if (gpsEnabled) Color(0xFF0D2722) else Color(0xFF151E30))
+              .border(
+                1.dp,
+                if (gpsEnabled) EmeraldShield.copy(alpha = 0.65f) else Slate800,
+                RoundedCornerShape(14.dp)
+              )
+              .clickable { onToggleGpsTracking(currentChild?.id ?: 0L) }
+              .padding(horizontal = 12.dp, vertical = 8.dp)
+              .testTag("enable_gps_tracking_button"),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
           ) {
-            Row(
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(10.dp),
-              modifier = Modifier.weight(1f)
-            ) {
-              Box(
-                modifier = Modifier
-                  .size(44.dp)
-                  .clip(CircleShape)
-                  .background(if (gpsEnabled) EmeraldContainer else AmberWarning.copy(alpha = 0.2f)),
-                contentAlignment = Alignment.Center
-              ) {
-                Icon(
-                  imageVector = Icons.Default.LocationOn,
-                  contentDescription = null,
-                  tint = if (gpsEnabled) EmeraldShieldLight else AmberWarning,
-                  modifier = Modifier.size(24.dp)
-                )
-              }
-              Column(modifier = Modifier.weight(1f)) {
-                Text(
-                  text = "GPS-навигация и трекинг",
-                  color = Color.White,
-                  fontSize = 15.sp,
-                  fontWeight = FontWeight.ExtraBold,
-                  maxLines = 1,
-                  overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                  text = if (gpsEnabled) "🟢 Включено (Умный эко-опрос)" else "🌙 Выключено (Спутники в спящем режиме)",
-                  color = if (gpsEnabled) EmeraldShieldLight else AmberWarning,
-                  fontSize = 11.sp,
-                  fontWeight = FontWeight.SemiBold,
-                  maxLines = 1,
-                  overflow = TextOverflow.Ellipsis
-                )
-              }
+            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+              Text(
+                text = "🛰️ GPS (спутники)",
+                color = if (gpsEnabled) EmeraldShieldLight else Color.White,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+              )
+              Text(
+                text = if (gpsEnabled) "Точные координаты со спутников (эко-опрос)" else "Спутники выключены — экономия батареи",
+                color = Slate400,
+                fontSize = 10.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+              )
             }
-
-            Spacer(modifier = Modifier.width(8.dp))
-
             Switch(
               checked = gpsEnabled,
-              onCheckedChange = {
-                onToggleGpsTracking(currentChild?.id ?: 0L)
-              },
+              onCheckedChange = { onToggleGpsTracking(currentChild?.id ?: 0L) },
               colors = SwitchDefaults.colors(
                 checkedThumbColor = Color.Black,
                 checkedTrackColor = EmeraldShield,
@@ -1544,92 +1584,81 @@ fun ParentDashboardScreen(
             )
           }
 
-          Spacer(modifier = Modifier.height(10.dp))
-
+          // Кнопка 2: Геолокация по мобильной сети и вышкам (работает БЕЗ GPS!)
           Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier
+              .fillMaxWidth()
+              .clip(RoundedCornerShape(14.dp))
+              .background(if (netLocEnabled) Color(0xFF0C2236) else Color(0xFF151E30))
+              .border(
+                1.dp,
+                if (netLocEnabled) CyanLight.copy(alpha = 0.65f) else Slate800,
+                RoundedCornerShape(14.dp)
+              )
+              .clickable { onToggleNetworkLocation(currentChild?.id ?: 0L) }
+              .padding(horizontal = 12.dp, vertical = 8.dp)
+              .testTag("enable_network_location_button"),
+            horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
           ) {
-            Button(
-              onClick = {
-                if (!gpsEnabled) onToggleGpsTracking(currentChild?.id ?: 0L)
-              },
-              colors = ButtonDefaults.buttonColors(
-                containerColor = if (gpsEnabled) EmeraldContainer else Slate800,
-                contentColor = if (gpsEnabled) EmeraldShieldLight else Slate400
-              ),
-              shape = RoundedCornerShape(12.dp),
-              border = if (gpsEnabled) androidx.compose.foundation.BorderStroke(1.dp, EmeraldShield) else null,
-              contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-              modifier = Modifier
-                .weight(1f)
-                .height(42.dp)
-                .testTag("enable_gps_tracking_button")
-            ) {
-              Icon(Icons.Default.LocationOn, contentDescription = null, modifier = Modifier.size(15.dp))
-              Spacer(modifier = Modifier.width(6.dp))
+            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
               Text(
-                text = "Включить GPS",
-                fontSize = 11.sp,
+                text = "📶 По мобильной сети и вышкам",
+                color = if (netLocEnabled) CyanLight else Color.White,
+                fontSize = 13.sp,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
-                softWrap = false,
+                overflow = TextOverflow.Ellipsis
+              )
+              Text(
+                text = if (netLocEnabled) "Работает без GPS • оффлайн-буфер → Firebase" else "Определение по сотовым вышкам отключено",
+                color = Slate400,
+                fontSize = 10.sp,
+                maxLines = 1,
                 overflow = TextOverflow.Ellipsis
               )
             }
-
-            Button(
-              onClick = {
-                if (gpsEnabled) onToggleGpsTracking(currentChild?.id ?: 0L)
-              },
-              colors = ButtonDefaults.buttonColors(
-                containerColor = if (!gpsEnabled) AmberWarning.copy(alpha = 0.25f) else Slate800,
-                contentColor = if (!gpsEnabled) AmberWarning else Slate400
+            Switch(
+              checked = netLocEnabled,
+              onCheckedChange = { onToggleNetworkLocation(currentChild?.id ?: 0L) },
+              colors = SwitchDefaults.colors(
+                checkedThumbColor = Color.Black,
+                checkedTrackColor = CyanLight,
+                uncheckedThumbColor = Slate400,
+                uncheckedTrackColor = Slate800
               ),
-              shape = RoundedCornerShape(12.dp),
-              border = if (!gpsEnabled) androidx.compose.foundation.BorderStroke(1.dp, AmberWarning) else null,
-              contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-              modifier = Modifier
-                .weight(1f)
-                .height(42.dp)
-                .testTag("disable_gps_tracking_button")
-            ) {
-              Icon(Icons.Default.Bedtime, contentDescription = null, modifier = Modifier.size(15.dp))
-              Spacer(modifier = Modifier.width(6.dp))
-              Text(
-                text = "Выключить GPS (Эко)",
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                softWrap = false,
-                overflow = TextOverflow.Ellipsis
-              )
-            }
+              modifier = Modifier.testTag("toggle_network_location_switch")
+            )
           }
-
-          Spacer(modifier = Modifier.height(10.dp))
 
           Box(
             modifier = Modifier
               .fillMaxWidth()
-              .height(86.dp)
               .clip(RoundedCornerShape(12.dp))
-              .background(if (gpsEnabled) Color(0xFF0D231E) else Color(0xFF261908))
-              .padding(12.dp),
-            contentAlignment = Alignment.CenterStart
+              .background(
+                when {
+                  gpsEnabled && netLocEnabled -> Color(0xFF0D231E)
+                  netLocEnabled -> Color(0xFF0C1E30)
+                  gpsEnabled -> Color(0xFF0D231E)
+                  else -> Color(0xFF261908)
+                }
+              )
+              .padding(10.dp)
           ) {
             Text(
-              text = if (gpsEnabled) {
-                "🔋 Умная защита аккумулятора активна: координаты запрашиваются только при реальном перемещении ребёнка (смещение ≥ 15 м), а в покое (дома или на уроке) GPS-приёмник переходит в режим сна и не сажает батарею."
-              } else {
-                "🛑 Навигация и спутниковый трекинг ОТКЛЮЧЕНЫ родителем: телефон ребёнка полностью прекратил опрос спутников GPS. Расход батареи на геолокацию равен 0%. Вы можете включить GPS обратно в любой момент одним нажатием."
+              text = when {
+                gpsEnabled && netLocEnabled ->
+                  "⚡ Оба режима включены: при видимых спутниках берутся точные GPS-координаты, а в помещении или без спутников телефон автоматически переключается на сотовые вышки и Wi-Fi. Без интернета маршрут копится в памяти и сразу загружается в Firebase при появлении сети."
+                netLocEnabled ->
+                  "📶 Активен экономичный режим «По сети и вышкам» (GPS выключен): телефон определяет маршрут по сотовым вышкам и Wi-Fi, сохраняет точки оффлайн без интернета и отправляет их в Firebase, как только появляется связь."
+                gpsEnabled ->
+                  "🛰️ Активен только спутниковый GPS: координаты определяются исключительно по спутникам (умный эко-опрос при смещении ≥ 15 м)."
+                else ->
+                  "🛑 Оба режима геолокации отключены родителем (расход батареи 0%). Включите «GPS» или «По мобильной сети и вышкам» в любой момент."
               },
               color = Slate200,
               fontSize = 11.sp,
-              lineHeight = 15.sp,
-              maxLines = 4,
-              overflow = TextOverflow.Ellipsis
+              lineHeight = 15.sp
             )
           }
         }
@@ -2544,8 +2573,13 @@ fun ParentDashboardScreen(
         geofences = geofences,
         onOpenFullMap = { onNavigateTab(ParentTab.LOCATION_MAP) },
         onRefreshGps = {
-          currentChild?.let { onSendCloudCommand(it.id, "REQUEST_GPS_NOW", "REFRESH") }
-        }
+          currentChild?.let { c ->
+            val cmd = if (c.gpsTrackingEnabled) "REQUEST_GPS_NOW" else "REQUEST_NETWORK_LOC_NOW"
+            onSendCloudCommand(c.id, cmd, "REFRESH")
+          }
+        },
+        onToggleGpsTracking = onToggleGpsTracking,
+        onToggleNetworkLocation = onToggleNetworkLocation
       )
     }
 

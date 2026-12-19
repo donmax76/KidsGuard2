@@ -122,6 +122,11 @@ object OfflineStoreAndForwardManager {
   private const val ROUTE_MIN_INTERVAL_MS = 5L * 60L * 1000L
   private const val ROUTE_MIN_DISTANCE_METERS = 150.0
 
+  @Volatile
+  private var lastRecordedCellSig: String = ""
+  @Volatile
+  private var lastRecordedCellSigMs: Long = 0L
+
   fun recordChildLocationOffline(
     context: Context,
     childId: Long,
@@ -131,7 +136,8 @@ object OfflineStoreAndForwardManager {
     speedKmh: Float,
     accuracyMeters: Float,
     source: String = "NETWORK",
-    forceRecord: Boolean = false
+    forceRecord: Boolean = false,
+    cellSignature: String = ""
   ) {
     if (childId <= 0L || (lat == 0.0 && lng == 0.0)) return
     if (com.example.location.LiveLocationTracker.isEmulatorSyntheticUsLocation(lat, lng)) return
@@ -149,7 +155,7 @@ object OfflineStoreAndForwardManager {
         }
         val elapsedMs = if (prevMs > 0L) (now - prevMs).coerceAtLeast(0L) else Long.MAX_VALUE
 
-        // Подтверждённое правило Pro 16: сохраняем точку каждые 5 минут или при сдвиге на >= 150 м
+        // Подтверждённое правило: сохраняем точку каждые 5 минут или при сдвиге на >= 150 м
         if (!forceRecord && hasPrev && movedM < ROUTE_MIN_DISTANCE_METERS && elapsedMs < ROUTE_MIN_INTERVAL_MS) {
           return@launch
         }
@@ -176,16 +182,58 @@ object OfflineStoreAndForwardManager {
             speedKmh = speedKmh,
             accuracyMeters = accuracyMeters,
             timestamp = now,
-            isSyncedToParent = false
+            isSyncedToParent = false,
+            source = cleanSource,
+            cellSignature = cellSignature.take(64)
           )
         )
         dao.trimOfflineLocationPoints(childId)
         refreshPendingCounts(context, childId)
 
-        // Выгружаем накопленный маршрут в Firebase сразу, как только разрешён интернет/Wi-Fi
+        // Если интернет/Wi-Fi разрешён — сразу отправляем напрямую в Firebase!
         if (DirectP2pSocketEngine.childNetworkAllowed()) {
           flushUnsyncedHistoryToParent(context, childId)
         }
+      } catch (_: Exception) {}
+    }
+  }
+
+  /**
+   * Pro 17: Сохраняет отпечаток сотовой вышки мобильного оператора в офлайне (когда нет GPS и нет интернета),
+   * чтобы при появлении Wi-Fi/мобильного интернета преобразовать вышку в координаты и выгрузить маршрут в Firebase!
+   */
+  fun recordOfflineCellTowerSighting(
+    context: Context,
+    childId: Long,
+    cellSignature: String
+  ) {
+    val cleanSig = cellSignature.trim().take(64)
+    if (childId <= 0L || cleanSig.isBlank()) return
+    scope.launch {
+      try {
+        val now = System.currentTimeMillis()
+        val sameCell = cleanSig == lastRecordedCellSig
+        if (sameCell && (now - lastRecordedCellSigMs) < ROUTE_MIN_INTERVAL_MS) return@launch
+        lastRecordedCellSig = cleanSig
+        lastRecordedCellSigMs = now
+
+        val dao = KidsGuardDatabase.getDatabase(context).kidsGuardDao()
+        dao.insertOfflineLocationPoint(
+          OfflineLocationPointEntity(
+            childId = childId,
+            latitude = 0.0,
+            longitude = 0.0,
+            address = "Сотовая вышка $cleanSig [Сеть/Вышки]",
+            speedKmh = 0f,
+            accuracyMeters = 450f,
+            timestamp = now,
+            isSyncedToParent = false,
+            source = "CELL",
+            cellSignature = cleanSig
+          )
+        )
+        dao.trimOfflineLocationPoints(childId)
+        refreshPendingCounts(context, childId)
       } catch (_: Exception) {}
     }
   }
@@ -241,14 +289,63 @@ object OfflineStoreAndForwardManager {
           return@launch
         }
 
-        // 1. Облачная выгрузка маршрута в Firebase Firestore для ВСЕХ родителей
+        // 1. Pro 17: Сначала расшифровываем оффлайн-вышки мобильного оператора (где lat=0, lng=0, но есть cellSignature)
+        val resolvedLocs = mutableListOf<OfflineLocationPointEntity>()
+        val expiredStubIds = mutableListOf<Long>()
+        val nowMs = System.currentTimeMillis()
+        for (pt in unsyncedLocs) {
+          if (pt.latitude == 0.0 && pt.longitude == 0.0) {
+            if (pt.cellSignature.isNotBlank()) {
+              val resolved = com.example.location.LiveLocationTracker.resolveCellSignatureToLocationOnline(pt.cellSignature)
+              if (resolved != null) {
+                val geocoded = com.example.location.LiveLocationTracker.reverseGeocodeExact(
+                  appCtx, resolved.latitude, resolved.longitude
+                )
+                val finalAddr = if (geocoded.isNotBlank()) "$geocoded [Сеть/Вышки]" else "Сотовая вышка [Сеть/Вышки]"
+                val finalAcc = if (resolved.accuracy > 0f) resolved.accuracy else 450f
+                dao.updateOfflineLocationResolved(pt.id, resolved.latitude, resolved.longitude, finalAddr.take(200), finalAcc, "CELL")
+                resolvedLocs.add(
+                  pt.copy(
+                    latitude = resolved.latitude,
+                    longitude = resolved.longitude,
+                    address = finalAddr.take(200),
+                    accuracyMeters = finalAcc,
+                    source = "CELL"
+                  )
+                )
+              } else if ((nowMs - pt.timestamp) > 6L * 3600_000L) {
+                expiredStubIds.add(pt.id)
+              }
+            } else {
+              expiredStubIds.add(pt.id)
+            }
+          } else {
+            // Догеокодируем оффлайн-точки без улицы при возвращении интернета
+            val finalPt = if (pt.address.startsWith("Точка маршрута (")) {
+              val geocoded = com.example.location.LiveLocationTracker.reverseGeocodeExact(appCtx, pt.latitude, pt.longitude)
+              if (geocoded.isNotBlank()) {
+                val tagged = if (pt.source == "GPS") geocoded else "$geocoded [Сеть/Вышки]"
+                dao.updateOfflineLocationResolved(pt.id, pt.latitude, pt.longitude, tagged.take(200), pt.accuracyMeters, pt.source)
+                pt.copy(address = tagged.take(200))
+              } else pt
+            } else pt
+            resolvedLocs.add(finalPt)
+          }
+        }
+        if (expiredStubIds.isNotEmpty()) {
+          dao.markLocationPointsSynced(expiredStubIds)
+        }
+
+        // 2. Облачная выгрузка маршрута в Firebase Firestore для ВСЕХ родителей
         var cloudLocsUploaded = false
         val pairingCode = bootCfg.pairingCode.ifBlank {
           dao.getChildByIdOnce(childId)?.pairingCode.orEmpty()
         }
-        if (unsyncedLocs.isNotEmpty() && pairingCode.isNotBlank()) {
-          val payloads = unsyncedLocs.map { pt ->
-            val inferredSrc = when {
+        if (resolvedLocs.isNotEmpty() && pairingCode.isNotBlank()) {
+          val payloads = resolvedLocs.map { pt ->
+            val inferredSrc = pt.source.trim().uppercase().takeIf {
+              it in setOf("GPS", "NETWORK", "CELL", "PASSIVE", "FUSED")
+            } ?: when {
               pt.address.contains("Вышки", ignoreCase = true) -> "CELL"
               pt.address.contains("Сеть", ignoreCase = true) -> "NETWORK"
               pt.accuracyMeters > 120f -> "NETWORK"
@@ -271,7 +368,19 @@ object OfflineStoreAndForwardManager {
             points = payloads
           )
           if (cloudLocsUploaded) {
-            dao.markLocationPointsSynced(unsyncedLocs.map { it.id })
+            dao.markLocationPointsSynced(resolvedLocs.map { it.id })
+            // Обновляем свежую точку прямо в основном документе присутствия ребёнка в Firebase!
+            val newest = resolvedLocs.maxByOrNull { it.timestamp }
+            if (newest != null) {
+              dao.updateChildLocation(childId, newest.latitude, newest.longitude, newest.address, newest.timestamp)
+              FirestoreCloudBridge.publishChildBrokerOrLockUpdateAsync(
+                context = appCtx,
+                childId = childId,
+                rawPairingCode = pairingCode,
+                source = "LOCATION_SYNC",
+                force = false
+              )
+            }
           }
         }
 

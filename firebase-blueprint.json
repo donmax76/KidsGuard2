@@ -110,6 +110,41 @@
         "pulseSource": {
           "type": "string",
           "maxLength": 48
+        },
+        "gpsTrackingEnabled": {
+          "type": "boolean"
+        },
+        "networkLocationEnabled": {
+          "type": "boolean"
+        },
+        "geoConfigUpdatedAtMs": {
+          "type": "integer"
+        },
+        "gpsDiagCode": {
+          "type": "string",
+          "maxLength": 48
+        },
+        "gpsDiagLabel": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "lastLat": {
+          "type": "number"
+        },
+        "lastLng": {
+          "type": "number"
+        },
+        "lastAddress": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "lastLocationAtMs": {
+          "type": "integer"
+        },
+        "lastLocationSource": {
+          "type": "string",
+          "enum": ["GPS", "NETWORK", "CELL", "PASSIVE", "FUSED"],
+          "maxLength": 16
         }
       },
       "required": [

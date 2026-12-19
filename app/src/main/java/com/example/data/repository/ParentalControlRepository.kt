@@ -371,11 +371,13 @@ class ParentalControlRepository(private val context: Context) {
           val merged = realApps.map { app ->
             val cleanPkg = app.packageName.trim().lowercase()
             val prev = prevApps[cleanPkg]
-            val mergedBlocked = (prev?.isBlocked == true) || bootBlocked.contains(cleanPkg)
+            val mergedBlocked = if (prev != null) prev.isBlocked else bootBlocked.contains(cleanPkg)
+            com.example.util.BootPrefs.saveBlockedPackage(context, app.packageName, mergedBlocked)
             val mergedLimit = (prev?.dailyLimitMinutes ?: 0).takeIf { it > 0 } ?: (bootLimits[cleanPkg] ?: 0)
             app.copy(
               isBlocked = mergedBlocked,
-              dailyLimitMinutes = mergedLimit
+              dailyLimitMinutes = mergedLimit,
+              usedMinutesToday = prev?.usedMinutesToday ?: 0
             )
           }
           dao.replaceChildAppsStrictlyFromRemote(boundId, merged)
@@ -494,6 +496,11 @@ class ParentalControlRepository(private val context: Context) {
               localExisting != null -> localExisting.gpsTrackingEnabled
               else -> cloudChild.gpsTrackingEnabled
             }
+            val resolvedNetworkLocationEnabled = when {
+              authToggles?.networkLocationEnabled != null -> authToggles.networkLocationEnabled!!
+              localExisting != null -> localExisting.networkLocationEnabled
+              else -> cloudChild.networkLocationEnabled
+            }
             val resolvedStudyMode = when {
               authToggles?.studyModeActive != null -> authToggles.studyModeActive!!
               !isThisChildDevice && localExisting != null -> localExisting.studyModeActive
@@ -560,6 +567,7 @@ class ParentalControlRepository(private val context: Context) {
                   isDeviceLocked = resolvedLocked,
                   allowMobileData = resolvedAllowMobileData,
                   gpsTrackingEnabled = resolvedGpsTrackingEnabled,
+                  networkLocationEnabled = resolvedNetworkLocationEnabled,
                   studyModeActive = resolvedStudyMode,
                   dailyScreenLimitMinutes = resolvedDailyLimit,
                   appVersion = currentInstalledVer,
@@ -578,6 +586,7 @@ class ParentalControlRepository(private val context: Context) {
                 isDeviceLocked = resolvedLocked,
                 allowMobileData = resolvedAllowMobileData,
                 gpsTrackingEnabled = resolvedGpsTrackingEnabled,
+                networkLocationEnabled = resolvedNetworkLocationEnabled,
                 studyModeActive = resolvedStudyMode,
                 dailyScreenLimitMinutes = resolvedDailyLimit,
                 appVersion = resolvedChildVer,
@@ -869,13 +878,27 @@ class ParentalControlRepository(private val context: Context) {
                     }
                     "GPS_TRACKING_ON" -> {
                       com.example.data.cloud.RealtimeCloudRelay.setAuthoritativeParentToggle(thisChildId, gpsTrackingEnabled = true)
+                      com.example.util.BootPrefs.setGpsTrackingEnabled(context, true)
                       com.example.location.LiveLocationTracker.setGpsTrackingAllowed(true)
                       dao.setChildGpsTrackingEnabled(thisChildId, true)
                     }
                     "GPS_TRACKING_OFF" -> {
                       com.example.data.cloud.RealtimeCloudRelay.setAuthoritativeParentToggle(thisChildId, gpsTrackingEnabled = false)
+                      com.example.util.BootPrefs.setGpsTrackingEnabled(context, false)
                       com.example.location.LiveLocationTracker.setGpsTrackingAllowed(false)
                       dao.setChildGpsTrackingEnabled(thisChildId, false)
+                    }
+                    "NETWORK_LOC_ON" -> {
+                      com.example.data.cloud.RealtimeCloudRelay.setAuthoritativeParentToggle(thisChildId, networkLocationEnabled = true)
+                      com.example.util.BootPrefs.setNetworkLocationEnabled(context, true)
+                      com.example.location.LiveLocationTracker.setNetworkLocationAllowed(true)
+                      dao.setChildNetworkLocationEnabled(thisChildId, true)
+                    }
+                    "NETWORK_LOC_OFF" -> {
+                      com.example.data.cloud.RealtimeCloudRelay.setAuthoritativeParentToggle(thisChildId, networkLocationEnabled = false)
+                      com.example.util.BootPrefs.setNetworkLocationEnabled(context, false)
+                      com.example.location.LiveLocationTracker.setNetworkLocationAllowed(false)
+                      dao.setChildNetworkLocationEnabled(thisChildId, false)
                     }
                     "LOUD_RING" -> {
                       triggerDeviceLoudAlarm()
@@ -936,15 +959,27 @@ class ParentalControlRepository(private val context: Context) {
                       }
                       cloudSync.clearRemoteCommand(thisChildId)
                     }
-                    "REQUEST_GPS_NOW", "REQUEST_OFFLINE_SYNC" -> {
-                      if (!com.example.location.LiveLocationTracker.isEmulator() && com.example.location.LiveLocationTracker.isGpsTrackingAllowed) {
+                    "REQUEST_GPS_NOW", "REQUEST_NETWORK_LOC_NOW", "REQUEST_OFFLINE_SYNC" -> {
+                      val gpsAllowed = com.example.location.LiveLocationTracker.isGpsTrackingAllowed
+                      val netAllowed = com.example.location.LiveLocationTracker.isNetworkLocationAllowed
+                      if (!com.example.location.LiveLocationTracker.isEmulator() && (gpsAllowed || netAllowed)) {
                         val batt = com.example.util.DeviceBatteryUtil.getAccurateBatteryPercentage(context)
                         dao.updateChildBattery(thisChildId, batt)
                         cloudSync.upsertBatteryLevel(thisChildId, batt)
-                        com.example.location.LiveLocationTracker.getBestImmediateLocation(context)?.let { loc ->
-                          val addr = com.example.location.LiveLocationTracker.reverseGeocodeExact(context, loc.latitude, loc.longitude)
-                          dao.updateChildLocation(thisChildId, loc.latitude, loc.longitude, addr, System.currentTimeMillis())
-                          cloudSync.updateLocation(thisChildId, loc.latitude, loc.longitude, addr)
+                        val loc = when {
+                          gpsAllowed && cmd != "REQUEST_NETWORK_LOC_NOW" -> {
+                            com.example.location.LiveLocationTracker.getBestImmediateLocation(context)
+                              ?: (if (netAllowed) com.example.location.LiveLocationTracker.awaitLowPowerNetworkOrCellLocation(context, 5_000L) else null)
+                          }
+                          netAllowed -> {
+                            com.example.location.LiveLocationTracker.awaitLowPowerNetworkOrCellLocation(context, 6_000L)
+                          }
+                          else -> null
+                        }
+                        loc?.let {
+                          val addr = com.example.location.LiveLocationTracker.reverseGeocodeExact(context, it.latitude, it.longitude)
+                          dao.updateChildLocation(thisChildId, it.latitude, it.longitude, addr, System.currentTimeMillis())
+                          cloudSync.updateLocation(thisChildId, it.latitude, it.longitude, addr)
                         }
                       }
                       com.example.data.cloud.OfflineStoreAndForwardManager.flushUnsyncedHistoryToParent(context, thisChildId)
@@ -1762,20 +1797,54 @@ class ParentalControlRepository(private val context: Context) {
 
   // --- GPS Navigation & Satellite Tracking Control (Battery Saving Toggle) ---
   suspend fun setChildGpsTrackingEnabled(childId: Long, enabled: Boolean) {
+    val childBefore = dao.getChildByIdOnce(childId)
+    com.example.data.cloud.RealtimeCloudRelay.markGeoToggleGrace(childId)
     com.example.data.cloud.RealtimeCloudRelay.setAuthoritativeParentToggle(childId, gpsTrackingEnabled = enabled)
     com.example.location.LiveLocationTracker.setGpsTrackingAllowed(enabled)
     dao.setChildGpsTrackingEnabled(childId, enabled)
+    com.example.data.cloud.ChildPowerStats.setOptimisticGeoStatus(
+      childId = childId,
+      gpsEnabled = enabled,
+      networkEnabled = childBefore?.networkLocationEnabled ?: true
+    )
     cloudSync.updateGpsTrackingEnabled(childId, enabled)
-    val child = dao.getChildByIdOnce(childId)
-    val name = child?.name ?: "ребенка"
+    val name = childBefore?.name ?: "ребенка"
     addAlert(
       childId = childId,
       type = if (enabled) "GPS_TRACKING_ON" else "GPS_TRACKING_OFF",
-      title = if (enabled) "GPS-навигация и трекинг включены" else "GPS-навигация отключена (Экономия батареи)",
+      title = if (enabled) "GPS (спутники) включён" else "GPS (спутники) отключён",
       message = if (enabled) {
-        "Для «$name» включено отслеживание координат в умном эко-режиме (опрос только при смещении ≥ 15 м)."
+        "Для «$name» включено отслеживание координат по спутникам GPS (умный эко-режим)."
+      } else if (childBefore?.networkLocationEnabled == true) {
+        "Для «$name» отключены спутники GPS для экономии заряда. Трекинг по мобильной сети и вышкам продолжает работать!"
       } else {
-        "Для «$name» отключен опрос спутников GPS. Модуль геолокации переведен в спящий режим для максимальной экономии заряда батареи телефона ребёнка."
+        "Для «$name» отключён спутниковый GPS."
+      }
+    )
+  }
+
+  // --- Mobile Network & Cell Towers Geolocation Control (Works WITHOUT GPS!) ---
+  suspend fun setChildNetworkLocationEnabled(childId: Long, enabled: Boolean) {
+    val childBefore = dao.getChildByIdOnce(childId)
+    com.example.data.cloud.RealtimeCloudRelay.markGeoToggleGrace(childId)
+    com.example.data.cloud.RealtimeCloudRelay.setAuthoritativeParentToggle(childId, networkLocationEnabled = enabled)
+    com.example.location.LiveLocationTracker.setNetworkLocationAllowed(enabled)
+    dao.setChildNetworkLocationEnabled(childId, enabled)
+    com.example.data.cloud.ChildPowerStats.setOptimisticGeoStatus(
+      childId = childId,
+      gpsEnabled = childBefore?.gpsTrackingEnabled ?: false,
+      networkEnabled = enabled
+    )
+    cloudSync.updateNetworkLocationEnabled(childId, enabled)
+    val name = childBefore?.name ?: "ребенка"
+    addAlert(
+      childId = childId,
+      type = if (enabled) "NETWORK_LOC_ON" else "NETWORK_LOC_OFF",
+      title = if (enabled) "Геолокация по сети и вышкам включена" else "Геолокация по сети и вышкам отключена",
+      message = if (enabled) {
+        "Для «$name» включено определение координат по сотовым вышкам и Wi-Fi даже без спутников GPS. При отсутствии интернета точки сохраняются в памяти телефона и загружаются в Firebase при появлении сети."
+      } else {
+        "Для «$name» отключено определение местоположения по мобильной сети и сотовым вышкам."
       }
     )
   }

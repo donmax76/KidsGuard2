@@ -246,11 +246,111 @@ private class GoogleSlippyMapView(context: Context) : View(context) {
     color = android.graphics.Color.argb(220, 167, 243, 208)
     typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
   }
+  private val arrowFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    color = android.graphics.Color.WHITE
+    style = Paint.Style.FILL
+  }
+  private val arrowStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    color = android.graphics.Color.argb(230, 8, 47, 73)
+    style = Paint.Style.STROKE
+    strokeJoin = Paint.Join.ROUND
+  }
+  private val stopBadgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    color = android.graphics.Color.argb(232, 24, 19, 10)
+    style = Paint.Style.FILL
+  }
+  private val stopBadgeBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    color = android.graphics.Color.rgb(245, 158, 11)
+    style = Paint.Style.STROKE
+  }
+  private val stopBadgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    color = android.graphics.Color.rgb(254, 243, 199)
+    typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+  }
+  private val startMarkerTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    color = android.graphics.Color.WHITE
+    typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+    textAlign = Paint.Align.CENTER
+  }
 
   private val srcRect = Rect()
   private val dstRect = RectF()
   private val routePath = Path()
+  private val arrowPath = Path()
   private val calloutRect = RectF()
+  private val stopBadgeRect = RectF()
+
+  private data class RouteStop(
+    val lat: Double,
+    val lng: Double,
+    val startMs: Long,
+    val endMs: Long,
+    val durationMin: Int,
+    val title: String
+  )
+
+  private fun approxMetersBetween(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
+    val r = 6371000.0
+    val dLat = Math.toRadians(lat2 - lat1)
+    val dLon = Math.toRadians(lon2 - lon1)
+    val a = sin(dLat / 2) * sin(dLat / 2) +
+      cos(Math.toRadians(lat1)) * cos(Math.toRadians(lat2)) *
+      sin(dLon / 2) * sin(dLon / 2)
+    val c = 2 * kotlin.math.atan2(kotlin.math.sqrt(a), kotlin.math.sqrt(1 - a))
+    return r * c
+  }
+
+  /**
+   * Автоматически находит стоянки на 24-часовом маршруте (кластеры точек в радиусе ≤ 120 м длительностью ≥ 5 мин),
+   * чтобы родитель видел на карте, где и со скольких до скольких находился ребёнок.
+   */
+  private fun computeRouteStops(points: List<LocationBreadcrumb>): List<RouteStop> {
+    if (points.size < 2) return emptyList()
+    val stops = mutableListOf<RouteStop>()
+    var anchorIdx = 0
+    var latSum = points[0].latitude
+    var lngSum = points[0].longitude
+    var count = 1
+
+    fun flushCluster(startIdx: Int, endIdx: Int) {
+      val durMs = (points[endIdx].timestamp - points[startIdx].timestamp).coerceAtLeast(0L)
+      val durMin = (durMs / 60_000L).toInt()
+      if (durMin >= 5) {
+        val avgLat = latSum / count
+        val avgLng = lngSum / count
+        stops.add(
+          RouteStop(
+            lat = avgLat,
+            lng = avgLng,
+            startMs = points[startIdx].timestamp,
+            endMs = points[endIdx].timestamp,
+            durationMin = durMin,
+            title = points[endIdx].title
+          )
+        )
+      }
+    }
+
+    for (i in 1 until points.size) {
+      val pt = points[i]
+      val anchorLat = latSum / count
+      val anchorLng = lngSum / count
+      val distM = approxMetersBetween(anchorLat, anchorLng, pt.latitude, pt.longitude)
+      if (distM <= 120.0) {
+        latSum += pt.latitude
+        lngSum += pt.longitude
+        count += 1
+      } else {
+        flushCluster(anchorIdx, i - 1)
+        anchorIdx = i
+        latSum = pt.latitude
+        lngSum = pt.longitude
+        count = 1
+      }
+    }
+    flushCluster(anchorIdx, points.lastIndex)
+    return stops
+  }
 
   private var isScaling = false
   private var lastFocusX = 0f
@@ -522,33 +622,147 @@ private class GoogleSlippyMapView(context: Context) : View(context) {
       }
     }
 
-    // 3. Draw 24-Hour Route Trail & Waypoints
+    // 3. Draw 24-Hour Route Trail with Directional Arrows, Waypoints, Start (А) & Stop Time Badges
     if (showRouteTrail && routePoints.size >= 2) {
+      val screenPts = routePoints.map { latLngToScreen(it.latitude, it.longitude) }
       routePath.reset()
-      routePoints.forEachIndexed { idx, pt ->
-        val (px, py) = latLngToScreen(pt.latitude, pt.longitude)
+      screenPts.forEachIndexed { idx, (px, py) ->
         if (idx == 0) routePath.moveTo(px, py) else routePath.lineTo(px, py)
       }
-      routeGlowPaint.strokeWidth = 8f * density
+      routeGlowPaint.strokeWidth = 8.5f * density
       routePaint.strokeWidth = 3.8f * density
       canvas.drawPath(routePath, routeGlowPaint)
       canvas.drawPath(routePath, routePaint)
 
-      routePoints.forEachIndexed { idx, pt ->
-        val (px, py) = latLngToScreen(pt.latitude, pt.longitude)
-        val isSel = selectedPoint != null && selectedPoint?.timestamp == pt.timestamp
-        val r = if (isSel) 7f * density else 4.2f * density
-        markerFillPaint.color = if (isSel) {
-          android.graphics.Color.rgb(250, 204, 21)
-        } else if (idx == 0) {
-          android.graphics.Color.rgb(16, 185, 129)
+      // 3a. Directional Chevron Arrows along segments (older -> newer) so direction & turns are unmistakable
+      val arrowSpacingPx = 54f * density
+      val arrowLen = 7.5f * density
+      val arrowHalfW = 4.6f * density
+      arrowStrokePaint.strokeWidth = 1.6f * density
+      var distSinceLastArrow = arrowSpacingPx * 0.45f
+
+      fun drawDirectionArrow(ax: Float, ay: Float, angleRad: Float) {
+        if (ax < -20f || ax > w + 20f || ay < -20f || ay > h + 20f) return
+        val cosA = cos(angleRad.toDouble()).toFloat()
+        val sinA = sin(angleRad.toDouble()).toFloat()
+        val tipX = ax + cosA * (arrowLen * 0.6f)
+        val tipY = ay + sinA * (arrowLen * 0.6f)
+        val baseX = ax - cosA * (arrowLen * 0.45f)
+        val baseY = ay - sinA * (arrowLen * 0.45f)
+        val perpX = -sinA * arrowHalfW
+        val perpY = cosA * arrowHalfW
+        val notchX = ax - cosA * (arrowLen * 0.15f)
+        val notchY = ay - sinA * (arrowLen * 0.15f)
+
+        arrowPath.reset()
+        arrowPath.moveTo(tipX, tipY)
+        arrowPath.lineTo(baseX + perpX, baseY + perpY)
+        arrowPath.lineTo(notchX, notchY)
+        arrowPath.lineTo(baseX - perpX, baseY - perpY)
+        arrowPath.close()
+        canvas.drawPath(arrowPath, arrowStrokePaint)
+        canvas.drawPath(arrowPath, arrowFillPaint)
+      }
+
+      for (i in 1 until screenPts.size) {
+        val (x1, y1) = screenPts[i - 1]
+        val (x2, y2) = screenPts[i]
+        val dx = x2 - x1
+        val dy = y2 - y1
+        val segLen = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
+        if (segLen < 14f * density) continue
+        val angle = kotlin.math.atan2(dy.toDouble(), dx.toDouble()).toFloat()
+        var walked = arrowSpacingPx - distSinceLastArrow
+        var drewOnSeg = false
+        while (walked < segLen - 12f * density) {
+          val t = (walked / segLen).coerceIn(0.15f, 0.85f)
+          drawDirectionArrow(x1 + dx * t, y1 + dy * t, angle)
+          drewOnSeg = true
+          walked += arrowSpacingPx
+        }
+        if (!drewOnSeg && segLen >= 28f * density) {
+          drawDirectionArrow(x1 + dx * 0.5f, y1 + dy * 0.5f, angle)
+          distSinceLastArrow = segLen * 0.5f
         } else {
-          android.graphics.Color.rgb(56, 189, 248)
+          distSinceLastArrow = (segLen - (walked - arrowSpacingPx)).coerceAtLeast(0f)
+        }
+      }
+
+      // 3b. Intermediate Waypoints (cyan for GPS, sky/violet for Network/Cell, gold when selected)
+      routePoints.forEachIndexed { idx, pt ->
+        val (px, py) = screenPts[idx]
+        if (idx == 0) return@forEachIndexed
+        val isSel = selectedPoint != null && selectedPoint?.timestamp == pt.timestamp
+        val r = if (isSel) 7f * density else 3.6f * density
+        markerFillPaint.color = when {
+          isSel -> android.graphics.Color.rgb(250, 204, 21)
+          pt.source.equals("CELL", true) || pt.source.equals("NETWORK", true) -> android.graphics.Color.rgb(167, 139, 250)
+          else -> android.graphics.Color.rgb(56, 189, 248)
         }
         markerStrokePaint.color = android.graphics.Color.WHITE
-        markerStrokePaint.strokeWidth = 1.8f * density
+        markerStrokePaint.strokeWidth = 1.6f * density
         canvas.drawCircle(px, py, r, markerFillPaint)
         canvas.drawCircle(px, py, r, markerStrokePaint)
+      }
+
+      // 3c. Start Marker («А» emerald circle with start time)
+      val (startX, startY) = screenPts.first()
+      markerFillPaint.color = android.graphics.Color.rgb(16, 185, 129)
+      markerStrokePaint.color = android.graphics.Color.WHITE
+      markerStrokePaint.strokeWidth = 2.2f * density
+      canvas.drawCircle(startX, startY, 9f * density, markerFillPaint)
+      canvas.drawCircle(startX, startY, 9f * density, markerStrokePaint)
+      startMarkerTextPaint.textSize = 9.5f * density
+      canvas.drawText("А", startX, startY + 3.4f * density, startMarkerTextPaint)
+
+      // 3d. Stop / Dwell Markers & Time Range Badges (e.g. «11:20–13:05 • 1ч 45м»)
+      val stops = computeRouteStops(routePoints)
+      if (stops.isNotEmpty()) {
+        val hhmm = SimpleDateFormat("HH:mm", Locale.getDefault())
+        stopBadgeTextPaint.textSize = (if (compactMode) 8.5f else 9.5f) * density
+        stopBadgeBorderPaint.strokeWidth = 1.3f * density
+        val placedBadgeRects = mutableListOf<RectF>()
+
+        for (stop in stops) {
+          val (sx, sy) = latLngToScreen(stop.lat, stop.lng)
+          if (sx < -40f || sx > w + 40f || sy < -40f || sy > h + 40f) continue
+
+          // Amber ring marker for stop location
+          markerFillPaint.color = android.graphics.Color.argb(65, 245, 158, 11)
+          canvas.drawCircle(sx, sy, 11.5f * density, markerFillPaint)
+          markerFillPaint.color = android.graphics.Color.rgb(245, 158, 11)
+          canvas.drawCircle(sx, sy, 5.5f * density, markerFillPaint)
+          markerStrokePaint.color = android.graphics.Color.WHITE
+          markerStrokePaint.strokeWidth = 1.8f * density
+          canvas.drawCircle(sx, sy, 5.5f * density, markerStrokePaint)
+
+          val durLabel = if (stop.durationMin >= 60) {
+            "${stop.durationMin / 60}ч ${stop.durationMin % 60}м"
+          } else {
+            "${stop.durationMin}м"
+          }
+          val badgeLabel = "⏱ ${hhmm.format(Date(stop.startMs))}–${hhmm.format(Date(stop.endMs))} ($durLabel)"
+          val tw = stopBadgeTextPaint.measureText(badgeLabel)
+          val bh = stopBadgeTextPaint.textSize + 7f * density
+          val bw = tw + 10f * density
+          val bLeft = (sx - bw / 2f).coerceIn(6f * density, (w - bw - 6f * density).coerceAtLeast(6f * density))
+          val bTop = (sy + 9f * density).coerceIn(6f * density, (h - bh - 6f * density).coerceAtLeast(6f * density))
+          val candidate = RectF(bLeft, bTop, bLeft + bw, bTop + bh)
+
+          val overlaps = placedBadgeRects.any { RectF.intersects(it, candidate) }
+          if (!overlaps) {
+            placedBadgeRects.add(candidate)
+            stopBadgeRect.set(candidate)
+            canvas.drawRoundRect(stopBadgeRect, 7f * density, 7f * density, stopBadgeBgPaint)
+            canvas.drawRoundRect(stopBadgeRect, 7f * density, 7f * density, stopBadgeBorderPaint)
+            canvas.drawText(
+              badgeLabel,
+              stopBadgeRect.left + 5f * density,
+              stopBadgeRect.bottom - 4.2f * density,
+              stopBadgeTextPaint
+            )
+          }
+        }
       }
     }
 

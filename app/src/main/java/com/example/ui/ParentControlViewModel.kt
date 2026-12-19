@@ -574,7 +574,9 @@ class ParentControlViewModel(application: Application) : AndroidViewModel(applic
           }
           _deviceRole.value = role
           val gpsAllowed = child?.gpsTrackingEnabled == true
+          val netAllowed = child?.networkLocationEnabled ?: true
           com.example.location.LiveLocationTracker.setGpsTrackingAllowed(gpsAllowed)
+          com.example.location.LiveLocationTracker.setNetworkLocationAllowed(netAllowed)
           val bgServiceOwnsGps = com.example.service.KidsGuardBackgroundService.isRunning
           if ((role == AppRole.CHILD || permanentChild) && !com.example.location.LiveLocationTracker.isEmulator() && gpsAllowed && !bgServiceOwnsGps) {
             locationTracker.startRealLocationUpdates()
@@ -622,9 +624,17 @@ class ParentControlViewModel(application: Application) : AndroidViewModel(applic
     if ((_deviceRole.value == AppRole.CHILD || _isPermanentChildPhone.value) && !com.example.location.LiveLocationTracker.isEmulator()) {
       locationTracker.startRealLocationUpdates()
     }
-    val childId = activeChild.value?.id ?: allChildren.value.firstOrNull()?.id ?: return
+    val child = activeChild.value ?: allChildren.value.firstOrNull() ?: return
     viewModelScope.launch {
-      repository.sendRemoteCloudCommand(childId, "REQUEST_GPS_NOW", "1")
+      val cmd = if (child.gpsTrackingEnabled) "REQUEST_GPS_NOW" else "REQUEST_NETWORK_LOC_NOW"
+      repository.sendRemoteCloudCommand(child.id, cmd, "1")
+      if (child.pairingCode.isNotBlank()) {
+        com.example.data.cloud.FirestoreCloudBridge.refreshCloudLocationHistory24h(
+          context = getApplication(),
+          childId = child.id,
+          rawPairingCode = child.pairingCode
+        )
+      }
     }
   }
 
@@ -1162,9 +1172,46 @@ class ParentControlViewModel(application: Application) : AndroidViewModel(applic
       repository.setChildGpsTrackingEnabled(child.id, newEnabled)
       if (newEnabled) {
         repository.sendRemoteCloudCommand(child.id, "REQUEST_GPS_NOW", "1")
-        showToast("GPS-навигация и трекинг ВКЛЮЧЕНЫ для «${child.name}» (умный эко-режим)")
+        showToast("🛰️ GPS (спутники) ВКЛЮЧЁН для «${child.name}»")
       } else {
-        showToast("GPS-навигация ВЫКЛЮЧЕНА для «${child.name}» — спутники отключены для экономии батареи!")
+        showToast(
+          if (child.networkLocationEnabled) {
+            "🛰️ GPS (спутники) ВЫКЛЮЧЕН — трекинг по сети и вышкам продолжает работать!"
+          } else {
+            "🛰️ GPS (спутники) ВЫКЛЮЧЕН для «${child.name}»"
+          }
+        )
+      }
+    }
+  }
+
+  // Independent Mobile Network & Cell Towers Geolocation Toggle (Works WITHOUT GPS, ON by default)
+  fun toggleChildNetworkLocation(childId: Long? = null) {
+    viewModelScope.launch {
+      val childrenList = allChildren.value
+      val child = if (childId != null && childId > 0L) {
+        childrenList.find { it.id == childId }
+      } else {
+        activeChild.value ?: childrenList.firstOrNull()
+      }
+      if (child == null) {
+        showToast("Сначала добавьте ребенка (кнопка «+»)")
+        return@launch
+      }
+      val newEnabled = !child.networkLocationEnabled
+      repository.setChildNetworkLocationEnabled(child.id, newEnabled)
+      if (newEnabled) {
+        repository.sendRemoteCloudCommand(child.id, "REQUEST_NETWORK_LOC_NOW", "1")
+        if (child.pairingCode.isNotBlank()) {
+          com.example.data.cloud.FirestoreCloudBridge.refreshCloudLocationHistory24h(
+            context = getApplication(),
+            childId = child.id,
+            rawPairingCode = child.pairingCode
+          )
+        }
+        showToast("📶 Геолокация по сети и вышкам ВКЛЮЧЕНА для «${child.name}» (работает без GPS)")
+      } else {
+        showToast("📶 Геолокация по сети и вышкам ВЫКЛЮЧЕНА для «${child.name}»")
       }
     }
   }

@@ -1933,24 +1933,33 @@ class KidsGuardAccessibilityService : AccessibilityService() {
         try {
           val dao = KidsGuardDatabase.getDatabase(applicationContext).kidsGuardDao()
           dao.getAllApps().collectLatest { allApps ->
+            val childApps = if (activeChildId > 0) allApps.filter { it.childId == activeChildId }.ifEmpty { allApps } else allApps
             val bootBlocked = com.example.util.BootPrefs.getBlockedPackages(applicationContext)
               .map { it.trim().lowercase() }
               .filter { it.isNotBlank() && !DeviceUsageTracker.isWhitelistedCoreMdmPackage(applicationContext, it) }
               .toSet()
-            val dbBlocked = allApps
+            val dbKnownPkgs = childApps
+              .map { it.packageName.trim().lowercase() }
+              .filter { it.isNotBlank() }
+              .toSet()
+            val dbBlocked = childApps
               .filter { it.isBlocked && !DeviceUsageTracker.isWhitelistedCoreMdmPackage(applicationContext, it.packageName) }
               .map { it.packageName.trim().lowercase() }
               .filter { it.isNotBlank() }
               .toSet()
+            // Pro 17: Единый источник правды без «воскрешения» старых блокировок!
+            // Если приложение присутствует в Room и снято с блокировки (например, переведено на дневной лимит),
+            // очищаем его из BootPrefs, а НЕ возвращаем обратно в Room как заблокированное.
             for (pkg in dbBlocked) {
               com.example.util.BootPrefs.saveBlockedPackage(applicationContext, pkg, true)
             }
             for (pkg in bootBlocked) {
-              if (pkg !in dbBlocked) {
-                dao.setAppBlockedByPackageGlobal(pkg, true)
+              if (pkg in dbKnownPkgs && pkg !in dbBlocked) {
+                com.example.util.BootPrefs.saveBlockedPackage(applicationContext, pkg, false)
               }
             }
-            val blocked = bootBlocked + dbBlocked
+            val bootOnlyUnknownBlocked = bootBlocked.filter { it !in dbKnownPkgs }.toSet()
+            val blocked = dbBlocked + bootOnlyUnknownBlocked
             blockedPackageNames = blocked
             rebuildBlockedLabelsIndex()
 
@@ -1979,8 +1988,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
             val activePkg = currentForegroundPackage?.trim()?.lowercase()
             val rootPkg = try { rootInActiveWindow?.packageName?.toString()?.trim()?.lowercase() } catch (_: Exception) { null }
             val targetBlockedNow = listOfNotNull(activePkg, rootPkg).firstOrNull {
-              (blocked.contains(it) || com.example.util.BootPrefs.isPackageBlocked(applicationContext, it)) &&
-                !isPackageTemporarilyUnlockedByPin(it)
+              blocked.contains(it) && !isPackageTemporarilyUnlockedByPin(it)
             }
             if (isChildDeviceRole && !isDeviceLocked && !targetBlockedNow.isNullOrBlank()) {
               val friendly = DeviceUsageTracker.getFriendlyAppLabel(applicationContext, targetBlockedNow)
@@ -2109,19 +2117,32 @@ class KidsGuardAccessibilityService : AccessibilityService() {
                   "LOUD_RING" -> {
                     com.example.util.SoundAlertManager.playLoudAttentionSignal(applicationContext)
                   }
-                  "REQUEST_GPS_NOW", "MAP_VIEWING" -> {
+                  "REQUEST_GPS_NOW", "REQUEST_NETWORK_LOC_NOW", "MAP_VIEWING" -> {
                     serviceScope.launch(Dispatchers.IO) {
                       val batt = com.example.util.DeviceBatteryUtil.getAccurateBatteryPercentage(applicationContext)
                       dao?.updateChildBattery(activeChildId, batt)
                       cloudSync.upsertBatteryLevel(activeChildId, batt)
-                      if (com.example.location.LiveLocationTracker.isGpsTrackingAllowed) {
-                        val loc = com.example.location.LiveLocationTracker.awaitHighAccuracyLocation(applicationContext, 4_000L)
-                          ?: com.example.location.LiveLocationTracker.getBestImmediateLocation(applicationContext)
-                        loc?.let {
-                          val addr = com.example.location.LiveLocationTracker.reverseGeocodeExact(applicationContext, it.latitude, it.longitude)
-                          dao?.updateChildLocation(activeChildId, it.latitude, it.longitude, addr, System.currentTimeMillis())
-                          cloudSync.updateLocation(activeChildId, it.latitude, it.longitude, addr)
+                      val gpsAllowed = com.example.location.LiveLocationTracker.isGpsTrackingAllowed
+                      val netAllowed = com.example.location.LiveLocationTracker.isNetworkLocationAllowed
+                      val loc = when {
+                        gpsAllowed && cmd != "REQUEST_NETWORK_LOC_NOW" -> {
+                          com.example.location.LiveLocationTracker.awaitHighAccuracyLocation(applicationContext, 4_000L)
+                            ?: (if (netAllowed) com.example.location.LiveLocationTracker.awaitLowPowerNetworkOrCellLocation(applicationContext, 5_000L) else null)
+                            ?: com.example.location.LiveLocationTracker.getBestImmediateLocation(applicationContext)
                         }
+                        netAllowed -> {
+                          com.example.location.LiveLocationTracker.awaitLowPowerNetworkOrCellLocation(applicationContext, 6_000L)
+                        }
+                        else -> null
+                      }
+                      loc?.let {
+                        val nowFix = System.currentTimeMillis()
+                        com.example.location.LiveLocationTracker.lastFixProvider = it.provider ?: if (gpsAllowed) "gps" else "network"
+                        com.example.location.LiveLocationTracker.lastFixAccuracyMeters = it.accuracy
+                        com.example.location.LiveLocationTracker.lastFixReceivedAtMs = nowFix
+                        val addr = com.example.location.LiveLocationTracker.reverseGeocodeExact(applicationContext, it.latitude, it.longitude)
+                        dao?.updateChildLocation(activeChildId, it.latitude, it.longitude, addr, nowFix)
+                        cloudSync.updateLocation(activeChildId, it.latitude, it.longitude, addr)
                       }
                       com.example.data.cloud.OfflineStoreAndForwardManager.flushUnsyncedHistoryToParent(
                         context = applicationContext,
@@ -2142,6 +2163,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
                       activeChildId,
                       gpsTrackingEnabled = true
                     )
+                    com.example.util.BootPrefs.setGpsTrackingEnabled(applicationContext, true)
                     com.example.location.LiveLocationTracker.setGpsTrackingAllowed(true)
                     com.example.location.SystemLocationController.requestSystemLocationState(
                       context = applicationContext,
@@ -2150,10 +2172,14 @@ class KidsGuardAccessibilityService : AccessibilityService() {
                       serviceScope.launch(Dispatchers.IO) {
                         dao?.setChildGpsTrackingEnabled(activeChildId, true)
                         val loc = com.example.location.LiveLocationTracker.awaitHighAccuracyLocation(applicationContext, 6_000L)
+                          ?: (if (com.example.location.LiveLocationTracker.isNetworkLocationAllowed) {
+                            com.example.location.LiveLocationTracker.awaitLowPowerNetworkOrCellLocation(applicationContext, 5_000L)
+                          } else null)
                           ?: com.example.location.LiveLocationTracker.getBestImmediateLocation(applicationContext)
                         loc?.let {
+                          val nowFix = System.currentTimeMillis()
                           val addr = com.example.location.LiveLocationTracker.reverseGeocodeExact(applicationContext, it.latitude, it.longitude)
-                          dao?.updateChildLocation(activeChildId, it.latitude, it.longitude, addr, System.currentTimeMillis())
+                          dao?.updateChildLocation(activeChildId, it.latitude, it.longitude, addr, nowFix)
                           cloudSync.updateLocation(activeChildId, it.latitude, it.longitude, addr)
                         }
                       }
@@ -2164,13 +2190,45 @@ class KidsGuardAccessibilityService : AccessibilityService() {
                       activeChildId,
                       gpsTrackingEnabled = false
                     )
+                    com.example.util.BootPrefs.setGpsTrackingEnabled(applicationContext, false)
                     com.example.location.LiveLocationTracker.setGpsTrackingAllowed(false)
-                    com.example.location.SystemLocationController.requestSystemLocationState(
-                      context = applicationContext,
-                      desiredEnabled = false
-                    )
+                    if (!com.example.location.LiveLocationTracker.isNetworkLocationAllowed) {
+                      com.example.location.SystemLocationController.requestSystemLocationState(
+                        context = applicationContext,
+                        desiredEnabled = false
+                      )
+                    }
                     serviceScope.launch(Dispatchers.IO) {
                       dao?.setChildGpsTrackingEnabled(activeChildId, false)
+                    }
+                  }
+                  "NETWORK_LOC_ON" -> {
+                    com.example.data.cloud.RealtimeCloudRelay.setAuthoritativeParentToggle(
+                      activeChildId,
+                      networkLocationEnabled = true
+                    )
+                    com.example.util.BootPrefs.setNetworkLocationEnabled(applicationContext, true)
+                    com.example.location.LiveLocationTracker.setNetworkLocationAllowed(true)
+                    serviceScope.launch(Dispatchers.IO) {
+                      dao?.setChildNetworkLocationEnabled(activeChildId, true)
+                      val loc = com.example.location.LiveLocationTracker.awaitLowPowerNetworkOrCellLocation(applicationContext, 6_000L)
+                      loc?.let {
+                        val nowFix = System.currentTimeMillis()
+                        val addr = com.example.location.LiveLocationTracker.reverseGeocodeExact(applicationContext, it.latitude, it.longitude)
+                        dao?.updateChildLocation(activeChildId, it.latitude, it.longitude, addr, nowFix)
+                        cloudSync.updateLocation(activeChildId, it.latitude, it.longitude, addr)
+                      }
+                    }
+                  }
+                  "NETWORK_LOC_OFF" -> {
+                    com.example.data.cloud.RealtimeCloudRelay.setAuthoritativeParentToggle(
+                      activeChildId,
+                      networkLocationEnabled = false
+                    )
+                    com.example.util.BootPrefs.setNetworkLocationEnabled(applicationContext, false)
+                    com.example.location.LiveLocationTracker.setNetworkLocationAllowed(false)
+                    serviceScope.launch(Dispatchers.IO) {
+                      dao?.setChildNetworkLocationEnabled(activeChildId, false)
                     }
                   }
                   "SET_DNS_FILTER" -> {
@@ -2282,20 +2340,16 @@ class KidsGuardAccessibilityService : AccessibilityService() {
                             .map { it.lowercase() }
                             .toSet()
                           val bootLimits = com.example.util.BootPrefs.getAppLimitsMap(applicationContext)
-                          val allDbApps = dao.getAllAppsOnce()
                           val prevApps = dao.getAppsForChildOnce(activeChildId).associateBy { it.packageName.trim().lowercase() }
-                          val anyDbBlocked = allDbApps.filter { it.isBlocked }.map { it.packageName.trim().lowercase() }.toSet()
                           val merged = realApps.map { app ->
                             val key = app.packageName.trim().lowercase()
                             val prev = prevApps[key]
-                            val mustBeBlocked = (prev?.isBlocked == true) || (key in bootBlockedSet) || (key in anyDbBlocked)
-                            if (mustBeBlocked) {
-                              com.example.util.BootPrefs.saveBlockedPackage(applicationContext, app.packageName, true)
-                            }
+                            val mustBeBlocked = if (prev != null) prev.isBlocked else (key in bootBlockedSet)
+                            com.example.util.BootPrefs.saveBlockedPackage(applicationContext, app.packageName, mustBeBlocked)
                             val effectiveLimit = if ((prev?.dailyLimitMinutes ?: 0) > 0) {
                               prev!!.dailyLimitMinutes
                             } else {
-                              bootLimits[app.packageName] ?: 0
+                              bootLimits[key] ?: 0
                             }
                             if (prev != null) {
                               app.copy(

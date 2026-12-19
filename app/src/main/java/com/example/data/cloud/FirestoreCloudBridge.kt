@@ -139,6 +139,7 @@ object FirestoreCloudBridge {
   private val POLICY_24H_TTL_COMMANDS = setOf(
     "APP_UPDATE", "LOCK", "UNLOCK", "BLOCK_APP", "UNBLOCK_APP", "LIMIT_APP", "SET_LIMIT",
     "STUDY_ON", "STUDY_OFF", "NET_ALL", "NET_WIFI_ONLY", "GPS_TRACKING_ON", "GPS_TRACKING_OFF",
+    "NETWORK_LOC_ON", "NETWORK_LOC_OFF",
     "TOGGLE_SYSTEM_LOCATION", "PROTECT_SETTINGS_ON", "PROTECT_SETTINGS_OFF",
     "ALLOW_PIN_UNLOCK_ON", "ALLOW_PIN_UNLOCK_OFF",
     "A11Y_TAMPER_SHIELD_ON", "A11Y_TAMPER_SHIELD_OFF"
@@ -295,6 +296,25 @@ object FirestoreCloudBridge {
     val activeLanPort = if (DirectP2pSocketEngine.isChildLanServerActive()) DirectP2pSocketEngine.TCP_PORT else 0
     val lockUpdatedAtMs = BootPrefs.getDeviceLockUpdatedAtMs(appCtx).coerceAtLeast(0L)
     val lockUpdatedByRole = BootPrefs.getDeviceLockUpdatedByRole(appCtx)
+    val gpsEnabledNow = com.example.location.LiveLocationTracker.isGpsTrackingAllowed
+    val netLocEnabledNow = com.example.location.LiveLocationTracker.isNetworkLocationAllowed
+    val geoUpdatedAtMs = BootPrefs.getGeoConfigUpdatedAtMs(appCtx).takeIf { it > 0L } ?: nowClientMs
+    val gpsDiagCodeNow = com.example.location.LiveLocationTracker.lastGpsDiagCode.take(48)
+    val gpsDiagLabelNow = com.example.location.LiveLocationTracker.lastGpsDiagLabel.take(160)
+
+    val roomChild = try {
+      KidsGuardDatabase.getDatabase(appCtx).kidsGuardDao().getChildByIdOnce(childId)
+    } catch (_: Exception) { null }
+    val lastLat = roomChild?.lastLocationLat ?: 0.0
+    val lastLng = roomChild?.lastLocationLng ?: 0.0
+    val hasValidLastLoc = !(lastLat == 0.0 && lastLng == 0.0) &&
+      lastLat in -90.0..90.0 && lastLng in -180.0..180.0 &&
+      !com.example.location.LiveLocationTracker.isEmulatorSyntheticUsLocation(lastLat, lastLng)
+    val lastAddr = roomChild?.lastLocationAddress.orEmpty().take(200)
+    val lastLocTimeMs = roomChild?.lastLocationTime?.coerceAtLeast(0L) ?: 0L
+    val lastLocSource = com.example.location.LiveLocationTracker.classifyLocationSource(
+      com.example.location.LiveLocationTracker.lastFixProvider
+    ).let { src -> if (src in VALID_LOCATION_SOURCES) src else "NETWORK" }
 
     val payload = hashMapOf<String, Any>(
       "pairingCode" to normCode,
@@ -312,6 +332,11 @@ object FirestoreCloudBridge {
       "isDeviceLocked" to BootPrefs.isDeviceLocked(appCtx),
       "lockUpdatedAtMs" to lockUpdatedAtMs,
       "lockUpdatedByRole" to lockUpdatedByRole,
+      "gpsTrackingEnabled" to gpsEnabledNow,
+      "networkLocationEnabled" to netLocEnabledNow,
+      "geoConfigUpdatedAtMs" to geoUpdatedAtMs,
+      "gpsDiagCode" to gpsDiagCodeNow,
+      "gpsDiagLabel" to gpsDiagLabelNow,
       "activeBroker" to activeBroker,
       "activeLanIp" to activeLanIp,
       "activeLanPort" to activeLanPort,
@@ -328,6 +353,13 @@ object FirestoreCloudBridge {
       "lastExitAtMs" to health.lastExitAtMs,
       "pulseSource" to pulseSource.take(48)
     )
+    if (hasValidLastLoc) {
+      payload["lastLat"] = lastLat
+      payload["lastLng"] = lastLng
+      if (lastAddr.isNotBlank()) payload["lastAddress"] = lastAddr
+      payload["lastLocationAtMs"] = if (lastLocTimeMs > 0L) lastLocTimeMs else nowClientMs
+      payload["lastLocationSource"] = lastLocSource
+    }
 
     val path = "$COLLECTION_DEVICES/$normCode"
     val writeOk = try {
@@ -658,6 +690,43 @@ object FirestoreCloudBridge {
     }
   }
 
+  /**
+   * Синхронизирует оба независимых тумблера геолокации родителя («GPS» и «По сети/вышкам»)
+   * напрямую в Firebase БЕЗ изменения `lastSeenServerAt`, чтобы все родители и ребёнок видели актуальный режим.
+   */
+  suspend fun publishParentGeoConfigSync(
+    context: Context,
+    rawPairingCode: String,
+    gpsEnabled: Boolean,
+    networkEnabled: Boolean,
+    updatedAtMs: Long = System.currentTimeMillis()
+  ): Boolean {
+    val appCtx = context.applicationContext
+    val normCode = normalizePairingCode(rawPairingCode)
+    if (normCode.isBlank()) return false
+    val db = getDb(appCtx) ?: return false
+
+    val path = "$COLLECTION_DEVICES/$normCode"
+    return try {
+      withTimeoutOrNull(6_000L) {
+        db.collection(COLLECTION_DEVICES)
+          .document(normCode)
+          .update(
+            mapOf(
+              "gpsTrackingEnabled" to gpsEnabled,
+              "networkLocationEnabled" to networkEnabled,
+              "geoConfigUpdatedAtMs" to updatedAtMs
+            )
+          )
+          .awaitResult()
+        true
+      } == true
+    } catch (e: Exception) {
+      Log.w(TAG, "Parent geo config sync notice ($path): ${e.message}")
+      false
+    }
+  }
+
   fun startParentPresenceListener(context: Context, childId: Long, rawPairingCode: String) {
     val appCtx = context.applicationContext
     val normCode = normalizePairingCode(rawPairingCode)
@@ -817,7 +886,8 @@ object FirestoreCloudBridge {
               longitude = lng,
               timestamp = ts,
               title = displayTitle,
-              speedKmh = speed
+              speedKmh = speed,
+              source = source.ifBlank { "NETWORK" }
             )
           )
           offlineEntities.add(
@@ -829,7 +899,8 @@ object FirestoreCloudBridge {
               speedKmh = speed,
               accuracyMeters = acc,
               timestamp = ts,
-              isSyncedToParent = true
+              isSyncedToParent = true,
+              source = source.ifBlank { "NETWORK" }
             )
           )
         }
@@ -849,7 +920,8 @@ object FirestoreCloudBridge {
 
         val newest = sortedCrumbs.lastOrNull()
         val currentChild = dao.getChildByIdOnce(childId)
-        if (newest != null && currentChild != null && newest.timestamp > currentChild.lastLocationTime) {
+        val hasNoRoomLoc = currentChild != null && currentChild.lastLocationLat == 0.0 && currentChild.lastLocationLng == 0.0
+        if (newest != null && currentChild != null && (newest.timestamp > currentChild.lastLocationTime || hasNoRoomLoc)) {
           val newestFullAddr = offlineEntities.maxByOrNull { it.timestamp }?.address ?: newest.title
           dao.updateChildLocation(
             id = childId,
@@ -897,6 +969,18 @@ object FirestoreCloudBridge {
     val cloudLockUpdatedAtMs = (data["lockUpdatedAtMs"] as? Number)?.toLong() ?: 0L
     val cloudLockUpdatedBy = (data["lockUpdatedByRole"] as? String).orEmpty()
 
+    val cloudGpsEnabled = data["gpsTrackingEnabled"] as? Boolean
+    val cloudNetLocEnabled = data["networkLocationEnabled"] as? Boolean
+    val cloudGeoUpdatedAtMs = (data["geoConfigUpdatedAtMs"] as? Number)?.toLong() ?: 0L
+    val cloudGpsDiagCode = (data["gpsDiagCode"] as? String).orEmpty().trim()
+    val cloudGpsDiagLabel = (data["gpsDiagLabel"] as? String).orEmpty().trim()
+
+    val cloudLastLat = (data["lastLat"] as? Number)?.toDouble() ?: 0.0
+    val cloudLastLng = (data["lastLng"] as? Number)?.toDouble() ?: 0.0
+    val cloudLastAddr = (data["lastAddress"] as? String).orEmpty().trim()
+    val cloudLastLocAtMs = (data["lastLocationAtMs"] as? Number)?.toLong() ?: 0L
+    val cloudLastLocSrc = (data["lastLocationSource"] as? String).orEmpty().trim().uppercase().ifBlank { "NETWORK" }
+
     val activeBroker = (data["activeBroker"] as? String).orEmpty().trim()
     val activeLanIp = (data["activeLanIp"] as? String).orEmpty().trim()
     val activeLanPort = (data["activeLanPort"] as? Number)?.toInt() ?: 0
@@ -924,6 +1008,55 @@ object FirestoreCloudBridge {
     updatedHealth[childId] = healthSnap
     _xiaomiHealthByChildFlow.value = updatedHealth
     _cloudConnectedFlow.value = true
+
+    if (cloudGpsDiagCode.isNotBlank() || cloudGpsDiagLabel.isNotBlank()) {
+      ChildPowerStats.updateFromFirestoreDiag(
+        childId = childId,
+        gpsStatusCode = cloudGpsDiagCode,
+        gpsStatusLabel = cloudGpsDiagLabel,
+        gpsProvider = cloudLastLocSrc,
+        networkType = netType
+      )
+    }
+
+    if (!(cloudLastLat == 0.0 && cloudLastLng == 0.0) &&
+      cloudLastLat in -90.0..90.0 && cloudLastLng in -180.0..180.0 &&
+      !com.example.location.LiveLocationTracker.isEmulatorSyntheticUsLocation(cloudLastLat, cloudLastLng)
+    ) {
+      val effectiveLocTs = if (cloudLastLocAtMs > 0L) cloudLastLocAtMs else effectiveLastSeenMs
+      val resolvedAddr = cloudLastAddr.ifBlank {
+        "Точка маршрута (%.4f, %.4f)".format(java.util.Locale.US, cloudLastLat, cloudLastLng)
+      }
+      bridgeScope.launch {
+        try {
+          val dao = KidsGuardDatabase.getDatabase(context).kidsGuardDao()
+          val currentChild = dao.getChildByIdOnce(childId)
+          val hasNoRoomLoc = currentChild != null && currentChild.lastLocationLat == 0.0 && currentChild.lastLocationLng == 0.0
+          if (currentChild != null && (effectiveLocTs > currentChild.lastLocationTime || hasNoRoomLoc)) {
+            dao.updateChildLocation(
+              id = childId,
+              lat = cloudLastLat,
+              lng = cloudLastLng,
+              address = resolvedAddr,
+              time = effectiveLocTs
+            )
+            RealtimeCloudRelay.mergeOfflineBreadcrumbs(
+              childId,
+              listOf(
+                LocationBreadcrumb(
+                  latitude = cloudLastLat,
+                  longitude = cloudLastLng,
+                  timestamp = effectiveLocTs,
+                  title = resolvedAddr.substringBefore(","),
+                  speedKmh = 0f,
+                  source = cloudLastLocSrc
+                )
+              )
+            )
+          }
+        } catch (_: Exception) {}
+      }
+    }
 
     if (activeBroker.isNotBlank() || activeLanIp.isNotBlank()) {
       val updatedBrokers = HashMap(_brokerRendezvousByChildFlow.value)
@@ -992,7 +1125,10 @@ object FirestoreCloudBridge {
       appVersion = appVersion,
       cloudIsDeviceLocked = cloudIsLocked,
       cloudLockUpdatedAtMs = cloudLockUpdatedAtMs,
-      cloudLockUpdatedByRole = cloudLockUpdatedBy
+      cloudLockUpdatedByRole = cloudLockUpdatedBy,
+      cloudGpsEnabled = cloudGpsEnabled,
+      cloudNetworkLocEnabled = cloudNetLocEnabled,
+      cloudGeoConfigUpdatedAtMs = cloudGeoUpdatedAtMs
     )
   }
 

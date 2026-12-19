@@ -148,6 +148,9 @@ interface KidsGuardDao {
   @Query("UPDATE child_profiles SET gpsTrackingEnabled = :enabled WHERE id = :id")
   suspend fun setChildGpsTrackingEnabled(id: Long, enabled: Boolean)
 
+  @Query("UPDATE child_profiles SET networkLocationEnabled = :enabled WHERE id = :id")
+  suspend fun setChildNetworkLocationEnabled(id: Long, enabled: Boolean)
+
   // App Controls
   @Query("SELECT * FROM app_controls WHERE childId = :childId ORDER BY category, appName")
   fun getAppsForChild(childId: Long): Flow<List<AppControlEntity>>
@@ -526,6 +529,9 @@ interface KidsGuardDao {
   @Query("UPDATE offline_location_points SET isSyncedToParent = 1 WHERE id IN (:ids)")
   suspend fun markLocationPointsSynced(ids: List<Long>)
 
+  @Query("UPDATE offline_location_points SET latitude = :lat, longitude = :lng, address = :address, accuracyMeters = :accuracyMeters, source = :source WHERE id = :id")
+  suspend fun updateOfflineLocationResolved(id: Long, lat: Double, lng: Double, address: String, accuracyMeters: Float, source: String)
+
   @Query("DELETE FROM offline_location_points WHERE childId = :childId")
   suspend fun deleteOfflineLocationPointsForChild(childId: Long)
 
@@ -545,7 +551,7 @@ interface KidsGuardDao {
   @Query("DELETE FROM offline_activity_logs WHERE id NOT IN (SELECT id FROM offline_activity_logs WHERE childId = :childId ORDER BY timestamp DESC LIMIT 200) AND childId = :childId")
   suspend fun trimOfflineActivityLogs(childId: Long)
 
-  @Query("DELETE FROM offline_location_points WHERE id NOT IN (SELECT id FROM offline_location_points WHERE childId = :childId ORDER BY timestamp DESC LIMIT 120) AND childId = :childId")
+  @Query("DELETE FROM offline_location_points WHERE id NOT IN (SELECT id FROM offline_location_points WHERE childId = :childId ORDER BY timestamp DESC LIMIT 300) AND childId = :childId")
   suspend fun trimOfflineLocationPoints(childId: Long)
 
   @Query("DELETE FROM offline_screenshots WHERE id NOT IN (SELECT id FROM offline_screenshots WHERE childId = :childId ORDER BY timestamp DESC LIMIT 40) AND childId = :childId")

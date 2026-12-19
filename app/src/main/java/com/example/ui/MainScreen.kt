@@ -582,6 +582,7 @@ fun MainScreen(viewModel: ParentControlViewModel = viewModel()) {
             onTriggerSilentUpdate = { viewModel.triggerRemoteSilentUpdate(it) },
             onToggleMobileData = { viewModel.toggleChildMobileData(it) },
             onToggleGpsTracking = { viewModel.toggleChildGpsTracking(it) },
+            onToggleNetworkLocation = { viewModel.toggleChildNetworkLocation(it) },
             onTakeScreenshot = { viewModel.takeRemoteScreenshot(it) },
             onSendCloudCommand = { childId, cmd, payload -> viewModel.sendCustomCloudCommand(childId, cmd, payload) },
             networkState = networkState,
@@ -640,6 +641,7 @@ fun MainScreen(viewModel: ParentControlViewModel = viewModel()) {
             onAddGeofence = { name, lat, lng, radius, icon -> viewModel.addGeofence(name, lat, lng, radius, icon) },
             onDeleteGeofence = { viewModel.deleteGeofence(it) },
             onToggleGpsTracking = { viewModel.toggleChildGpsTracking(it) },
+            onToggleNetworkLocation = { viewModel.toggleChildNetworkLocation(it) },
             onEnableMobileData = { cid -> viewModel.setChildAllowMobileData(cid, true) },
             onRefreshLocation = {
               viewModel.requestFreshChildGps()

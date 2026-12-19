@@ -181,15 +181,25 @@ object RealtimeCloudRelay {
     return true
   }
 
-  // Авторитетные переключатели родителя (GPS, Wi-Fi+4G, Учёба, Лимит), которые телеметрия ребёнка НЕ имеет права сбрасывать
+  // Авторитетные переключатели родителя (GPS, Сеть/Вышки, Wi-Fi+4G, Учёба, Лимит), которые телеметрия ребёнка НЕ имеет права сбрасывать
   data class ParentAuthoritativeToggles(
     val allowMobileData: Boolean? = null,
     val gpsTrackingEnabled: Boolean? = null,
+    val networkLocationEnabled: Boolean? = null,
     val studyModeActive: Boolean? = null,
     val dailyScreenLimitMinutes: Int? = null,
     val updatedAtMs: Long = 0L
   )
   private val authoritativeParentToggles = ConcurrentHashMap<Long, ParentAuthoritativeToggles>()
+  private val geoToggleGraceUntilMs = ConcurrentHashMap<Long, Long>()
+
+  fun markGeoToggleGrace(childId: Long, durationMs: Long = 15_000L) {
+    if (childId <= 0L) return
+    val until = System.currentTimeMillis() + durationMs
+    geoToggleGraceUntilMs[childId] = until
+    val canon = try { resolveCanonicalChildId(childId) } catch (_: Exception) { childId }
+    if (canon > 0L) geoToggleGraceUntilMs[canon] = until
+  }
   // Авторитетные блокировки приложений родителя: "{childId}_{pkg}" -> Triple(isBlocked, dailyLimitMinutes, ts)
   private val authoritativeAppRules = ConcurrentHashMap<String, Triple<Boolean?, Int?, Long>>()
   @Volatile
@@ -377,7 +387,10 @@ object RealtimeCloudRelay {
     appVersion: String,
     cloudIsDeviceLocked: Boolean? = null,
     cloudLockUpdatedAtMs: Long = 0L,
-    cloudLockUpdatedByRole: String = ""
+    cloudLockUpdatedByRole: String = "",
+    cloudGpsEnabled: Boolean? = null,
+    cloudNetworkLocEnabled: Boolean? = null,
+    cloudGeoConfigUpdatedAtMs: Long = 0L
   ) {
     if (childId <= 0L || lastSeenMs <= 0L) return
     val canon = try { resolveCanonicalChildId(childId, pairingCode) } catch (_: Exception) { childId }
@@ -391,8 +404,6 @@ object RealtimeCloudRelay {
     if (canon > 0L) childStandbyStateMap[canon] = standbyInfo
 
     // Pro 16: Многородительская синхронизация блокировки из Firebase Firestore!
-    // Если Родитель №2 заблокировал телефон или ребёнок сам разблокировал его локально,
-    // Родитель №1 (и все остальные родители) мгновенно получают актуальное состояние без залипания до утра.
     val now = System.currentTimeMillis()
     if (cloudIsDeviceLocked != null && DirectP2pSocketEngine.currentRole != "CHILD") {
       val inLocalGrace = now < (lockToggleGraceUntilMs[childId] ?: 0L) || now < (lockToggleGraceUntilMs[canon] ?: 0L)
@@ -404,6 +415,22 @@ object RealtimeCloudRelay {
       if (!inLocalGrace && isNewerOrFirst) {
         setLocalAuthoritativeLock(childId, cloudIsDeviceLocked, incomingTs)
         persistParentLocalLockToRoomAsync(childId, cloudIsDeviceLocked)
+      }
+    }
+
+    // Pro 17: Многородительская синхронизация обоих режимов геолокации (GPS + Сеть/Вышки) из Firebase Firestore!
+    if ((cloudGpsEnabled != null || cloudNetworkLocEnabled != null) && DirectP2pSocketEngine.currentRole != "CHILD") {
+      val inGeoGrace = now < (geoToggleGraceUntilMs[childId] ?: 0L) || now < (geoToggleGraceUntilMs[canon] ?: 0L)
+      val curToggles = authoritativeParentToggles[childId] ?: authoritativeParentToggles[canon]
+      val curGeoTs = curToggles?.updatedAtMs ?: 0L
+      val incomingGeoTs = if (cloudGeoConfigUpdatedAtMs > 0L) cloudGeoConfigUpdatedAtMs else lastSeenMs
+      if (!inGeoGrace && (curToggles == null || incomingGeoTs > curGeoTs)) {
+        setAuthoritativeParentToggle(
+          childId = childId,
+          gpsTrackingEnabled = cloudGpsEnabled,
+          networkLocationEnabled = cloudNetworkLocEnabled
+        )
+        persistParentLocalGeoConfigToRoomAsync(childId, cloudGpsEnabled, cloudNetworkLocEnabled)
       }
     }
 
@@ -674,6 +701,7 @@ object RealtimeCloudRelay {
     childId: Long,
     allowMobileData: Boolean? = null,
     gpsTrackingEnabled: Boolean? = null,
+    networkLocationEnabled: Boolean? = null,
     studyModeActive: Boolean? = null,
     dailyScreenLimitMinutes: Int? = null
   ) {
@@ -686,6 +714,7 @@ object RealtimeCloudRelay {
       authoritativeParentToggles[tid] = prev.copy(
         allowMobileData = allowMobileData ?: prev.allowMobileData,
         gpsTrackingEnabled = gpsTrackingEnabled ?: prev.gpsTrackingEnabled,
+        networkLocationEnabled = networkLocationEnabled ?: prev.networkLocationEnabled,
         studyModeActive = studyModeActive ?: prev.studyModeActive,
         dailyScreenLimitMinutes = dailyScreenLimitMinutes ?: prev.dailyScreenLimitMinutes,
         updatedAtMs = now
@@ -694,6 +723,7 @@ object RealtimeCloudRelay {
         childrenCache[tid] = existing.copy(
           allowMobileData = allowMobileData ?: existing.allowMobileData,
           gpsTrackingEnabled = gpsTrackingEnabled ?: existing.gpsTrackingEnabled,
+          networkLocationEnabled = networkLocationEnabled ?: existing.networkLocationEnabled,
           studyModeActive = studyModeActive ?: existing.studyModeActive,
           dailyScreenLimitMinutes = dailyScreenLimitMinutes ?: existing.dailyScreenLimitMinutes
         )
@@ -994,6 +1024,22 @@ object RealtimeCloudRelay {
       try {
         val dao = com.example.data.local.KidsGuardDatabase.getDatabase(ctx).kidsGuardDao()
         dao.setChildDeviceLocked(childId, locked)
+      } catch (_: Exception) {}
+    }
+  }
+
+  private fun persistParentLocalGeoConfigToRoomAsync(
+    childId: Long,
+    gpsEnabled: Boolean?,
+    networkLocEnabled: Boolean?
+  ) {
+    val ctx = DirectP2pSocketEngine.appContext ?: return
+    if (DirectP2pSocketEngine.currentRole == "CHILD") return
+    kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+      try {
+        val dao = com.example.data.local.KidsGuardDatabase.getDatabase(ctx).kidsGuardDao()
+        if (gpsEnabled != null) dao.setChildGpsTrackingEnabled(childId, gpsEnabled)
+        if (networkLocEnabled != null) dao.setChildNetworkLocationEnabled(childId, networkLocEnabled)
       } catch (_: Exception) {}
     }
   }
@@ -1482,11 +1528,12 @@ object RealtimeCloudRelay {
 
         if (!isFromChild) {
           // Пакет от родителя: фиксируем авторитетные переключатели родителя
-          if (msg.has("allowMobileData") || msg.has("gpsTrackingEnabled") || msg.has("studyModeActive") || msg.has("dailyScreenLimitMinutes")) {
+          if (msg.has("allowMobileData") || msg.has("gpsTrackingEnabled") || msg.has("networkLocationEnabled") || msg.has("studyModeActive") || msg.has("dailyScreenLimitMinutes")) {
             val prevToggles = authoritativeParentToggles[id] ?: ParentAuthoritativeToggles()
             authoritativeParentToggles[id] = prevToggles.copy(
               allowMobileData = if (msg.has("allowMobileData")) msg.optBoolean("allowMobileData", false) else prevToggles.allowMobileData,
               gpsTrackingEnabled = if (msg.has("gpsTrackingEnabled")) msg.optBoolean("gpsTrackingEnabled", false) else prevToggles.gpsTrackingEnabled,
+              networkLocationEnabled = if (msg.has("networkLocationEnabled")) msg.optBoolean("networkLocationEnabled", true) else prevToggles.networkLocationEnabled,
               studyModeActive = if (msg.has("studyModeActive")) msg.optBoolean("studyModeActive", false) else prevToggles.studyModeActive,
               dailyScreenLimitMinutes = if (msg.has("dailyScreenLimitMinutes")) msg.optInt("dailyScreenLimitMinutes", 120) else prevToggles.dailyScreenLimitMinutes,
               updatedAtMs = now
@@ -1593,6 +1640,12 @@ object RealtimeCloudRelay {
           prev != null -> prev.gpsTrackingEnabled
           else -> msg.optBoolean("gpsTrackingEnabled", false)
         }
+        val resolvedNetworkLoc = when {
+          !isFromChild && msg.has("networkLocationEnabled") -> msg.optBoolean("networkLocationEnabled", true)
+          parentToggles?.networkLocationEnabled != null -> parentToggles.networkLocationEnabled
+          prev != null -> prev.networkLocationEnabled
+          else -> msg.optBoolean("networkLocationEnabled", true)
+        }
         val resolvedDailyLimit = when {
           !isFromChild && msg.has("dailyScreenLimitMinutes") -> msg.optInt("dailyScreenLimitMinutes", 120)
           parentToggles?.dailyScreenLimitMinutes != null -> parentToggles.dailyScreenLimitMinutes
@@ -1622,6 +1675,7 @@ object RealtimeCloudRelay {
           studyModeActive = resolvedStudyMode,
           allowMobileData = resolvedAllowMobileData,
           gpsTrackingEnabled = resolvedGpsTracking,
+          networkLocationEnabled = resolvedNetworkLoc,
           colorHex = msg.optLong("colorHex", prev?.colorHex ?: if (id % 2L == 1L) 0xFF0EA5E9 else 0xFF10B981),
           appVersion = resolvedAppVersion,
           updatePending = resolvedUpdatePending,
@@ -1778,6 +1832,12 @@ object RealtimeCloudRelay {
             val pt = authoritativeParentToggles[id] ?: ParentAuthoritativeToggles()
             authoritativeParentToggles[id] = pt.copy(gpsTrackingEnabled = v, updatedAtMs = now)
           }
+          if (msg.has("networkLocationEnabled")) {
+            val v = msg.optBoolean("networkLocationEnabled", updated.networkLocationEnabled)
+            updated = updated.copy(networkLocationEnabled = v)
+            val pt = authoritativeParentToggles[id] ?: ParentAuthoritativeToggles()
+            authoritativeParentToggles[id] = pt.copy(networkLocationEnabled = v, updatedAtMs = now)
+          }
           if (msg.has("dailyScreenLimitMinutes")) {
             val v = msg.optInt("dailyScreenLimitMinutes", updated.dailyScreenLimitMinutes)
             updated = updated.copy(dailyScreenLimitMinutes = v)
@@ -1789,6 +1849,7 @@ object RealtimeCloudRelay {
             updated = updated.copy(
               allowMobileData = pt.allowMobileData ?: updated.allowMobileData,
               gpsTrackingEnabled = pt.gpsTrackingEnabled ?: updated.gpsTrackingEnabled,
+              networkLocationEnabled = pt.networkLocationEnabled ?: updated.networkLocationEnabled,
               studyModeActive = pt.studyModeActive ?: updated.studyModeActive,
               dailyScreenLimitMinutes = pt.dailyScreenLimitMinutes ?: updated.dailyScreenLimitMinutes
             )
@@ -2383,6 +2444,7 @@ object RealtimeCloudRelay {
     val parentToggles = authoritativeParentToggles[resolvedId]
     val resolvedAllowMobileData = if (!isChildDevice) child.allowMobileData else (parentToggles?.allowMobileData ?: existing?.allowMobileData ?: child.allowMobileData)
     val resolvedGpsTracking = if (!isChildDevice) child.gpsTrackingEnabled else (parentToggles?.gpsTrackingEnabled ?: existing?.gpsTrackingEnabled ?: child.gpsTrackingEnabled)
+    val resolvedNetworkLoc = if (!isChildDevice) child.networkLocationEnabled else (parentToggles?.networkLocationEnabled ?: existing?.networkLocationEnabled ?: child.networkLocationEnabled)
     val resolvedStudyMode = if (!isChildDevice) child.studyModeActive else (parentToggles?.studyModeActive ?: existing?.studyModeActive ?: child.studyModeActive)
     val resolvedDailyLimit = if (!isChildDevice) child.dailyScreenLimitMinutes else (parentToggles?.dailyScreenLimitMinutes ?: existing?.dailyScreenLimitMinutes ?: child.dailyScreenLimitMinutes)
 
@@ -2395,6 +2457,7 @@ object RealtimeCloudRelay {
       isDeviceLocked = resolvedLock,
       allowMobileData = resolvedAllowMobileData,
       gpsTrackingEnabled = resolvedGpsTracking,
+      networkLocationEnabled = resolvedNetworkLoc,
       studyModeActive = resolvedStudyMode,
       dailyScreenLimitMinutes = resolvedDailyLimit,
       lastLocationLat = lat,
@@ -2426,6 +2489,7 @@ object RealtimeCloudRelay {
       put("studyModeActive", updated.studyModeActive)
       put("allowMobileData", updated.allowMobileData)
       put("gpsTrackingEnabled", updated.gpsTrackingEnabled)
+      put("networkLocationEnabled", updated.networkLocationEnabled)
       put("appVersion", updated.appVersion)
       put("updatePending", updated.updatePending)
       put("colorHex", updated.colorHex)
@@ -2469,6 +2533,7 @@ object RealtimeCloudRelay {
         put("studyModeActive", child.studyModeActive)
         put("allowMobileData", child.allowMobileData)
         put("gpsTrackingEnabled", child.gpsTrackingEnabled)
+        put("networkLocationEnabled", child.networkLocationEnabled)
         put("appVersion", child.appVersion)
         put("updatePending", child.updatePending)
         put("colorHex", child.colorHex)
@@ -2501,6 +2566,7 @@ object RealtimeCloudRelay {
         put("studyModeActive", child.studyModeActive)
         put("allowMobileData", child.allowMobileData)
         put("gpsTrackingEnabled", child.gpsTrackingEnabled)
+        put("networkLocationEnabled", child.networkLocationEnabled)
         put("appVersion", child.appVersion)
         put("updatePending", child.updatePending)
         put("colorHex", child.colorHex)
@@ -2673,6 +2739,7 @@ object RealtimeCloudRelay {
         childId = targetId,
         allowMobileData = fields["allowMobileData"] as? Boolean,
         gpsTrackingEnabled = fields["gpsTrackingEnabled"] as? Boolean,
+        networkLocationEnabled = fields["networkLocationEnabled"] as? Boolean,
         studyModeActive = fields["studyModeActive"] as? Boolean,
         dailyScreenLimitMinutes = fields["dailyScreenLimitMinutes"] as? Int
       )
@@ -2932,6 +2999,7 @@ object RealtimeCloudRelay {
       studyModeActive = relayChild?.studyModeActive ?: child.studyModeActive,
       allowMobileData = relayChild?.allowMobileData ?: child.allowMobileData,
       gpsTrackingEnabled = relayChild?.gpsTrackingEnabled ?: child.gpsTrackingEnabled,
+      networkLocationEnabled = relayChild?.networkLocationEnabled ?: child.networkLocationEnabled,
       dailyScreenLimitMinutes = relayChild?.dailyScreenLimitMinutes ?: child.dailyScreenLimitMinutes,
       usedScreenTimeMinutes = relayChild?.usedScreenTimeMinutes ?: child.usedScreenTimeMinutes,
       appVersion = cleanVer,
@@ -3011,6 +3079,29 @@ object RealtimeCloudRelay {
               context = ctx,
               rawPairingCode = cmdAuthCode,
               isLocked = (commandType == "LOCK"),
+              updatedAtMs = now
+            )
+          }
+          if (commandType == "GPS_TRACKING_ON" || commandType == "GPS_TRACKING_OFF" ||
+            commandType == "NETWORK_LOC_ON" || commandType == "NETWORK_LOC_OFF"
+          ) {
+            val curChild = getCachedChild(targetId)
+            val curAuth = getAuthoritativeParentToggle(targetId)
+            val gpsVal = when (commandType) {
+              "GPS_TRACKING_ON" -> true
+              "GPS_TRACKING_OFF" -> false
+              else -> curAuth?.gpsTrackingEnabled ?: curChild?.gpsTrackingEnabled ?: false
+            }
+            val netVal = when (commandType) {
+              "NETWORK_LOC_ON" -> true
+              "NETWORK_LOC_OFF" -> false
+              else -> curAuth?.networkLocationEnabled ?: curChild?.networkLocationEnabled ?: true
+            }
+            FirestoreCloudBridge.publishParentGeoConfigSync(
+              context = ctx,
+              rawPairingCode = cmdAuthCode,
+              gpsEnabled = gpsVal,
+              networkEnabled = netVal,
               updatedAtMs = now
             )
           }
@@ -3278,7 +3369,8 @@ object RealtimeCloudRelay {
     lng: Double,
     address: String,
     speedKmh: Float,
-    timestamp: Long
+    timestamp: Long,
+    source: String = "NETWORK"
   ) {
     val targetId = resolveCanonicalChildId(if (childId > 0L) childId else 1L)
     val list = historyCache.getOrPut(targetId) { mutableListOf() }
@@ -3287,7 +3379,8 @@ object RealtimeCloudRelay {
       longitude = lng,
       timestamp = timestamp,
       title = address,
-      speedKmh = speedKmh
+      speedKmh = speedKmh,
+      source = source
     )
     synchronized(list) {
       list.add(crumb)
@@ -3303,6 +3396,7 @@ object RealtimeCloudRelay {
       put("lng", lng)
       put("address", address)
       put("speedKmh", speedKmh.toDouble())
+      put("source", source)
       put("timestamp", timestamp)
     }
     DirectP2pSocketEngine.publishTcpSocketPacket(

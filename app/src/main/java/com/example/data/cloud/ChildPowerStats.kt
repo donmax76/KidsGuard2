@@ -124,5 +124,56 @@ object ChildPowerStats {
     _byChild.value = updated
   }
 
+  /**
+   * Обновляет диагностическую строку GPS/Сети напрямую из облачного снимка Firebase Firestore
+   * (чтобы статус обновлялся мгновенно, даже если P2P-сокет сейчас спит).
+   */
+  fun updateFromFirestoreDiag(
+    childId: Long,
+    gpsStatusCode: String,
+    gpsStatusLabel: String,
+    gpsProvider: String = "",
+    networkType: String = ""
+  ) {
+    if (childId <= 0L) return
+    if (gpsStatusCode.isBlank() && gpsStatusLabel.isBlank()) return
+    val canon = try { RealtimeCloudRelay.resolveCanonicalChildId(childId) } catch (_: Exception) { childId }
+    applyParsedSnapshot(
+      id = childId,
+      rawId = childId,
+      canonicalId = canon,
+      gpsStatusCode = gpsStatusCode,
+      gpsStatusLabel = gpsStatusLabel,
+      gpsProvider = gpsProvider,
+      networkType = networkType
+    )
+  }
+
+  /**
+   * Мгновенно сбрасывает устаревшую надпись «GPS выключен родителем» на телефоне родителя,
+   * как только родитель переключил кнопку «GPS (спутники)» или «По сети и вышкам».
+   */
+  fun setOptimisticGeoStatus(
+    childId: Long,
+    gpsEnabled: Boolean,
+    networkEnabled: Boolean
+  ) {
+    if (childId <= 0L) return
+    val (code, label) = when {
+      gpsEnabled && networkEnabled -> "WAITING_FIX" to "Включён режим GPS + Сеть — запрос координат..."
+      gpsEnabled -> "WAITING_FIX" to "Включён GPS (спутники) — поиск сигнала..."
+      networkEnabled -> "WAITING_FIX" to "Включён режим «По сети/вышкам» — запрос координат..."
+      else -> "GPS_DISABLED_BY_PARENT" to "Геолокация выключена родителем (GPS и Сеть)"
+    }
+    val canon = try { RealtimeCloudRelay.resolveCanonicalChildId(childId) } catch (_: Exception) { childId }
+    applyParsedSnapshot(
+      id = childId,
+      rawId = childId,
+      canonicalId = canon,
+      gpsStatusCode = code,
+      gpsStatusLabel = label
+    )
+  }
+
   fun snapshotFor(childId: Long): Snapshot? = _byChild.value[childId]
 }
