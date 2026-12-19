@@ -17,6 +17,7 @@ import com.example.service.KidsGuardAccessibilityService
 object XiaomiDiagnosticsHelper {
   private const val PREFS_NAME = "kidsguard_xiaomi_diag"
   private const val KEY_LAST_REPORTED_EXIT_TS = "last_reported_exit_ts"
+  private const val KEY_LAST_LOGGED_DEBUGGER_EXIT_TS = "last_logged_debugger_exit_ts"
 
   data class DeviceHealthSnapshot(
     val isXiaomi: Boolean = false,
@@ -238,6 +239,70 @@ object XiaomiDiagnosticsHelper {
         .edit()
         .putLong(KEY_LAST_REPORTED_EXIT_TS, exitTimestampMs)
         .apply()
+    } catch (_: Exception) {}
+  }
+
+  internal fun shouldLogProcessExitReasonToDebugger(
+    reasonCode: Int,
+    exitTsMs: Long,
+    lastLoggedTsMs: Long
+  ): Boolean {
+    return reasonCode != 0 && exitTsMs > 0L && exitTsMs > lastLoggedTsMs
+  }
+
+  /**
+   * Pro 20: Единожды записывает последнюю системную причину завершения процесса (Android 11+ ApplicationExitInfo)
+   * в общий диагностический журнал DeviceControlDebugger, чтобы родитель видел в логах,
+   * убила ли фоновую службу система (PowerKeeper / Freezer / LMK / пользователь).
+   */
+  fun logLatestExitReasonToDebuggerOnce(context: Context) {
+    try {
+      val appCtx = context.applicationContext
+      val isXiaomi = try {
+        DeviceSecurityPermissionHelper.isXiaomiDevice()
+      } catch (_: Exception) {
+        false
+      }
+      val am = appCtx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+      val (exitCode, exitText, exitTs) = readLatestProcessExitInfo(appCtx, am, isXiaomi)
+      val prefs = appCtx
+        .createDeviceProtectedStorageContext()
+        .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      val prevLoggedTs = prefs.getLong(KEY_LAST_LOGGED_DEBUGGER_EXIT_TS, 0L)
+      if (!shouldLogProcessExitReasonToDebugger(exitCode, exitTs, prevLoggedTs)) return
+
+      prefs.edit().putLong(KEY_LAST_LOGGED_DEBUGGER_EXIT_TS, exitTs).apply()
+
+      val pm = appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+      val batteryOptIgnored = try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+          pm?.isIgnoringBatteryOptimizations(appCtx.packageName) == true
+        } else true
+      } catch (_: Exception) {
+        true
+      }
+      val bgRestricted = try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+          am?.isBackgroundRestricted == true
+        } else false
+      } catch (_: Exception) {
+        false
+      }
+      val battLabel = if (batteryOptIgnored) "OK" else "ОГРАНИЧЕНО"
+      val bgLabel = if (bgRestricted) "ОГРАНИЧЕН" else "OK"
+      val status = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+        exitCode == ApplicationExitInfo.REASON_PACKAGE_UPDATED
+      ) {
+        "SUCCESS"
+      } else {
+        "BLOCKED"
+      }
+      DeviceControlDebugger.logEvent(
+        action = "ПРИЧИНА_ОСТАНОВКИ_ФОНА",
+        details = "$exitText | Питание=$battLabel | Фон=$bgLabel",
+        status = status,
+        source = "CHILD"
+      )
     } catch (_: Exception) {}
   }
 }

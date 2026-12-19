@@ -105,7 +105,8 @@ fun ChildPermissionsSetupDialog(
   var openedXiaomiBatterySettings by remember { mutableStateOf(false) }
   var isDeviceAdminGranted by remember { mutableStateOf(DeviceSecurityPermissionHelper.isDeviceAdminActive(context)) }
   var isDnsVpnPrepared by remember { mutableStateOf(com.example.service.KidsGuardDnsFilterVpnService.isVpnPrepared(context)) }
-  var miuiAutostartDone by remember { mutableStateOf(com.example.util.BootPrefs.isMiuiStepDone(context, "autostart")) }
+  var bgUpdateBlocked by remember { mutableStateOf(com.example.util.BootPrefs.wasBackgroundStartBlockedAfterLastUpdate(context)) }
+  var miuiAutostartDone by remember { mutableStateOf(com.example.util.BootPrefs.isMiuiStepDone(context, "autostart") && !bgUpdateBlocked) }
   var miuiBatteryDone by remember { mutableStateOf(com.example.util.BootPrefs.isMiuiStepDone(context, "battery")) }
   var miuiOtherPermsDone by remember { mutableStateOf(com.example.util.BootPrefs.isMiuiStepDone(context, "other_perms")) }
   var miuiRecentsLockDone by remember { mutableStateOf(com.example.util.BootPrefs.isMiuiStepDone(context, "recents_lock")) }
@@ -126,6 +127,10 @@ fun ChildPermissionsSetupDialog(
     isBatteryIgnored = DeviceSecurityPermissionHelper.isBatteryOptimizationEffectivelyGranted(context)
     isDeviceAdminGranted = DeviceSecurityPermissionHelper.isDeviceAdminActive(context)
     isDnsVpnPrepared = com.example.service.KidsGuardDnsFilterVpnService.isVpnPrepared(context)
+    bgUpdateBlocked = com.example.util.BootPrefs.wasBackgroundStartBlockedAfterLastUpdate(context)
+    if (bgUpdateBlocked) {
+      miuiAutostartDone = false
+    }
   }
 
   // Launcher for MediaProjection (Real-Time Screen Streaming & Video Capture)
@@ -330,20 +335,34 @@ fun ChildPermissionsSetupDialog(
                   OutlinedButton(
                     onClick = {
                       miuiAutostartDone = true
+                      bgUpdateBlocked = false
+                      com.example.util.BootPrefs.clearBackgroundStartBlockedFlag(context)
                       com.example.util.BootPrefs.setMiuiStepDone(context, "autostart", true)
                       DeviceSecurityPermissionHelper.openXiaomiAutostartSettings(context)
                     },
                     shape = RoundedCornerShape(10.dp),
                     border = androidx.compose.foundation.BorderStroke(
-                      1.dp,
-                      if (miuiAutostartDone) EmeraldShield else CyanLight
+                      width = if (bgUpdateBlocked && !miuiAutostartDone) 1.5.dp else 1.dp,
+                      color = when {
+                        miuiAutostartDone -> EmeraldShield
+                        bgUpdateBlocked -> Color(0xFFF43F5E)
+                        else -> CyanLight
+                      }
                     ),
                     modifier = Modifier.fillMaxWidth()
                   ) {
                     Text(
-                      text = if (miuiAutostartDone) "✓ 1. Автозапуск в фоне (MIUI Autostart) — проверено" else "1. Включить «Автозапуск в фоне» (MIUI Autostart)",
+                      text = when {
+                        miuiAutostartDone -> "✓ 1. Автозапуск в фоне (MIUI / HyperOS) — проверено"
+                        bgUpdateBlocked -> "⚠️ 1. Включить «Автозапуск в фоне» — система блокировала старт!"
+                        else -> "1. Включить «Автозапуск в фоне» (MIUI / HyperOS)"
+                      },
                       fontSize = 10.5.sp,
-                      color = if (miuiAutostartDone) EmeraldShieldLight else CyanLight,
+                      color = when {
+                        miuiAutostartDone -> EmeraldShieldLight
+                        bgUpdateBlocked -> Color(0xFFFBBF24)
+                        else -> CyanLight
+                      },
                       fontWeight = FontWeight.Bold
                     )
                   }

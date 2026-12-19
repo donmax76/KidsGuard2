@@ -722,6 +722,7 @@ class KidsGuardBackgroundService : Service() {
         com.example.data.cloud.DirectP2pSocketEngine.startEngine("CHILD", activeChildId)
       } catch (_: Exception) {}
       com.example.util.CoreEngineHotUpdater.initializeHotCore(applicationContext)
+      com.example.util.XiaomiDiagnosticsHelper.logLatestExitReasonToDebuggerOnce(applicationContext)
 
       // Сохраняем минимальный boot-конфиг и кэш кода привязки в Device Protected Storage и RealtimeCloudRelay,
       // чтобы сразу после обновления APK телефон соединялся с родителем в фоне БЕЗ открытия главного окна!
@@ -730,8 +731,13 @@ class KidsGuardBackgroundService : Service() {
         val bootChild = dao.getChildByIdOnce(activeChildId) ?: dao.getAllChildrenOnce().firstOrNull()
         val resolvedCode = bootChild?.pairingCode?.trim()?.takeIf { it.length >= 6 }
           ?: com.example.util.BootPrefs.getPairingCode(applicationContext)
-        val migratedMobile = com.example.util.BootPrefs.consumeV3337EnableMobileDataMigrationOnce(applicationContext)
-        val effectiveAllowMobile = if (migratedMobile) true else (bootChild?.allowMobileData ?: true)
+        val migratedLegacy = com.example.util.BootPrefs.consumeV3337EnableMobileDataMigrationOnce(applicationContext)
+        val migratedPro20 = com.example.util.BootPrefs.consumePro20EnableMobileDataMigrationOnce(applicationContext)
+        val migratedMobile = migratedLegacy || migratedPro20
+        val effectiveAllowMobile = com.example.util.BootPrefs.resolveEffectiveAllowMobileDataForPro20(
+          migratedPro20Now = migratedMobile,
+          persistedAllowMobile = bootChild?.allowMobileData ?: true
+        )
         if (migratedMobile && bootChild != null && !bootChild.allowMobileData) {
           try { dao.updateChild(bootChild.copy(allowMobileData = true)) } catch (_: Exception) {}
         }
@@ -2482,6 +2488,16 @@ class KidsGuardBackgroundService : Service() {
     }
     try {
       unregisterReceiver(dozeHeartbeatReceiver)
+    } catch (_: Exception) {
+    }
+    // Pro 20: Если фоновый сервис ребёнка был неожиданно выгружен системой (MIUI/PowerKeeper/LMK),
+    // немедленно взводим быстрый Watchdog (15с) и JobScheduler (5с) для автоматического самовосстановления.
+    try {
+      val cfg = com.example.util.BootPrefs.load(applicationContext)
+      if (cfg.role == "CHILD" || cfg.permanentHardwareRole == "CHILD") {
+        com.example.receiver.KidsGuardWatchdogReceiver.scheduleWatchdog(applicationContext, 15_000L)
+        KidsGuardBootJobService.scheduleImmediateNetworkWake(applicationContext, 5_000L)
+      }
     } catch (_: Exception) {
     }
     super.onDestroy()

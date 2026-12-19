@@ -142,6 +142,19 @@ object DeviceControlDebugger {
     forceLogInternal(action, details, status, source, appVersion)
   }
 
+  internal fun formatA11ySnapshotLabel(
+    a11yLive: Boolean,
+    a11ySettingInSecure: Boolean,
+    effectiveOk: Boolean
+  ): String {
+    return when {
+      a11yLive -> "OK"
+      effectiveOk && a11ySettingInSecure -> "ЗАПУСК"
+      effectiveOk -> "ЗАПУСК"
+      else -> "НЕТ"
+    }
+  }
+
   /**
    * Записывает полный срез всех текущих параметров устройства (заряд, сеть, сокеты,
    * блокировка, сирена, разрешения, активная роль и версия программы).
@@ -164,9 +177,52 @@ object DeviceControlDebugger {
       val p2pStatus = com.example.data.cloud.DirectP2pSocketEngine.status.value
       val isLocked = DeviceTotalLockManager.isCurrentlyLocked
       val isSiren = SoundAlertManager.isSirenActive.value
-      val a11yOk = DeviceSecurityPermissionHelper.isAccessibilityServiceEnabled(ctx)
+      val a11yLive = com.example.service.KidsGuardAccessibilityService.instance != null
+      val a11ySetting = try {
+        DeviceSecurityPermissionHelper.isAccessibilityServiceInSecureSettings(ctx)
+      } catch (_: Exception) {
+        false
+      }
+      val userUnlocked = try {
+        DeviceSecurityPermissionHelper.isUserUnlockedNow(ctx)
+      } catch (_: Exception) {
+        true
+      }
+      val msSinceUnlock = try {
+        DeviceSecurityPermissionHelper.markAndGetMsSinceFirstUnlock(ctx, now)
+      } catch (_: Exception) {
+        0L
+      }
+      val (a11yEffectiveOk, _) = DeviceSecurityPermissionHelper.resolveA11yPermissionStatus(
+        a11yLive = a11yLive,
+        a11ySettingInSecure = a11ySetting,
+        isUserUnlocked = userUnlocked,
+        msSinceFirstUnlock = msSinceUnlock,
+        processUptimeMs = DeviceSecurityPermissionHelper.getProcessUptimeMs(now)
+      )
+      val a11yLabel = formatA11ySnapshotLabel(
+        a11yLive = a11yLive,
+        a11ySettingInSecure = a11ySetting,
+        effectiveOk = a11yEffectiveOk
+      )
       val overlayOk = DeviceSecurityPermissionHelper.isOverlayPermissionGranted(ctx)
       val usageOk = DeviceSecurityPermissionHelper.hasUsageStatsPermission(ctx)
+      val batteryOptOk = try {
+        DeviceSecurityPermissionHelper.isBatteryOptimizationEffectivelyGranted(ctx)
+      } catch (_: Exception) {
+        true
+      }
+      val bgRestricted = try {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+          val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+          am?.isBackgroundRestricted == true
+        } else {
+          false
+        }
+      } catch (_: Exception) {
+        false
+      }
+      val powerOk = batteryOptOk && !bgRestricted
       val cachedChild = com.example.data.cloud.RealtimeCloudRelay.getCachedChild(childId)
       val wifi4gMode = if (cachedChild?.allowMobileData != false) "Wi-Fi+4G" else "Только Wi-Fi"
       val gpsMode = if (cachedChild?.gpsTrackingEnabled != false) "ВКЛ" else "ВЫКЛ"
@@ -185,9 +241,10 @@ object DeviceControlDebugger {
         append(" | РежимСети=").append(wifi4gMode)
         append(" | GPS=").append(gpsMode)
         append(" | Учёба=").append(studyMode)
-        append(" | Доступы=[A11y=").append(if (a11yOk) "OK" else "НЕТ")
+        append(" | Доступы=[A11y=").append(a11yLabel)
         append(", Окно=").append(if (overlayOk) "OK" else "НЕТ")
-        append(", Usage=").append(if (usageOk) "OK" else "НЕТ").append("]")
+        append(", Usage=").append(if (usageOk) "OK" else "НЕТ")
+        append(", Питание=").append(if (powerOk) "OK" else "ОГРАНИЧЕНО").append("]")
       }
       forceLogInternal(
         action = "СРЕЗ_ПАРАМЕТРОВ",

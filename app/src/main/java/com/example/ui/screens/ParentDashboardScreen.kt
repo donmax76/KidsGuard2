@@ -167,6 +167,7 @@ fun ParentDashboardScreen(
     childLastSeenMap[childId] ?: com.example.data.cloud.RealtimeCloudRelay.getChildLastSeenMs(childId)
   } ?: 0L
   val cloudConnected by com.example.data.cloud.FirestoreCloudBridge.cloudConnectedFlow.collectAsState()
+  val cloudDiagStatus by com.example.data.cloud.FirestoreCloudBridge.cloudDiagnosticStatusFlow.collectAsState()
   val xiaomiHealthMap by com.example.data.cloud.FirestoreCloudBridge.xiaomiHealthByChildFlow.collectAsState()
   val activeXiaomiHealth = currentChild?.id?.let { cid -> xiaomiHealthMap[cid] }
   val queuedCmdMap by com.example.data.cloud.FirestoreCloudBridge.queuedCommandByChildFlow.collectAsState()
@@ -222,7 +223,7 @@ fun ParentDashboardScreen(
             val wanSummary = com.example.data.cloud.DirectP2pSocketEngine.getConnectedChildWanSummary()
             com.example.util.DeviceControlDebugger.logEvent(
               action = "БУДИЛЬНИК_РЕБЁНКА",
-              details = "Облачный пинг Firebase + переподключение MQTT для «$cName» (#$cid, код=$pCode). Firebase=${if (cloudConnected) "ДА" else "ОЖИД"}, Каналы=$wanSummary, LAN=${if (p2pSt.isLanSocketConnected) "ДА" else "НЕТ"}",
+              details = "Облачный пинг Firebase + переподключение MQTT для «$cName» (#$cid, код=$pCode). Firebase=${if (cloudConnected) "ДА" else "ОЖИД ($cloudDiagStatus)"}, Каналы=$wanSummary, LAN=${if (p2pSt.isLanSocketConnected) "ДА" else "НЕТ"}",
               status = "INFO",
               source = "FIREBASE"
             )
@@ -234,8 +235,8 @@ fun ParentDashboardScreen(
             ).show()
             val needHardReset = !childIsOnline
             pingScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-              // Pro 19: Сначала мгновенно обновляем статус из сервера Firebase и ставим PING(WAKE) + WAKE_P2P_BROKER
-              // в облачную очередь БЕЗ ожидания 6.5с переподключения MQTT на стороне родителя!
+              // Pro 20: Принудительно перепроверяем Firebase-подключение и сразу тянем статус с сервера
+              com.example.data.cloud.FirestoreCloudBridge.verifyOrRetryConnection(localContext, force = true)
               if (pCode.length >= 6) {
                 com.example.data.cloud.FirestoreCloudBridge.refreshParentPresenceFromServer(localContext, cid, pCode)
               }

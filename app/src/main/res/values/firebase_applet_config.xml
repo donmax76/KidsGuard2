@@ -1,4 +1,9 @@
 <?xml version="1.0" encoding="utf-8" standalone="no"?>
 <resources>
     <string name="firestore_database_id" translatable="false">ai-studio-android-kidsguar-eb6ecfcf-afa9-4665-bff2-f057402e5c1f</string>
+    <string name="firebase_project_id" translatable="false">gen-lang-client-0664045019</string>
+    <string name="firebase_application_id" translatable="false">1:255421920761:android:f8efc525961314aa517928</string>
+    <string name="firebase_api_key" translatable="false">AIzaSyB0gCjqyVEyzGR3l_RkbV2S_imOoo8oVYs</string>
+    <string name="firebase_gcm_sender_id" translatable="false">255421920761</string>
+    <string name="firebase_storage_bucket" translatable="false">gen-lang-client-0664045019.appspot.com</string>
 </resources>

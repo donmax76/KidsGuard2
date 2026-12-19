@@ -671,13 +671,28 @@ object DeviceSecurityPermissionHelper {
     }
   }
 
-  /** Шаг 1 Xiaomi/MIUI: открывает «Автозапуск в фоне» (без него MIUI не запускает приложение после разряда до 0%). */
+  /** Шаг 1 Xiaomi/MIUI/HyperOS: открывает «Автозапуск в фоне» (без него система блокирует фоновый старт после обновлений и разряда). */
   fun openXiaomiAutostartSettings(context: Context) {
     prepareSystemSettingsSetup()
+    val pkg = context.packageName
     val candidates = listOf(
-      Intent().setComponent(ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity")),
-      Intent("miui.intent.action.OP_AUTO_START").addCategory(Intent.CATEGORY_DEFAULT),
-      Intent().setComponent(ComponentName("com.miui.securitycenter", "com.miui.permcenter.MainAcitivty"))
+      Intent().apply {
+        setComponent(ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity"))
+        putExtra("extra_pkgname", pkg)
+        putExtra("package_name", pkg)
+      },
+      Intent().apply {
+        setComponent(ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.BackgroundStartActivity"))
+        putExtra("extra_pkgname", pkg)
+        putExtra("package_name", pkg)
+      },
+      Intent("miui.intent.action.OP_AUTO_START").apply {
+        addCategory(Intent.CATEGORY_DEFAULT)
+        putExtra("extra_pkgname", pkg)
+        putExtra("package_name", pkg)
+      },
+      Intent().setComponent(ComponentName("com.miui.securitycenter", "com.miui.permcenter.MainAcitivty")),
+      Intent().setComponent(ComponentName("com.miui.securitycenter", "com.miui.permcenter.MainActivity"))
     )
     for (intent in candidates) {
       try {
@@ -685,7 +700,7 @@ object DeviceSecurityPermissionHelper {
         context.startActivity(intent)
         Toast.makeText(
           context,
-          "Найдите KidsGuard в списке и включите «Автозапуск в фоне»!",
+          "Найдите KidsGuard в списке и включите «Автозапуск» / «Автозапуск в фоне» (MIUI / HyperOS)!",
           Toast.LENGTH_LONG
         ).show()
         return

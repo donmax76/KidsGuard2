@@ -119,6 +119,7 @@ class MainActivity : ComponentActivity() {
         com.example.data.cloud.DirectP2pSocketEngine.startEngine("PARENT")
         com.example.data.cloud.RealtimeCloudRelay.hydrateCacheFromLocalDbIfEmpty()
 
+        com.example.data.cloud.FirestoreCloudBridge.verifyOrRetryConnection(applicationContext, force = false)
         val allChildren = dao.getAllChildrenOnce()
         allChildren.forEach { child ->
           val code = child.pairingCode.trim()
@@ -185,7 +186,12 @@ class MainActivity : ComponentActivity() {
             applicationContext,
             BuildConfig.VERSION_CODE
           )
+          // Pro 20: Логируем точную системную причину предыдущего завершения процесса (ApplicationExitInfo)
+          // прямо в общий журнал родителя (работает и по P2P/MQTT, и по Firebase!).
+          com.example.util.XiaomiDiagnosticsHelper.logLatestExitReasonToDebuggerOnce(applicationContext)
           if (bgStartBlocked) {
+            // Сбрасываем старую галочку «✓ проверено», раз MIUI реально заблокировала автозапуск!
+            com.example.util.BootPrefs.setMiuiStepDone(applicationContext, "autostart", false)
             com.example.util.DeviceControlDebugger.logEvent(
               "MIUI_АВТОЗАПУСК_ЗАБЛОКИРОВАН",
               "После обновления до v${BuildConfig.VERSION_NAME} система не запустила KidsGuard в фоне до ручного открытия — требуется «Автозапуск» и «Питание: нет ограничений»",
@@ -200,6 +206,8 @@ class MainActivity : ComponentActivity() {
               minIntervalMs = 60L * 60L * 1000L
             )
           }
+          com.example.receiver.KidsGuardWatchdogReceiver.scheduleWatchdog(applicationContext)
+          com.example.service.KidsGuardBootJobService.scheduleAll(applicationContext)
           com.example.util.ChildUpdatePromptOverlay.clearPendingReadyUpdate(applicationContext)
           com.example.util.ScreenShotManager.restorePersistentLiveStreamState(applicationContext)
           KidsGuardBackgroundService.start(

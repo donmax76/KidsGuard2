@@ -127,6 +127,30 @@ fun ChildModeScreen(
   var showVpsPinDialog by remember { mutableStateOf(false) }
   var vpsPinInput by remember { mutableStateOf("") }
   var vpsPinError by remember { mutableStateOf(false) }
+  val isXiaomiDevice = remember { com.example.util.DeviceSecurityPermissionHelper.isXiaomiDevice() }
+  var xiaomiAutostartBannerDismissed by remember { mutableStateOf(false) }
+  var xiaomiAutostartRefreshTick by remember { mutableIntStateOf(0) }
+  val isBgStartBlockedAfterUpdate = remember(xiaomiAutostartRefreshTick) {
+    com.example.util.BootPrefs.wasBackgroundStartBlockedAfterLastUpdate(context)
+  }
+  val isBatteryOptRestricted = remember(xiaomiAutostartRefreshTick) {
+    !com.example.util.DeviceSecurityPermissionHelper.isBatteryOptimizationEffectivelyGranted(context)
+  }
+  val isBgAppRestricted = remember(xiaomiAutostartRefreshTick) {
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+        am?.isBackgroundRestricted == true
+      } else {
+        false
+      }
+    } catch (_: Exception) {
+      false
+    }
+  }
+  val showXiaomiAutostartBanner = !xiaomiAutostartBannerDismissed && (
+    isBgStartBlockedAfterUpdate || (isXiaomiDevice && (isBatteryOptRestricted || isBgAppRestricted))
+  )
 
   val childName = activeChild?.name ?: "Мой смартфон"
   val dailyLimit = activeChild?.dailyScreenLimitMinutes ?: 120
@@ -489,8 +513,81 @@ fun ChildModeScreen(
             }
           }
 
-          // Pro 15: Диагностика автозапуска и ограничений Xiaomi/MIUI больше не показывается ребёнку,
-          // а автоматически отправляется родителю в карточку «Состояние защиты Xiaomi» через Firebase Firestore.
+          // Pro 20: Компактная кнопка быстрого включения «Автозапуска в фоне» появляется ТОЛЬКО при реальной
+          // блокировке фонового старта MIUI/HyperOS или ограничении питания/фона (не дублирует мастер прав при норме).
+          if (showXiaomiAutostartBanner) {
+            item {
+              Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF2B1B0E)),
+                border = androidx.compose.foundation.BorderStroke(1.2.dp, AmberWarning),
+                modifier = Modifier.fillMaxWidth()
+              ) {
+                Column(
+                  modifier = Modifier.padding(12.dp),
+                  verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                  Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                  ) {
+                    Icon(
+                      imageVector = Icons.Default.Warning,
+                      contentDescription = null,
+                      tint = AmberWarning,
+                      modifier = Modifier.size(20.dp)
+                    )
+                    Text(
+                      text = if (isBgStartBlockedAfterUpdate) {
+                        "Система заблокировала фоновый запуск"
+                      } else {
+                        "Требуется разрешение на автозапуск и питание"
+                      },
+                      color = Color(0xFFFDE68A),
+                      fontWeight = FontWeight.Bold,
+                      fontSize = 12.5.sp
+                    )
+                  }
+                  Text(
+                    text = "Чтобы телефон оставался на связи с родителем без открытия программы, включите «Автозапуск в фоне» и «Питание: нет ограничений».",
+                    color = Slate200,
+                    fontSize = 11.sp,
+                    lineHeight = 14.sp
+                  )
+                  Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                  ) {
+                    Button(
+                      onClick = {
+                        com.example.util.BootPrefs.clearBackgroundStartBlockedFlag(context)
+                        com.example.util.BootPrefs.setMiuiStepDone(context, "autostart", true)
+                        xiaomiAutostartBannerDismissed = true
+                        xiaomiAutostartRefreshTick++
+                        com.example.util.DeviceSecurityPermissionHelper.openXiaomiAutostartSettings(context)
+                      },
+                      colors = ButtonDefaults.buttonColors(
+                        containerColor = AmberWarning,
+                        contentColor = Color(0xFF0F172A)
+                      ),
+                      shape = RoundedCornerShape(10.dp),
+                      modifier = Modifier.weight(1.3f)
+                    ) {
+                      Text("Включить автозапуск", fontSize = 11.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
+                    }
+                    OutlinedButton(
+                      onClick = { showSecurityPermissionsDialog = true },
+                      shape = RoundedCornerShape(10.dp),
+                      border = androidx.compose.foundation.BorderStroke(1.dp, CyanLight.copy(alpha = 0.7f)),
+                      modifier = Modifier.weight(0.9f)
+                    ) {
+                      Text("Все доступы", fontSize = 11.sp, color = CyanLight, fontWeight = FontWeight.Bold, maxLines = 1)
+                    }
+                  }
+                }
+              }
+            }
+          }
 
           // VPS / Cloudflare Relay — скрыто по умолчанию, доступ по PIN родителя.
           item {

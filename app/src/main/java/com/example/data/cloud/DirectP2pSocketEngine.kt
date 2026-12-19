@@ -958,9 +958,34 @@ object DirectP2pSocketEngine {
     )
   }
 
+  internal fun shouldPreserveHealthyLanOnTransportReset(
+    reason: String,
+    hasWifiNow: Boolean,
+    isLanConnectedNow: Boolean
+  ): Boolean {
+    if (!hasWifiNow || !isLanConnectedNow) return false
+    val r = reason.trim().lowercase()
+    if (r.contains("lost") || r.contains("link_ip_changed") || r.contains("switched") ||
+      r.contains("allowmobiledata") || r == "manual"
+    ) {
+      return false
+    }
+    return true
+  }
+
+  internal fun isRejectedNonChildLanIpFresh(
+    rejectedAtMs: Long,
+    nowMs: Long,
+    ttlMs: Long = 30L * 60_000L
+  ): Boolean {
+    if (rejectedAtMs <= 0L) return false
+    val elapsed = nowMs - rejectedAtMs
+    return elapsed in 0L until ttlMs
+  }
+
   /**
-   * Полный чистый сброс ВСЕХ транспортов (TCP:1883, WSS:443/8084/8884, VPS и LAN)
-   * при смене сети/подсети, возврате после длительного офлайна или ручном сбросе.
+   * Полный чистый сброс транспортов (TCP:1883, WSS:443/8084/8884, VPS и при смене Wi-Fi — LAN).
+   * Pro 20: Живой проверенный LAN-сокет в текущей Wi-Fi подсети НЕ рвётся при обычном переподключении WAN/MQTT!
    */
   fun forceResetAllTransports(reason: String = "manual") {
     val now = System.currentTimeMillis()
@@ -1006,7 +1031,15 @@ object DirectP2pSocketEngine {
       activeChildFamilyLeaseAcquiredMs.clear()
     }
 
-    closeAllLanSockets()
+    val lanAliveNow = _status.value.isLanSocketConnected &&
+      (parentClientSocket?.let { it.isConnected && !it.isClosed } == true || connectedParentClients.isNotEmpty())
+    val preserveLan = shouldPreserveHealthyLanOnTransportReset(reason, hasWifi, lanAliveNow)
+    if (!preserveLan) {
+      closeAllLanSockets()
+      if (reason.contains("link_ip_changed") || reason.contains("switched") || reason.contains("lost")) {
+        rejectedNonChildLanIps.clear()
+      }
+    }
 
     if (vpsEnabled) {
       try { vpsWebSocket?.cancel() } catch (_: Exception) {}
@@ -1019,10 +1052,10 @@ object DirectP2pSocketEngine {
     }
 
     _status.value = _status.value.copy(
-      isLanSocketConnected = false,
+      isLanSocketConnected = preserveLan,
       isGlobalTcpSocketConnected = false,
       localDeviceIp = getLocalIpv4Address(),
-      activeTransportLabel = computeActiveTransportLabel(lanConnectedOverride = false, globalConnectedOverride = false)
+      activeTransportLabel = computeActiveTransportLabel(lanConnectedOverride = preserveLan, globalConnectedOverride = false)
     )
 
     signalNetworkWake()
@@ -1774,6 +1807,8 @@ object DirectP2pSocketEngine {
     } else {
       ensureConnectedAndWake()
     }
+    // Pro 20: При любом возврате/смене сети (и на родителе, и на ребёнке) повторяем проверку Firebase
+    FirestoreCloudBridge.verifyOrRetryConnection(ctx, force = false)
     triggerChildNetworkRecoveryActions(ctx)
   }
 
@@ -2068,7 +2103,7 @@ object DirectP2pSocketEngine {
     }
     val now = System.currentTimeMillis()
     val rejectedAt = rejectedNonChildLanIps[cleanIp] ?: 0L
-    if (rejectedAt > 0L && (now - rejectedAt) < 10L * 60_000L) return
+    if (isRejectedNonChildLanIpFresh(rejectedAt, now)) return
     val lastAttempt = lastLanConnectAttemptByIp[cleanIp] ?: 0L
     if (now - lastAttempt < 30_000L) return
     if (!isConnectingLan.compareAndSet(false, true)) return
@@ -2132,9 +2167,9 @@ object DirectP2pSocketEngine {
           return@launch
         }
 
-        // Конечный таймаут чтения (35с) + лёгкий LAN_PING каждые 15с: при выходе в другую подсеть
-        // «призрачный» LAN-сокет закроется автоматически, а не повиснет навечно!
-        sock.soTimeout = 35_000
+        // Pro 20: Устойчивый LAN-таймаут (90с) + мягкий LAN_PING каждые 25с и контрольный переспрос
+        // при единичном таймауте чтения — исключает постоянные обрывы LAN каждые 30–75 секунд!
+        sock.soTimeout = 90_000
         parentClientSocket = sock
         parentSocketWriter = writer
 
@@ -2160,7 +2195,7 @@ object DirectP2pSocketEngine {
 
         val lanPingJob = launch {
           while (isActive && sock.isConnected && !sock.isClosed) {
-            delay(15_000L)
+            delay(25_000L)
             try {
               writer.println("""{"type":"LAN_PING","ts":${System.currentTimeMillis()}}""")
               if (writer.checkError()) {
@@ -2175,8 +2210,28 @@ object DirectP2pSocketEngine {
         }
 
         try {
+          var consecutiveTimeouts = 0
           while (sock.isConnected && !sock.isClosed) {
-            val line = reader.readLine() ?: break
+            val line = try {
+              val readLineRes = reader.readLine()
+              consecutiveTimeouts = 0
+              readLineRes
+            } catch (_: java.net.SocketTimeoutException) {
+              consecutiveTimeouts++
+              if (consecutiveTimeouts >= 2) break
+              // Единичный таймаут (например, после паузы Doze): шлём контрольный LAN_PING и даём 6с на ответ
+              try {
+                sock.soTimeout = 6_000
+                writer.println("""{"type":"LAN_PING","ts":${System.currentTimeMillis()}}""")
+                if (writer.checkError()) break
+                val probeLine = reader.readLine() ?: break
+                sock.soTimeout = 90_000
+                consecutiveTimeouts = 0
+                probeLine
+              } catch (_: Exception) {
+                break
+              }
+            } ?: break
             handleIncomingJsonPacket("lan/in", line, isFromLan = true)
           }
         } finally {
@@ -2276,7 +2331,7 @@ object DirectP2pSocketEngine {
         val nowScanMs = System.currentTimeMillis()
         fun isRejectedNonChild(ip: String): Boolean {
           val ts = rejectedNonChildLanIps[ip] ?: return false
-          return (nowScanMs - ts) < 10L * 60_000L
+          return isRejectedNonChildLanIpFresh(ts, nowScanMs)
         }
 
         // 1. Сначала мгновенно пробуем последний известный IP ребёнка (из кэша LAN или статуса)
@@ -2360,7 +2415,7 @@ object DirectP2pSocketEngine {
           val client = server.accept()
           client.keepAlive = true
           client.tcpNoDelay = true
-          client.soTimeout = 45_000
+          client.soTimeout = 95_000
           val clientIp = client.inetAddress?.hostAddress ?: "Parent"
           val writer = PrintWriter(OutputStreamWriter(client.getOutputStream(), Charsets.UTF_8), true)
           connectedParentClients.add(writer)

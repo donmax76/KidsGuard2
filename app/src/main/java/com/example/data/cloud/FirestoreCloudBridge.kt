@@ -13,6 +13,7 @@ import com.example.util.DeviceControlDebugger
 import com.example.util.XiaomiDiagnosticsHelper
 import com.google.android.gms.tasks.Task
 import com.google.firebase.FirebaseApp
+import com.google.firebase.FirebaseOptions
 import com.google.firebase.Timestamp
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
@@ -96,6 +97,9 @@ object FirestoreCloudBridge {
   private var connectionVerified: Boolean = false
 
   @Volatile
+  private var lastConnectionProbeMs: Long = 0L
+
+  @Volatile
   private var lastConfirmedCloudPulseMs: Long = 0L
 
   @Volatile
@@ -143,6 +147,25 @@ object FirestoreCloudBridge {
 
   private val _cloudConnectedFlow = MutableStateFlow(false)
   val cloudConnectedFlow: StateFlow<Boolean> = _cloudConnectedFlow.asStateFlow()
+
+  private val _cloudDiagnosticStatusFlow = MutableStateFlow("инициализация")
+  val cloudDiagnosticStatusFlow: StateFlow<String> = _cloudDiagnosticStatusFlow.asStateFlow()
+
+  internal fun shouldMarkCloudConnectedAfterProbe(
+    timedOut: Boolean,
+    errorMessage: String?
+  ): Pair<Boolean, String> {
+    if (timedOut) return false to "таймаут 6с"
+    if (errorMessage.isNullOrBlank()) return true to "OK"
+    val msg = errorMessage.trim()
+    return when {
+      msg.contains("PERMISSION_DENIED", ignoreCase = true) -> false to "нет прав (PERMISSION_DENIED)"
+      msg.contains("NOT_FOUND", ignoreCase = true) -> true to "OK"
+      msg.contains("offline", ignoreCase = true) || msg.contains("UNAVAILABLE", ignoreCase = true) ->
+        false to "офлайн/сеть недоступна"
+      else -> false to msg.take(48)
+    }
+  }
 
   private val _xiaomiHealthByChildFlow = MutableStateFlow<Map<Long, XiaomiDiagnosticsHelper.DeviceHealthSnapshot>>(emptyMap())
   val xiaomiHealthByChildFlow: StateFlow<Map<Long, XiaomiDiagnosticsHelper.DeviceHealthSnapshot>> =
@@ -195,15 +218,75 @@ object FirestoreCloudBridge {
     return _brokerRendezvousByChildFlow.value[childId]
   }
 
+  private fun initializeFirebaseAppWithFallback(appCtx: Context): Pair<FirebaseApp?, String> {
+    FirebaseApp.getApps(appCtx).firstOrNull()?.let { return it to "existing" }
+    val autoInit = try {
+      FirebaseApp.initializeApp(appCtx)
+    } catch (_: Exception) {
+      null
+    }
+    if (autoInit != null) {
+      return autoInit to "google-services"
+    }
+    // Pro 20: Резервная инициализация публичного клиента Firebase из XML-ресурсов приложения
+    // (страхует APK, если при сборке не подтянулся google-services.json).
+    return try {
+      val projectId = appCtx.getString(R.string.firebase_project_id).trim()
+      val appId = appCtx.getString(R.string.firebase_application_id).trim()
+      val apiKey = appCtx.getString(R.string.firebase_api_key).trim()
+      val senderId = appCtx.getString(R.string.firebase_gcm_sender_id).trim()
+      val bucket = appCtx.getString(R.string.firebase_storage_bucket).trim()
+      if (projectId.isBlank() || appId.isBlank() || apiKey.isBlank()) {
+        null to "отсутствует конфиг Firebase"
+      } else {
+        val opts = FirebaseOptions.Builder()
+          .setProjectId(projectId)
+          .setApplicationId(appId)
+          .setApiKey(apiKey)
+          .apply {
+            if (senderId.isNotBlank()) setGcmSenderId(senderId)
+            if (bucket.isNotBlank()) setStorageBucket(bucket)
+          }
+          .build()
+        val fallbackApp = FirebaseApp.initializeApp(appCtx, opts)
+        if (fallbackApp != null) {
+          DeviceControlDebugger.logEvent(
+            action = "FIREBASE_ИНИТ",
+            details = "Firebase запущен через встроенный резервный конфиг ($projectId)",
+            status = "SUCCESS",
+            source = "FIREBASE"
+          )
+          fallbackApp to "xml-fallback"
+        } else {
+          null to "initializeApp вернул null"
+        }
+      }
+    } catch (e: Exception) {
+      null to "ошибка init: ${e.message?.take(48) ?: "unknown"}"
+    }
+  }
+
   private fun getDb(context: Context): FirebaseFirestore? {
-    firestoreInstance?.let { return it }
+    val appCtx = context.applicationContext
+    firestoreInstance?.let { cached ->
+      if (!connectionVerified) {
+        verifyOrRetryConnection(appCtx, force = false)
+      }
+      return cached
+    }
     return synchronized(this) {
       firestoreInstance?.let { return@synchronized it }
       try {
-        val appCtx = context.applicationContext
-        val app = FirebaseApp.getApps(appCtx).firstOrNull() ?: FirebaseApp.initializeApp(appCtx)
+        val (app, initSource) = initializeFirebaseAppWithFallback(appCtx)
         if (app == null) {
-          Log.w(TAG, "FirebaseApp could not be initialized (missing google-services config)")
+          _cloudDiagnosticStatusFlow.value = initSource
+          Log.w(TAG, "FirebaseApp could not be initialized ($initSource)")
+          DeviceControlDebugger.logEvent(
+            action = "FIREBASE_ОШИБКА",
+            details = "Firebase не инициализирован: $initSource",
+            status = "WARN",
+            source = "FIREBASE"
+          )
           return@synchronized null
         }
         val dbId = try {
@@ -217,35 +300,73 @@ object FirestoreCloudBridge {
           FirebaseFirestore.getInstance(app)
         }
         firestoreInstance = db
-        if (!connectionVerified) {
-          bridgeScope.launch { testConnection(appCtx, db) }
-        }
+        _cloudDiagnosticStatusFlow.value = "подключение ($initSource)..."
+        verifyOrRetryConnection(appCtx, force = true)
         db
       } catch (e: Exception) {
+        _cloudDiagnosticStatusFlow.value = e.message?.take(48) ?: "ошибка БД"
         logStructuredFirestoreError(e, OperationType.GET, "init")
         null
       }
     }
   }
 
+  fun verifyOrRetryConnection(context: Context, force: Boolean = false) {
+    val now = System.currentTimeMillis()
+    if (!force && connectionVerified) return
+    if (!force && (now - lastConnectionProbeMs) < 15_000L) return
+    lastConnectionProbeMs = now
+    val appCtx = context.applicationContext
+    val db = firestoreInstance ?: getDb(appCtx) ?: return
+    bridgeScope.launch {
+      testConnection(appCtx, db)
+    }
+  }
+
   private suspend fun testConnection(context: Context, db: FirebaseFirestore) {
     try {
-      withTimeoutOrNull(6_000L) {
+      val result = withTimeoutOrNull(6_000L) {
         db.collection("test").document("connection").get(Source.SERVER).awaitResult()
+        true
       }
-      connectionVerified = true
-      _cloudConnectedFlow.value = true
-      Log.i(TAG, "Firebase Firestore server connection verified")
+      val (ok, label) = shouldMarkCloudConnectedAfterProbe(timedOut = (result == null), errorMessage = null)
+      _cloudDiagnosticStatusFlow.value = label
+      if (ok) {
+        val wasVerified = connectionVerified
+        connectionVerified = true
+        _cloudConnectedFlow.value = true
+        Log.i(TAG, "Firebase Firestore server connection verified")
+        if (!wasVerified) {
+          DeviceControlDebugger.logEvent(
+            action = "FIREBASE_ПОДКЛЮЧЕН",
+            details = "Подтверждена связь с облачным сервером Firebase Firestore",
+            status = "SUCCESS",
+            source = "FIREBASE"
+          )
+        }
+      } else {
+        Log.w(TAG, "Firestore connection probe failed: $label")
+      }
     } catch (e: Exception) {
       val msg = e.message.orEmpty()
-      if (msg.contains("offline", ignoreCase = true)) {
-        Log.w(TAG, "Firestore connection probe: client is offline")
+      val (ok, label) = shouldMarkCloudConnectedAfterProbe(timedOut = false, errorMessage = msg)
+      _cloudDiagnosticStatusFlow.value = label
+      if (ok) {
+        val wasVerified = connectionVerified
+        connectionVerified = true
+        _cloudConnectedFlow.value = true
+        if (!wasVerified) {
+          DeviceControlDebugger.logEvent(
+            action = "FIREBASE_ПОДКЛЮЧЕН",
+            details = "Связь с сервером Firebase Firestore активна",
+            status = "SUCCESS",
+            source = "FIREBASE"
+          )
+        }
       } else {
-        if (msg.contains("PERMISSION_DENIED", ignoreCase = true)) {
+        Log.w(TAG, "Firestore connection probe: $label ($msg)")
+        if (msg.contains("PERMISSION_DENIED", ignoreCase = true) || !msg.contains("offline", ignoreCase = true)) {
           logStructuredFirestoreError(e, OperationType.GET, "test/connection")
-        } else {
-          connectionVerified = true
-          _cloudConnectedFlow.value = true
         }
       }
     }
@@ -412,7 +533,9 @@ object FirestoreCloudBridge {
 
     if (writeOk) {
       lastConfirmedCloudPulseMs = System.currentTimeMillis()
+      connectionVerified = true
       _cloudConnectedFlow.value = true
+      _cloudDiagnosticStatusFlow.value = "OK"
       DirectP2pSocketEngine.markChildPongPublishedNow(lastConfirmedCloudPulseMs)
 
       if (health.lastExitAtMs > 0L && XiaomiDiagnosticsHelper.shouldUploadDiagnosticEvent(appCtx, health.lastExitAtMs)) {
@@ -1293,6 +1416,9 @@ object FirestoreCloudBridge {
     }
 
     if (ok) {
+      connectionVerified = true
+      _cloudConnectedFlow.value = true
+      _cloudDiagnosticStatusFlow.value = "OK"
       val updatedMap = HashMap(_queuedCommandByChildFlow.value)
       updatedMap[childId] = QueuedCommandUiState(
         commandId = cmdId,

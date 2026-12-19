@@ -967,6 +967,36 @@ object BootPrefs {
     }
   }
 
+  /**
+   * Одноразовая миграция Pro 20: переводит устройства ребёнка со старого режима «Только Wi-Fi»
+   * в «Wi-Fi + 4G», чтобы связь не обрывалась при выходе из зоны домашнего Wi-Fi.
+   * Последующее ручное выключение 4G родителем сохраняется и не перезаписывается.
+   */
+  fun consumePro20EnableMobileDataMigrationOnce(context: Context): Boolean {
+    return try {
+      val p = prefs(context)
+      val done = p.getBoolean("v3337_pro20_mobile_data_enabled_once", false)
+      if (!done) {
+        p.edit()
+          .putBoolean("v3337_pro20_mobile_data_enabled_once", true)
+          .putBoolean(KEY_ALLOW_MOBILE, true)
+          .commit()
+        true
+      } else {
+        false
+      }
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  internal fun resolveEffectiveAllowMobileDataForPro20(
+    migratedPro20Now: Boolean,
+    persistedAllowMobile: Boolean
+  ): Boolean {
+    return if (migratedPro20Now) true else persistedAllowMobile
+  }
+
   // --- v3.3.37 Pro 13: Детектор фонового автозапуска после обновления APK (Xiaomi MIUI/HyperOS) ---
   private const val KEY_LAST_BG_START_VER = "pro13_last_bg_start_ver"
   private const val KEY_LAST_BG_START_SRC = "pro13_last_bg_start_src"

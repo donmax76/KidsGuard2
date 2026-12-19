@@ -376,4 +376,168 @@ class XiaomiStabilityPro19Test {
       )
     )
   }
+
+  @Test
+  fun firebaseProbeClassificationHandlesTimeoutAndErrorsHonestly() {
+    val timedOut = FirestoreCloudBridge.shouldMarkCloudConnectedAfterProbe(
+      timedOut = true,
+      errorMessage = null
+    )
+    assertFalse("Timeout must NEVER mark Firebase connected", timedOut.first)
+    assertTrue(timedOut.second.contains("таймаут", ignoreCase = true))
+
+    val permDenied = FirestoreCloudBridge.shouldMarkCloudConnectedAfterProbe(
+      timedOut = false,
+      errorMessage = "PERMISSION_DENIED: Missing or insufficient permissions."
+    )
+    assertFalse(permDenied.first)
+    assertTrue(permDenied.second.contains("PERMISSION_DENIED"))
+
+    val offline = FirestoreCloudBridge.shouldMarkCloudConnectedAfterProbe(
+      timedOut = false,
+      errorMessage = "Failed to get document because the client is offline."
+    )
+    assertFalse(offline.first)
+
+    val notFound = FirestoreCloudBridge.shouldMarkCloudConnectedAfterProbe(
+      timedOut = false,
+      errorMessage = "NOT_FOUND: Requested entity was not found."
+    )
+    assertTrue("NOT_FOUND confirms server round-trip succeeded", notFound.first)
+    assertEquals("OK", notFound.second)
+
+    val ok = FirestoreCloudBridge.shouldMarkCloudConnectedAfterProbe(
+      timedOut = false,
+      errorMessage = null
+    )
+    assertTrue(ok.first)
+    assertEquals("OK", ok.second)
+  }
+
+  @Test
+  fun lanPreservationAndNonChildIpCacheWorkCorrectly() {
+    // Healthy LAN must stay alive during WAN/MQTT reconnects while on Wi-Fi
+    assertTrue(
+      com.example.data.cloud.DirectP2pSocketEngine.shouldPreserveHealthyLanOnTransportReset(
+        reason = "wan_reconnect",
+        hasWifiNow = true,
+        isLanConnectedNow = true
+      )
+    )
+    // Subnet change or network loss must drop old LAN socket
+    assertFalse(
+      com.example.data.cloud.DirectP2pSocketEngine.shouldPreserveHealthyLanOnTransportReset(
+        reason = "link_ip_changed",
+        hasWifiNow = true,
+        isLanConnectedNow = true
+      )
+    )
+    assertFalse(
+      com.example.data.cloud.DirectP2pSocketEngine.shouldPreserveHealthyLanOnTransportReset(
+        reason = "wan_reconnect",
+        hasWifiNow = false,
+        isLanConnectedNow = true
+      )
+    )
+    assertFalse(
+      com.example.data.cloud.DirectP2pSocketEngine.shouldPreserveHealthyLanOnTransportReset(
+        reason = "manual",
+        hasWifiNow = true,
+        isLanConnectedNow = true
+      )
+    )
+
+    // Non-child LAN IP cache expires after 30 minutes
+    val t0 = 10_000_000L
+    assertTrue(
+      com.example.data.cloud.DirectP2pSocketEngine.isRejectedNonChildLanIpFresh(
+        rejectedAtMs = t0,
+        nowMs = t0 + 15L * 60_000L
+      )
+    )
+    assertFalse(
+      com.example.data.cloud.DirectP2pSocketEngine.isRejectedNonChildLanIpFresh(
+        rejectedAtMs = t0,
+        nowMs = t0 + 31L * 60_000L
+      )
+    )
+    assertFalse(
+      com.example.data.cloud.DirectP2pSocketEngine.isRejectedNonChildLanIpFresh(
+        rejectedAtMs = 0L,
+        nowMs = t0
+      )
+    )
+  }
+
+  @Test
+  fun xiaomiExitReasonDeduplicationAndPro20HelpersWork() {
+    // Process exit logging deduplicates by timestamp and skips code 0
+    assertFalse(
+      com.example.util.XiaomiDiagnosticsHelper.shouldLogProcessExitReasonToDebugger(
+        reasonCode = 0,
+        exitTsMs = 1_000L,
+        lastLoggedTsMs = 0L
+      )
+    )
+    assertTrue(
+      com.example.util.XiaomiDiagnosticsHelper.shouldLogProcessExitReasonToDebugger(
+        reasonCode = 14,
+        exitTsMs = 2_000L,
+        lastLoggedTsMs = 1_000L
+      )
+    )
+    assertFalse(
+      com.example.util.XiaomiDiagnosticsHelper.shouldLogProcessExitReasonToDebugger(
+        reasonCode = 14,
+        exitTsMs = 2_000L,
+        lastLoggedTsMs = 2_000L
+      )
+    )
+
+    // Pro 20 one-time Wi-Fi + 4G migration flips false -> true once, then respects manual choice
+    assertTrue(
+      com.example.util.BootPrefs.resolveEffectiveAllowMobileDataForPro20(
+        migratedPro20Now = true,
+        persistedAllowMobile = false
+      )
+    )
+    assertFalse(
+      com.example.util.BootPrefs.resolveEffectiveAllowMobileDataForPro20(
+        migratedPro20Now = false,
+        persistedAllowMobile = false
+      )
+    )
+    assertTrue(
+      com.example.util.BootPrefs.resolveEffectiveAllowMobileDataForPro20(
+        migratedPro20Now = false,
+        persistedAllowMobile = true
+      )
+    )
+
+    // Honest A11y cold-start snapshot label
+    assertEquals(
+      "OK",
+      com.example.util.DeviceControlDebugger.formatA11ySnapshotLabel(
+        a11yLive = true,
+        a11ySettingInSecure = true,
+        effectiveOk = true
+      )
+    )
+    assertEquals(
+      "ЗАПУСК",
+      com.example.util.DeviceControlDebugger.formatA11ySnapshotLabel(
+        a11yLive = false,
+        a11ySettingInSecure = true,
+        effectiveOk = true
+      )
+    )
+    assertEquals(
+      "НЕТ",
+      com.example.util.DeviceControlDebugger.formatA11ySnapshotLabel(
+        a11yLive = false,
+        a11ySettingInSecure = false,
+        effectiveOk = false
+      )
+    )
+  }
 }

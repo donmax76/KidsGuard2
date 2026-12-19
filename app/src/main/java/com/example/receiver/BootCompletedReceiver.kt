@@ -313,16 +313,24 @@ class BootCompletedReceiver : BroadcastReceiver() {
             if (resolvedCode.length >= 6) {
               com.example.util.BootPrefs.savePairingCode(appContext, resolvedCode)
             }
+            val migratedMobile = com.example.util.BootPrefs.consumeV3337EnableMobileDataMigrationOnce(appContext) ||
+              com.example.util.BootPrefs.consumePro20EnableMobileDataMigrationOnce(appContext)
+            val effectiveAllowMobile = com.example.util.BootPrefs.resolveEffectiveAllowMobileDataForPro20(
+              migratedPro20Now = migratedMobile,
+              persistedAllowMobile = bootChild?.allowMobileData ?: bootCfg.allowMobileData
+            )
+            if (migratedMobile && bootChild != null && !bootChild.allowMobileData) {
+              try { dao.updateChild(bootChild.copy(allowMobileData = true)) } catch (_: Exception) {}
+            }
             if (bootChild != null) {
               com.example.data.cloud.RealtimeCloudRelay.replaceCachedChildProfile(
-                if (resolvedCode.length >= 6 && bootChild.pairingCode != resolvedCode) {
-                  bootChild.copy(pairingCode = resolvedCode, isPaired = true)
-                } else {
-                  bootChild
-                }
+                bootChild.copy(
+                  pairingCode = if (resolvedCode.length >= 6) resolvedCode else bootChild.pairingCode,
+                  isPaired = if (resolvedCode.length >= 6) true else bootChild.isPaired,
+                  allowMobileData = effectiveAllowMobile
+                )
               )
             }
-            val effectiveAllowMobile = bootChild?.allowMobileData ?: bootCfg.allowMobileData
             com.example.util.BootPrefs.save(
               context = appContext,
               role = "CHILD",
