@@ -76,6 +76,10 @@ class CloudSyncManager(private val context: Context) {
     firebaseService.updateGpsTrackingEnabled(childId, enabled)
   }
 
+  suspend fun updateNetworkLocationEnabled(childId: Long, enabled: Boolean) = withContext(Dispatchers.IO) {
+    firebaseService.updateNetworkLocationEnabled(childId, enabled)
+  }
+
   suspend fun updateLocation(childId: Long, lat: Double, lng: Double, address: String) = withContext(Dispatchers.IO) {
     firebaseService.updateLocation(childId, lat, lng, address)
   }

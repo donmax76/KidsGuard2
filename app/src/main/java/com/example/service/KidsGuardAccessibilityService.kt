@@ -1964,7 +1964,6 @@ class KidsGuardAccessibilityService : AccessibilityService() {
             rebuildBlockedLabelsIndex()
 
             val bootLimits = com.example.util.BootPrefs.getAppLimitsMap(applicationContext)
-            val childApps = if (activeChildId > 0) allApps.filter { it.childId == activeChildId }.ifEmpty { allApps } else allApps
             val limits = mutableMapOf<String, Pair<Int, Int>>()
             for (a in childApps) {
               val pkgLow = a.packageName.trim().lowercase()
