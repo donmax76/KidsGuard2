@@ -324,6 +324,70 @@ class KidsGuardAccessibilityService : AccessibilityService() {
       return null
     }
 
+    /**
+     * Pro 18: Строго отличает панель громкости (Volume Dialog / SeekBar / кнопки + и −),
+     * строку состояния (Status Bar), навигационную панель и системные диалоги от раскрытой шторки уведомлений.
+     * Защищает ВСЕ разрешённые приложения и главный экран от ложных срабатываний SystemUI при регулировке звука!
+     */
+    internal fun isSystemUiVolumeOrNonShadeEvent(
+      eventClassName: String,
+      eventTexts: List<String> = emptyList(),
+      eventContentDesc: String? = null
+    ): Boolean {
+      val clsLow = eventClassName.trim().lowercase()
+      val nonShadeClassMarkers = listOf(
+        "volume", "sound", "audio", "ringer", "seekbar", "slider", "loudness",
+        "recent", "overview", "taskview", "navigationbar", "navbar",
+        "statusbar", "toast", "keyguard", "lockscreen", "globalactions",
+        "powerdialog", "screenshot", "clipboard", "biometric", "fingerprint",
+        "magnification", "pip", "bubble"
+      )
+      if (nonShadeClassMarkers.any { clsLow.contains(it) }) {
+        return true
+      }
+      val combinedText = buildString {
+        for (t in eventTexts) {
+          if (t.isNotBlank()) append(' ').append(t.trim().lowercase())
+        }
+        if (!eventContentDesc.isNullOrBlank()) {
+          append(' ').append(eventContentDesc.trim().lowercase())
+        }
+      }
+      if (combinedText.isNotBlank()) {
+        val volumeTextMarkers = listOf(
+          "volume", "media volume", "ring volume", "alarm volume", "call volume",
+          "notification volume", "mute", "unmute", "silent mode", "vibrate",
+          "громкост", "регулировка громкост", "уровень громкост",
+          "мультимедиа", "без звука", "вибрация", "звук мультимедиа",
+          "звук вызова", "звук звонка", "звук будильника", "звук уведомлен"
+        )
+        if (volumeTextMarkers.any { combinedText.contains(it) }) {
+          return true
+        }
+      }
+      return false
+    }
+
+    /**
+     * Pro 18: Проверяет геометрию окна SystemUI, чтобы сканировать ТОЛЬКО реально раскрытую
+     * шторку уведомлений (и никогда не сканировать тонкую верхнюю строку состояния,
+     * панель навигации или компактный ползунок громкости).
+     */
+    internal fun isExpandedNotificationShadeWindowBounds(
+      left: Int,
+      top: Int,
+      right: Int,
+      bottom: Int,
+      screenWidth: Int,
+      screenHeight: Int
+    ): Boolean {
+      if (screenWidth <= 0 || screenHeight <= 0) return false
+      val w = (right - left).coerceAtLeast(0)
+      val h = (bottom - top).coerceAtLeast(0)
+      if (w == 0 || h == 0) return false
+      return w >= (screenWidth * 0.55f) && h >= (screenHeight * 0.28f)
+    }
+
     internal fun isHomeLauncherPackage(pkgLower: String): Boolean {
       if (pkgLower.isBlank()) return false
       return pkgLower == "com.miui.home" ||
@@ -498,99 +562,108 @@ class KidsGuardAccessibilityService : AccessibilityService() {
     fun currentForegroundApp(): String =
       instance?.currentForegroundAppLabel?.takeIf { it.isNotBlank() } ?: "Главный экран Android"
 
-    @Volatile
-    private var activePermanentAudioFocusRequest: Any? = null
+    private val audioFocusLock = Any()
+    private var activeTransientAudioFocusRequest: Any? = null
+    private var abandonAudioFocusRunnable: Runnable? = null
 
-    private val audioMuteLock = Any()
-    private var didTemporarilyMuteMediaStream: Boolean = false
-    private var unmuteMediaRunnable: Runnable? = null
+    @Volatile
+    private var lastMediaPauseDispatchMs: Long = 0L
 
     /**
-     * Pro.95: Мгновенно (0 мс) и навсегда останавливает аудио/видеопоток запрещённой программы:
-     * 1) Кратковременно мьютит STREAM_MUSIC на 1.4 с (с гарантированным восстановлением), чтобы не было ни 1 мс «хвоста» звука.
-     * 2) Захватывает ПОСТОЯННЫЙ AUDIOFOCUS_GAIN (а не TRANSIENT с отпусканием через 350 мс, которое раньше возобновляло звук!).
-     * 3) Отправляет системные MEDIA_PAUSE / MEDIA_STOP и многократно завершает процессы приложения.
+     * Pro 18: Безопасная остановка запрещённой программы БЕЗ вмешательства в системную громкость!
+     * - НИКОГДА не вызывает ADJUST_MUTE / ADJUST_UNMUTE на STREAM_MUSIC (исключает мерцание и скачки громкости).
+     * - НИКОГДА не удерживает постоянный AUDIOFOCUS_GAIN (не конфликтует с разрешёнными программами).
+     * - Только при pauseMediaPlayback = true (реально открытая запрещённая программа) отправляет мягкую
+     *   паузу плеера + кратковременный AUDIOFOCUS_GAIN_TRANSIENT с гарантированным освобождением через 350 мс.
+     * - При фоновых вызовах (шторка, карусель Недавних, удалённая блокировка неактивного пакета) —
+     *   ТОЛЬКО выгружает процессы приложения, не трогая звук и плеер открытых разрешённых программ!
      */
-    fun killBlockedPackageCompletely(context: Context, packageName: String) {
+    fun killBlockedPackageCompletely(
+      context: Context,
+      packageName: String,
+      pauseMediaPlayback: Boolean = true
+    ) {
       val cleanPkg = packageName.trim()
       if (cleanPkg.isBlank()) return
       val appCtx = context.applicationContext
-      try {
-        val audioManager = appCtx.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager
-        if (audioManager != null) {
-          // 1. Кратковременный мгновенный mute медиа-потока на время выгрузки процесса (гарантированный auto-unmute через 1.4 с)
-          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            try {
-              val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
-              synchronized(audioMuteLock) {
-                unmuteMediaRunnable?.let { mainHandler.removeCallbacks(it) }
-                if (!didTemporarilyMuteMediaStream && !audioManager.isStreamMute(android.media.AudioManager.STREAM_MUSIC)) {
-                  audioManager.adjustStreamVolume(
-                    android.media.AudioManager.STREAM_MUSIC,
-                    android.media.AudioManager.ADJUST_MUTE,
-                    0
-                  )
-                  didTemporarilyMuteMediaStream = true
-                }
-                val restoreTask = Runnable {
-                  synchronized(audioMuteLock) {
-                    if (didTemporarilyMuteMediaStream) {
-                      try {
-                        audioManager.adjustStreamVolume(
-                          android.media.AudioManager.STREAM_MUSIC,
-                          android.media.AudioManager.ADJUST_UNMUTE,
-                          0
-                        )
-                      } catch (_: Exception) {}
-                      didTemporarilyMuteMediaStream = false
+
+      if (pauseMediaPlayback) {
+        val nowMs = System.currentTimeMillis()
+        if ((nowMs - lastMediaPauseDispatchMs) >= 600L) {
+          lastMediaPauseDispatchMs = nowMs
+          try {
+            val audioManager = appCtx.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager
+            if (audioManager != null) {
+              // 1. Мягкие команды паузы/остановки активного медиаплеера (системную громкость НЕ трогаем!)
+              try {
+                val downPause = android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_MEDIA_PAUSE)
+                val upPause = android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_MEDIA_PAUSE)
+                val downStop = android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_MEDIA_STOP)
+                val upStop = android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_MEDIA_STOP)
+                audioManager.dispatchMediaKeyEvent(downPause)
+                audioManager.dispatchMediaKeyEvent(upPause)
+                audioManager.dispatchMediaKeyEvent(downStop)
+                audioManager.dispatchMediaKeyEvent(upStop)
+              } catch (_: Exception) {}
+
+              // 2. Кратковременный AUDIOFOCUS_GAIN_TRANSIENT с гарантированным освобождением через 350 мс
+              try {
+                val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+                synchronized(audioFocusLock) {
+                  abandonAudioFocusRunnable?.let { mainHandler.removeCallbacks(it) }
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    (activeTransientAudioFocusRequest as? android.media.AudioFocusRequest)?.let { prev ->
+                      try { audioManager.abandonAudioFocusRequest(prev) } catch (_: Exception) {}
                     }
-                    unmuteMediaRunnable = null
+                    val attrs = android.media.AudioAttributes.Builder()
+                      .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                      .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MUSIC)
+                      .build()
+                    val req = android.media.AudioFocusRequest.Builder(android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                      .setAudioAttributes(attrs)
+                      .setAcceptsDelayedFocusGain(false)
+                      .setWillPauseWhenDucked(true)
+                      .setOnAudioFocusChangeListener { /* временный фокус освобождается автоматически */ }
+                      .build()
+                    activeTransientAudioFocusRequest = req
+                    audioManager.requestAudioFocus(req)
+                    val releaseTask = Runnable {
+                      synchronized(audioFocusLock) {
+                        if (activeTransientAudioFocusRequest === req) {
+                          try { audioManager.abandonAudioFocusRequest(req) } catch (_: Exception) {}
+                          activeTransientAudioFocusRequest = null
+                        }
+                        abandonAudioFocusRunnable = null
+                      }
+                    }
+                    abandonAudioFocusRunnable = releaseTask
+                    mainHandler.postDelayed(releaseTask, 350L)
+                  } else {
+                    val listener = android.media.AudioManager.OnAudioFocusChangeListener { }
+                    @Suppress("DEPRECATION")
+                    audioManager.requestAudioFocus(
+                      listener,
+                      android.media.AudioManager.STREAM_MUSIC,
+                      android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
+                    )
+                    val releaseTask = Runnable {
+                      synchronized(audioFocusLock) {
+                        try {
+                          @Suppress("DEPRECATION")
+                          audioManager.abandonAudioFocus(listener)
+                        } catch (_: Exception) {}
+                        abandonAudioFocusRunnable = null
+                      }
+                    }
+                    abandonAudioFocusRunnable = releaseTask
+                    mainHandler.postDelayed(releaseTask, 350L)
                   }
                 }
-                unmuteMediaRunnable = restoreTask
-                mainHandler.postDelayed(restoreTask, 1_400L)
-              }
-            } catch (_: Exception) {}
-          }
-
-          // 2. Команды паузы и остановки активного медиаплеера
-          try {
-            val downPause = android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_MEDIA_PAUSE)
-            val upPause = android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_MEDIA_PAUSE)
-            val downStop = android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_MEDIA_STOP)
-            val upStop = android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_MEDIA_STOP)
-            audioManager.dispatchMediaKeyEvent(downPause)
-            audioManager.dispatchMediaKeyEvent(upPause)
-            audioManager.dispatchMediaKeyEvent(downStop)
-            audioManager.dispatchMediaKeyEvent(upStop)
-          } catch (_: Exception) {}
-
-          // 3. ПОСТОЯННЫЙ AUDIOFOCUS_GAIN (БЕЗ abandon через 350 мс!), чтобы YouTube/TikTok/игры НЕ возобновляли звук!
-          try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-              val attrs = android.media.AudioAttributes.Builder()
-                .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
-                .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MUSIC)
-                .build()
-              val req = android.media.AudioFocusRequest.Builder(android.media.AudioManager.AUDIOFOCUS_GAIN)
-                .setAudioAttributes(attrs)
-                .setAcceptsDelayedFocusGain(false)
-                .setWillPauseWhenDucked(true)
-                .setOnAudioFocusChangeListener { /* удерживаем фокус, чтобы запрещённый плеер не восстановился */ }
-                .build()
-              activePermanentAudioFocusRequest = req
-              audioManager.requestAudioFocus(req)
-            } else {
-              @Suppress("DEPRECATION")
-              audioManager.requestAudioFocus(
-                null,
-                android.media.AudioManager.STREAM_MUSIC,
-                android.media.AudioManager.AUDIOFOCUS_GAIN
-              )
+              } catch (_: Exception) {}
             }
           } catch (_: Exception) {}
         }
-      } catch (_: Exception) {}
+      }
 
       try {
         val am = appCtx.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
@@ -1106,7 +1179,9 @@ class KidsGuardAccessibilityService : AccessibilityService() {
       blockedPackageNames = blockedPackageNames + cleanPkg
       rebuildBlockedLabelsIndex()
       dirtyRecentsBlockedPackages[cleanPkg] = System.currentTimeMillis()
-      killBlockedPackageCompletely(applicationContext, packageName.trim())
+      // Pro 18: при фоновой установке правила блокировки не ставим на паузу звук открытой разрешённой программы;
+      // если же заблокированная программа открыта прямо сейчас — паузу отправит interceptAndGateBlockedApp ниже.
+      killBlockedPackageCompletely(applicationContext, packageName.trim(), pauseMediaPlayback = false)
       val bootCfgNow = com.example.util.BootPrefs.load(applicationContext)
       val effectiveChildRole = isChildDeviceRole ||
         bootCfgNow.permanentHardwareRole == "CHILD" ||
@@ -2668,23 +2743,65 @@ class KidsGuardAccessibilityService : AccessibilityService() {
     if (!com.example.util.BootPrefs.isShadeGuardEnabled(applicationContext)) return false
     if ((nowMs - lastShadeCollapseMs) < 350L) return false
 
-    val clsLow = eventClassName.lowercase()
-    val looksLikeRecents = clsLow.contains("recent") || clsLow.contains("overview") || clsLow.contains("taskview")
-    if (looksLikeRecents) return false
+    val eventTexts = event.text?.mapNotNull { it?.toString() }.orEmpty()
+    val eventDesc = event.contentDescription?.toString()
+    // Pro 18: Полностью игнорируем панель громкости, строку состояния, навигацию, Recents и системные диалоги!
+    if (isSystemUiVolumeOrNonShadeEvent(eventClassName, eventTexts, eventDesc)) {
+      return false
+    }
+
+    val dm = applicationContext.resources.displayMetrics
+    val screenW = dm.widthPixels
+    val screenH = dm.heightPixels
+    val tmpRect = android.graphics.Rect()
+
+    // Проверяем активный узел/окно события: если это компактный ползунок громкости или узкая строка состояния — сразу выходим!
+    try {
+      val activeRoot = try { rootInActiveWindow } catch (_: Exception) { null }
+      if (activeRoot != null) {
+        val activePkg = activeRoot.packageName?.toString()?.lowercase().orEmpty()
+        if (activePkg.startsWith("com.android.systemui")) {
+          activeRoot.getBoundsInScreen(tmpRect)
+          if (tmpRect.width() > 0 && tmpRect.height() > 0 &&
+              !isExpandedNotificationShadeWindowBounds(tmpRect.left, tmpRect.top, tmpRect.right, tmpRect.bottom, screenW, screenH)) {
+            return false
+          }
+          val rootCls = activeRoot.className?.toString().orEmpty()
+          val rootDesc = activeRoot.contentDescription?.toString()
+          if (isSystemUiVolumeOrNonShadeEvent(rootCls, emptyList(), rootDesc)) {
+            return false
+          }
+        }
+      }
+    } catch (_: Exception) {}
 
     val sb = StringBuilder(512)
-    sb.append(collectCompactWindowTextSample(event, eventClassName, maxNodes = 70))
+    var scannedExpandedShadeWindow = false
     try {
       for (win in windows) {
         val wRoot = try { win.root } catch (_: Exception) { null } ?: continue
         val wPkg = wRoot.packageName?.toString()?.lowercase().orEmpty()
         if (!wPkg.startsWith("com.android.systemui")) continue
+        // Pro 18: Сканируем ТОЛЬКО реально раскрытое полноразмерное окно шторки уведомлений!
+        // Тонкая верхняя строка состояния (Status Bar) и плавающий ползунок громкости (Volume Dialog) строго отсеиваются.
+        wRoot.getBoundsInScreen(tmpRect)
+        if (!isExpandedNotificationShadeWindowBounds(tmpRect.left, tmpRect.top, tmpRect.right, tmpRect.bottom, screenW, screenH)) {
+          continue
+        }
+        val winCls = wRoot.className?.toString().orEmpty()
+        val winDesc = wRoot.contentDescription?.toString()
+        if (isSystemUiVolumeOrNonShadeEvent(winCls, emptyList(), winDesc)) {
+          continue
+        }
+        scannedExpandedShadeWindow = true
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.add(wRoot)
         var visited = 0
         while (queue.isNotEmpty() && visited < 75) {
           val n = queue.removeFirst()
           visited++
+          val nCls = n.className?.toString()?.lowercase().orEmpty()
+          if (nCls.contains("seekbar") || nCls.contains("volume")) continue
           n.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { sb.append(' ').append(it.lowercase()) }
           n.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { sb.append(' ').append(it.lowercase()) }
           val cnt = n.childCount.coerceAtMost(12)
@@ -2694,6 +2811,19 @@ class KidsGuardAccessibilityService : AccessibilityService() {
         }
       }
     } catch (_: Exception) {}
+
+    // Если список windows был доступен, но ни одно окно не является раскрытой шторкой — выходим без сканирования!
+    val windowsCount = try { windows?.size ?: 0 } catch (_: Exception) { 0 }
+    if (windowsCount > 0 && !scannedExpandedShadeWindow) {
+      return false
+    }
+    if (!scannedExpandedShadeWindow) {
+      val fallbackSample = collectCompactWindowTextSample(event, eventClassName, maxNodes = 70)
+      if (isSystemUiVolumeOrNonShadeEvent(eventClassName, listOf(fallbackSample), eventDesc)) {
+        return false
+      }
+      sb.append(fallbackSample)
+    }
 
     val tempUnlocked = temporaryPinUnlockedPackages.entries
       .filter { it.value >= nowMs }
@@ -2709,7 +2839,8 @@ class KidsGuardAccessibilityService : AccessibilityService() {
 
     lastShadeCollapseMs = nowMs
     collapseNotificationShadeAction()
-    killBlockedPackageCompletely(applicationContext, matchedPkg)
+    // Pro 18: при сворачивании шторки уведомлений НИКОГДА не ставим на паузу звук и не трогаем громкость!
+    killBlockedPackageCompletely(applicationContext, matchedPkg, pauseMediaPlayback = false)
     val friendly = DeviceUsageTracker.getFriendlyAppLabel(applicationContext, matchedPkg)
     DeviceControlDebugger.logEvent(
       "ШТОРКА_УВЕДОМЛЕНИЙ",
@@ -2836,7 +2967,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
     val targetNode = matchedBlockedNode
     if (targetBlockedPkg != null && targetNode != null) {
       dirtyRecentsBlockedPackages.remove(targetBlockedPkg)
-      killBlockedPackageCompletely(applicationContext, targetBlockedPkg)
+      killBlockedPackageCompletely(applicationContext, targetBlockedPkg, pauseMediaPlayback = false)
       dismissSingleRecentsBlockedCard(targetNode, targetBlockedPkg)
       val friendlyName = DeviceUsageTracker.getFriendlyAppLabel(applicationContext, targetBlockedPkg)
       DeviceControlDebugger.logEvent(
@@ -2852,7 +2983,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
           val curPkg = rootInActiveWindow?.packageName?.toString()?.trim().orEmpty()
           if (isRecentsHostPackage(curPkg)) {
             performGlobalAction(GLOBAL_ACTION_HOME)
-            killBlockedPackageCompletely(applicationContext, targetBlockedPkg)
+            killBlockedPackageCompletely(applicationContext, targetBlockedPkg, pauseMediaPlayback = false)
           }
         } catch (_: Exception) {}
       }
@@ -2865,7 +2996,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
       val dirtyPkgs = dirtyRecentsBlockedPackages.keys.toList()
       dirtyRecentsBlockedPackages.clear()
       for (dp in dirtyPkgs) {
-        killBlockedPackageCompletely(applicationContext, dp)
+        killBlockedPackageCompletely(applicationContext, dp, pauseMediaPlayback = false)
       }
       try { performGlobalAction(GLOBAL_ACTION_HOME) } catch (_: Exception) {}
       return true
@@ -2904,6 +3035,14 @@ class KidsGuardAccessibilityService : AccessibilityService() {
     // Когда ребёнок нажимает на иконку заблокированной программы на рабочем столе, в папке или в Недавних,
     // сканируем нажатый узел + дочерние TextView (глубина 0..2) + контейнер-родитель и мгновенно накрываем экран!
     if (event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) {
+      if (eventPkgLower == "com.android.systemui" &&
+          isSystemUiVolumeOrNonShadeEvent(
+            eventClassName = eventClassName,
+            eventTexts = event.text?.mapNotNull { it?.toString() }.orEmpty(),
+            eventContentDesc = event.contentDescription?.toString()
+          )) {
+        return
+      }
       val isLauncherOrSystemHost = isHomeLauncherPackage(eventPkgLower) || eventPkgLower == "com.android.systemui"
       if (isLauncherOrSystemHost && blockedPackageNames.isNotEmpty() && !isDeviceLocked) {
         val nodeTexts = mutableListOf<String>()
@@ -3075,6 +3214,12 @@ class KidsGuardAccessibilityService : AccessibilityService() {
         pkgLower.contains("inputmethod") ||
         pkgLower.contains("gboard")
       if (pkgLower == "com.android.systemui") {
+        val evTexts = event.text?.mapNotNull { it?.toString() }.orEmpty()
+        val evDesc = event.contentDescription?.toString()
+        // Pro 18: Панель громкости и системные кнопки звука не должны вызывать BACK / сброс шторки даже на экране блокировки!
+        if (isSystemUiVolumeOrNonShadeEvent(eventClassName, evTexts, evDesc)) {
+          return
+        }
         val clsLow = eventClassName.lowercase()
         val isShadeOrPanel = clsLow.contains("shade") || clsLow.contains("panel") ||
           clsLow.contains("status") || clsLow.contains("quick") || clsLow.contains("qs") ||
@@ -3111,6 +3256,17 @@ class KidsGuardAccessibilityService : AccessibilityService() {
         }
         return
       }
+    }
+
+    // Pro 18: Мгновенный выход для панели громкости и не-шторочных событий SystemUI во ВСЕХ приложениях —
+    // без перенастройки serviceInfo, без проверки шторки и без вмешательства в громкость!
+    if (pkgLower == "com.android.systemui" &&
+        isSystemUiVolumeOrNonShadeEvent(
+          eventClassName = eventClassName,
+          eventTexts = event.text?.mapNotNull { it?.toString() }.orEmpty(),
+          eventContentDesc = event.contentDescription?.toString()
+        )) {
+      return
     }
 
     val isSystemOrSelf = pkgLower == applicationContext.packageName.lowercase() ||

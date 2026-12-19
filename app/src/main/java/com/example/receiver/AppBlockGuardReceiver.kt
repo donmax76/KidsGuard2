@@ -36,7 +36,7 @@ class AppBlockGuardReceiver : BroadcastReceiver() {
           BootPrefs.saveBlockedPackage(appCtx, pkg, blocked)
           PrivilegedRightsController.applyOsPackageSuspension(appCtx, pkg, blocked)
           if (blocked) {
-            KidsGuardAccessibilityService.killBlockedPackageCompletely(appCtx, pkg)
+            KidsGuardAccessibilityService.killBlockedPackageCompletely(appCtx, pkg, pauseMediaPlayback = false)
           }
           KidsGuardAccessibilityService.syncSinglePackageBlockState(appCtx, pkg, blocked)
           Log.i(TAG, "Broadcast enforced block state: pkg=$pkg blocked=$blocked")
@@ -52,7 +52,7 @@ class AppBlockGuardReceiver : BroadcastReceiver() {
         val pkg = intent.data?.schemeSpecificPart?.trim().orEmpty()
         if (pkg.isNotBlank() && BootPrefs.isPackageBlocked(appCtx, pkg)) {
           PrivilegedRightsController.applyOsPackageSuspension(appCtx, pkg, true)
-          KidsGuardAccessibilityService.killBlockedPackageCompletely(appCtx, pkg)
+          KidsGuardAccessibilityService.killBlockedPackageCompletely(appCtx, pkg, pauseMediaPlayback = false)
           KidsGuardAccessibilityService.syncSinglePackageBlockState(appCtx, pkg, true)
           Log.w(TAG, "Blocked package added/changed — re-suspended immediately: $pkg")
         }

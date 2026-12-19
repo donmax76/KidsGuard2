@@ -80,7 +80,7 @@ class ChildLockScreenActivity : ComponentActivity() {
         {
           isUnlocked = true
           if (!blockedPkg.isNullOrBlank()) {
-            com.example.service.KidsGuardAccessibilityService.killBlockedPackageCompletely(applicationContext, blockedPkg)
+            com.example.service.KidsGuardAccessibilityService.killBlockedPackageCompletely(applicationContext, blockedPkg, pauseMediaPlayback = false)
           }
           com.example.service.KidsGuardAccessibilityService.instance?.dismissOverlayFromGatekeeperActivity()
           try {

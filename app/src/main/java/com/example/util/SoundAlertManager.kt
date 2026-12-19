@@ -24,6 +24,8 @@ private const val TAG = "SoundAlertManager"
 
 object SoundAlertManager {
   private var activeMediaPlayer: MediaPlayer? = null
+  private var activeAudioFocusRequest: Any? = null
+  private var activeLegacyFocusListener: AudioManager.OnAudioFocusChangeListener? = null
 
   @Volatile
   private var isPlaying = false
@@ -84,10 +86,13 @@ object SoundAlertManager {
                   .build()
               )
               .build()
+            activeAudioFocusRequest = focusReq
             am.requestAudioFocus(focusReq)
           } else {
+            val listener = AudioManager.OnAudioFocusChangeListener { }
+            activeLegacyFocusListener = listener
             @Suppress("DEPRECATION")
-            am.requestAudioFocus(null, AudioManager.STREAM_ALARM, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+            am.requestAudioFocus(listener, AudioManager.STREAM_ALARM, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
           }
         }
       } catch (e: Exception) {
@@ -116,6 +121,7 @@ object SoundAlertManager {
             activeMediaPlayer = null
             isPlaying = false
             _isSirenActive.value = false
+            releaseSirenAudioFocus(appContext)
           }
         }
       }
@@ -126,6 +132,7 @@ object SoundAlertManager {
             activeMediaPlayer = null
             isPlaying = false
             _isSirenActive.value = false
+            releaseSirenAudioFocus(appContext)
           }
         }
         true
@@ -262,6 +269,7 @@ object SoundAlertManager {
       isPlaying = false
 
       val appContext = context.applicationContext
+      releaseSirenAudioFocus(appContext)
       val vibrator: Vibrator? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         val vm = appContext.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
         vm?.defaultVibrator
@@ -273,5 +281,25 @@ object SoundAlertManager {
     } catch (e: Exception) {
       Log.e(TAG, "stopAlarm error: ${e.message}")
     }
+  }
+
+  private fun releaseSirenAudioFocus(appContext: Context) {
+    try {
+      val am = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        (activeAudioFocusRequest as? AudioFocusRequest)?.let { req ->
+          try { am.abandonAudioFocusRequest(req) } catch (_: Exception) {}
+        }
+        activeAudioFocusRequest = null
+      } else {
+        activeLegacyFocusListener?.let { listener ->
+          try {
+            @Suppress("DEPRECATION")
+            am.abandonAudioFocus(listener)
+          } catch (_: Exception) {}
+        }
+        activeLegacyFocusListener = null
+      }
+    } catch (_: Exception) {}
   }
 }
