@@ -67,7 +67,30 @@ object XiaomiDiagnosticsHelper {
       false
     }
 
-    val a11yEnabled = KidsGuardAccessibilityService.instance != null
+    val nowDiagMs = System.currentTimeMillis()
+    val a11yLive = KidsGuardAccessibilityService.instance != null
+    val a11ySetting = try {
+      DeviceSecurityPermissionHelper.isAccessibilityServiceInSecureSettings(appCtx)
+    } catch (_: Exception) {
+      false
+    }
+    val userUnlockedNow = try {
+      DeviceSecurityPermissionHelper.isUserUnlockedNow(appCtx)
+    } catch (_: Exception) {
+      true
+    }
+    val msSinceUnlock = try {
+      DeviceSecurityPermissionHelper.markAndGetMsSinceFirstUnlock(appCtx, nowDiagMs)
+    } catch (_: Exception) {
+      0L
+    }
+    val (a11yEnabled, _) = DeviceSecurityPermissionHelper.resolveA11yPermissionStatus(
+      a11yLive = a11yLive,
+      a11ySettingInSecure = a11ySetting,
+      isUserUnlocked = userUnlockedNow,
+      msSinceFirstUnlock = msSinceUnlock,
+      processUptimeMs = DeviceSecurityPermissionHelper.getProcessUptimeMs(nowDiagMs)
+    )
     val netType = detectNetworkType(appCtx)
     val screenOn = try {
       DeviceUsageTracker.isInteractive(appCtx)

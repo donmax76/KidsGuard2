@@ -346,12 +346,146 @@ object DirectP2pSocketEngine {
     }
   }
 
+  @Volatile
+  private var lastPairLookupChildPongMs: Long = 0L
+
+  internal fun shouldSendWakeBrokerCommand(
+    commandType: String,
+    payload: String,
+    parentBroker: String,
+    childBroker: String,
+    isChildOnline: Boolean
+  ): Boolean {
+    val cleanCmd = commandType.trim().uppercase()
+    val cleanPayload = payload.trim().uppercase()
+    val isWakeOrStreamCmd = cleanCmd == "START_LIVE_STREAM" ||
+      cleanCmd == "TAKE_SCREENSHOT" ||
+      (cleanCmd == "PING" && (cleanPayload == "WAKE" || cleanPayload == "WAKE_CONFIRM")) ||
+      cleanCmd == "PARENT_SESSION_START"
+    if (!isWakeOrStreamCmd) return false
+    val cleanParentBroker = parentBroker.trim()
+    if (cleanParentBroker.isBlank() || cleanParentBroker.equals("NONE", ignoreCase = true)) return false
+    if (!isChildOnline) return true
+    val cleanChildBroker = childBroker.trim()
+    if (cleanChildBroker.isBlank() || cleanChildBroker.equals("NONE", ignoreCase = true)) return true
+    return brokerFamilyOf(cleanChildBroker) != brokerFamilyOf(cleanParentBroker)
+  }
+
+  internal fun shouldWakeP2pForCloudCommand(
+    command: String,
+    payload: String,
+    wanHealthy: Boolean
+  ): Boolean {
+    val cleanCmd = command.trim().uppercase()
+    val cleanPayload = payload.trim().uppercase()
+    if (cleanCmd == "WAKE_P2P_BROKER" || cleanCmd == "PARENT_SESSION_START") return true
+    if (cleanCmd == "PING") {
+      if (cleanPayload == "WAKE" || cleanPayload == "WAKE_CONFIRM" || cleanPayload == "CHECK") return true
+      return !wanHealthy
+    }
+    return false
+  }
+
+  internal fun shouldReplyToPairLookupOnChild(
+    role: String,
+    requestedPairingCode: String,
+    boundPairingCode: String
+  ): Boolean {
+    if (!role.trim().equals("CHILD", ignoreCase = true)) return false
+    val reqCode = normalizePairingCode(requestedPairingCode)
+    val myCode = normalizePairingCode(boundPairingCode)
+    if (reqCode.length < 6 || myCode.length < 6) return true
+    return reqCode == myCode
+  }
+
   /**
-   * Pro 16 Broker Rendezvous (Child side):
-   * Получив команду WAKE_P2P_BROKER из Firebase Firestore, ребёнок проверяет, подключён ли он
-   * к указанному родителем рабочему брокеру, и немедленно поднимает P2P/MQTT-канал.
+   * Pro 19 Wake-Up Engine (Child side):
+   * Полное пробуждение сети ребёнка по сигналу из Firebase Firestore (`WAKE_P2P_BROKER`, `PING(WAKE)`, `PARENT_SESSION_START`):
+   * 1) Поднимает P2P-движок, LAN TCP-сервер, UDP-маяк и Foreground-службу (если MIUI её выгрузила).
+   * 2) Если MQTT/P2P сейчас спит или не здоров — мгновенно подтверждает онлайн-пульс в Firebase (<1с),
+   *    затем проверяет сокеты на зомби и дожидается реального CONNACK (`probeOrReconnectWanForWake`).
+   * 3) После восстановления P2P отправляет живой `CHILD_PONG` (и по MQTT, и в Firebase с новым `activeBroker` / `activeLanIp`).
+   */
+  suspend fun wakeChildNetworkAndRespondFromCloud(
+    context: android.content.Context,
+    childId: Long,
+    rawPairingCode: String = "",
+    preferredBrokerLabel: String = "",
+    triggerReason: String = "FIREBASE_WAKE"
+  ) {
+    val appCtx = context.applicationContext
+    if (appContext == null) appContext = appCtx
+    val bootCfg = com.example.util.BootPrefs.load(appCtx)
+    if (bootCfg.role != "CHILD" && currentRole != "CHILD") return
+
+    val cid = resolveChildCommandTargetId(childId, thisDeviceBoundChildId.takeIf { it > 0L } ?: bootCfg.childId)
+    val code = rawPairingCode.ifBlank { bootCfg.pairingCode }.ifBlank { thisDeviceBoundPairingCode }
+    if (code.length >= 6) {
+      updateBoundPairingCode(code)
+    }
+    if (currentRole != "CHILD") {
+      startEngine("CHILD", cid)
+    }
+    if (!com.example.service.KidsGuardBackgroundService.isRunning) {
+      com.example.service.KidsGuardBackgroundService.start(appCtx, cid, enableProjectionFgs = false)
+    }
+    startChildTcpServerIfNeeded()
+    sendSingleChildLanBeaconNow()
+
+    val wanted = preferredBrokerLabel.trim()
+    val wantedFamily = if (wanted.isNotBlank() && !wanted.equals("NONE", ignoreCase = true)) brokerFamilyOf(wanted) else ""
+    val alreadyOnWanted = if (wantedFamily.isNotBlank()) {
+      activeChildCompatibleBrokerLabels().any { brokerFamilyOf(it) == wantedFamily }
+    } else {
+      hasAnyChildCompatibleWanConnected()
+    }
+    val healthyNow = alreadyOnWanted && hasHealthyLiveWan(maxSilentMs = 45_000L)
+    Log.i(TAG, "Cloud wake ($triggerReason): wanted='$wanted', alreadyOnWanted=$alreadyOnWanted, healthyNow=$healthyNow")
+
+    if (!healthyNow) {
+      // Мгновенно отвечаем в Firebase, чтобы родитель увидел ребёнка ОНЛАЙН за <1с даже пока MQTT переподключается
+      try {
+        FirestoreCloudBridge.publishConfirmedChildPulse(
+          context = appCtx,
+          childId = cid,
+          rawPairingCode = code,
+          pulseSource = triggerReason,
+          skipCommandDrain = true
+        )
+      } catch (_: Exception) {}
+
+      if (childNetworkAllowed()) {
+        probeOrReconnectWanForWake(
+          forceResetFirst = !alreadyOnWanted && !hasHealthyLiveWan(maxSilentMs = 45_000L),
+          maxProbeWaitMs = 2_000L,
+          maxReconnectWaitMs = 6_500L
+        )
+      }
+    }
+
+    // Публикуем живой CHILD_PONG по P2P/MQTT + актуальный activeBroker/activeLanIp в Firebase
+    RealtimeCloudRelay.publishChildPong(cid)
+  }
+
+  /**
+   * Pro 16/19 Broker Rendezvous (Child side):
+   * Обратная совместимость для вызовов пробуждения брокера без контекста.
    */
   fun handleParentWakeBrokerRequest(preferredBrokerLabel: String) {
+    val ctx = appContext
+    if (ctx != null) {
+      val cid = thisDeviceBoundChildId.takeIf { it > 0L } ?: 1L
+      scope.launch {
+        wakeChildNetworkAndRespondFromCloud(
+          context = ctx,
+          childId = cid,
+          rawPairingCode = thisDeviceBoundPairingCode,
+          preferredBrokerLabel = preferredBrokerLabel,
+          triggerReason = "WAKE_BROKER"
+        )
+      }
+      return
+    }
     if (currentRole != "CHILD") return
     val wanted = preferredBrokerLabel.trim()
     val wantedFamily = if (wanted.isNotBlank()) brokerFamilyOf(wanted) else ""
@@ -1019,10 +1153,146 @@ object DirectP2pSocketEngine {
     }
   }
 
-  fun dispatchCloudCommandToChild(childId: Long, command: String, payload: String) {
-    if (command.isBlank()) return
-    val cid = childId.takeIf { it > 0L } ?: thisDeviceBoundChildId.takeIf { it > 0L } ?: 1L
-    _incomingCommandsFlow.tryEmit(Triple(cid, command, payload))
+  internal fun resolveChildCommandTargetId(
+    incomingChildId: Long,
+    boundChildId: Long
+  ): Long {
+    return boundChildId.takeIf { it > 0L }
+      ?: incomingChildId.takeIf { it > 0L }
+      ?: 1L
+  }
+
+  /**
+   * Pro 19: Прямая гарантированная обработка команд из Firebase Firestore на телефоне ребёнка.
+   * Раньше здесь был только `_incomingCommandsFlow.tryEmit(...)` — если команда LOCK приходила
+   * во время запуска сервисов или из Job/Watchdog/A11y до подписки observeRemoteCommands,
+   * она помечалась ACKED в Firebase и бесследно терялась (экран ребёнка НЕ блокировался!).
+   */
+  fun dispatchCloudCommandToChild(
+    childId: Long,
+    command: String,
+    payload: String,
+    context: android.content.Context? = null
+  ) {
+    val cleanCmd = command.trim().uppercase()
+    if (cleanCmd.isBlank()) return
+    val ctx = context?.applicationContext ?: appContext
+    if (ctx != null && appContext == null) {
+      appContext = ctx
+    }
+    val cid = resolveChildCommandTargetId(childId, thisDeviceBoundChildId)
+    val now = System.currentTimeMillis()
+    markParentPresenceActive(cid)
+
+    if (ctx != null) {
+      scope.launch {
+        try {
+          when (cleanCmd) {
+            "LOCK" -> {
+              com.example.util.BootPrefs.saveDeviceLockState(ctx, true, updatedAtMs = now, updatedByRole = "PARENT")
+              RealtimeCloudRelay.setLocalAuthoritativeLock(cid, true, now)
+              applyImmediateLockOrUnlockIfChild(cid, true)
+            }
+            "UNLOCK" -> {
+              com.example.util.BootPrefs.saveDeviceLockState(ctx, false, updatedAtMs = now, updatedByRole = "PARENT")
+              RealtimeCloudRelay.setLocalAuthoritativeLock(cid, false, now)
+              applyImmediateLockOrUnlockIfChild(cid, false)
+            }
+            "PING", "PARENT_SESSION_START" -> {
+              if (shouldWakeP2pForCloudCommand(cleanCmd, payload, hasHealthyLiveWan(maxSilentMs = 45_000L))) {
+                wakeChildNetworkAndRespondFromCloud(
+                  context = ctx,
+                  childId = cid,
+                  rawPairingCode = thisDeviceBoundPairingCode,
+                  preferredBrokerLabel = "",
+                  triggerReason = if (cleanCmd == "PARENT_SESSION_START") "FIREBASE_SESSION" else "FIREBASE_PING_WAKE"
+                )
+              } else {
+                RealtimeCloudRelay.publishChildPong(cid)
+              }
+            }
+            "BLOCK_APP", "UNBLOCK_APP" -> {
+              val pkg = payload.trim()
+              if (pkg.isNotBlank()) {
+                com.example.service.KidsGuardAccessibilityService.syncSinglePackageBlockState(
+                  context = ctx,
+                  packageName = pkg,
+                  isBlocked = (cleanCmd == "BLOCK_APP")
+                )
+              }
+            }
+            "SET_PROTECT_SETTINGS" -> {
+              val en = payload.trim().equals("ON", ignoreCase = true) || payload.trim() == "1" || payload.trim().equals("true", ignoreCase = true)
+              com.example.util.BootPrefs.setProtectSettingsEnabled(ctx, en)
+              RealtimeCloudRelay.publishChildPong(cid)
+            }
+            "SET_A11Y_SHIELD" -> {
+              val en = payload.trim().equals("ON", ignoreCase = true) || payload.trim() == "1" || payload.trim().equals("true", ignoreCase = true)
+              com.example.util.BootPrefs.setA11yTamperShieldEnabled(ctx, en)
+              if (!en) {
+                com.example.service.LockOverlayService.hideA11yTamperShield(ctx)
+              }
+              RealtimeCloudRelay.publishChildPong(cid)
+            }
+            "SET_DOH_BLOCK" -> {
+              val en = payload.trim().equals("ON", ignoreCase = true) || payload.trim() == "1" || payload.trim().equals("true", ignoreCase = true)
+              com.example.util.BootPrefs.setDohBlockEnabled(ctx, en)
+              com.example.service.KidsGuardDnsFilterVpnService.dohBlockEnabledCache = en
+              RealtimeCloudRelay.publishChildPong(cid)
+            }
+            "SET_SHADE_GUARD" -> {
+              val en = payload.trim().equals("ON", ignoreCase = true) || payload.trim() == "1" || payload.trim().equals("true", ignoreCase = true)
+              com.example.util.BootPrefs.setShadeGuardEnabled(ctx, en)
+              RealtimeCloudRelay.publishChildPong(cid)
+            }
+            "SET_DNS_FILTER" -> {
+              val en = payload.trim().equals("ON", ignoreCase = true) || payload.trim() == "1" || payload.trim().equals("true", ignoreCase = true)
+              com.example.service.KidsGuardDnsFilterVpnService.applyEnabledState(ctx, en)
+              RealtimeCloudRelay.publishChildPong(cid)
+            }
+            "SET_ALLOW_LOCAL_PIN" -> {
+              val en = payload.trim().equals("ON", ignoreCase = true) || payload.trim() == "1" || payload.trim().equals("true", ignoreCase = true)
+              com.example.util.BootPrefs.setAllowLocalPinUnlock(ctx, en)
+              if (com.example.util.BootPrefs.isDeviceLocked(ctx)) {
+                com.example.service.KidsGuardAccessibilityService.instance?.hideLockOverlay()
+                com.example.util.DeviceTotalLockManager.enforceTotalLock(ctx, com.example.util.BootPrefs.getDeviceLockReason(ctx), persistToBootPrefs = false)
+              }
+              RealtimeCloudRelay.publishChildPong(cid)
+            }
+            "BLOCK_DOMAIN", "UNBLOCK_DOMAIN" -> {
+              val dom = payload.trim()
+              if (dom.isNotBlank()) {
+                val blocked = (cleanCmd == "BLOCK_DOMAIN")
+                com.example.util.BootPrefs.saveBlockedDomain(ctx, dom, blocked)
+                com.example.service.KidsGuardAccessibilityService.instance?.setDomainBlockedImmediate(dom, blocked)
+              }
+            }
+            "UPDATE_APP", "APP_UPDATE" -> {
+              val targetVer = if (payload.contains("|")) payload.substringBefore("|").trim() else ""
+              val rawUrl = if (payload.contains("|")) payload.substringAfter("|").trim() else payload.trim()
+              val targetUrl = rawUrl.ifBlank { com.example.util.ApkUpdateInstaller.SHARED_APK_URL }
+              com.example.util.ApkUpdateInstaller.downloadAndInstallLatestApk(
+                context = ctx,
+                customUrl = targetUrl,
+                isSilentChildUpdate = true,
+                targetChildId = cid,
+                targetVersionOverride = targetVer
+              )
+            }
+            "REQUEST_DEBUG_LOGS" -> {
+              RealtimeCloudRelay.publishChildDebugLogs(
+                childId = cid,
+                fullDump = true,
+                triggerReason = "Запрос лога от родителя (Firebase)"
+              )
+            }
+          }
+        } catch (e: Exception) {
+          Log.w(TAG, "dispatchCloudCommandToChild($cleanCmd) warning: ${e.message}")
+        }
+      }
+    }
+    _incomingCommandsFlow.tryEmit(Triple(cid, cleanCmd, payload))
   }
 
   fun isRecentChildPongFresh(maxAgeMs: Long = 5L * 60L * 1000L): Boolean {
@@ -1411,9 +1681,15 @@ object DirectP2pSocketEngine {
 
   private fun triggerChildNetworkRecoveryActions(ctx: android.content.Context) {
     if (currentRole != "CHILD" || !childNetworkAllowed()) return
+    val bootCfg = com.example.util.BootPrefs.load(ctx)
     val cid = thisDeviceBoundChildId.takeIf { it > 0L }
-      ?: com.example.util.BootPrefs.load(ctx).childId.takeIf { it > 0L }
+      ?: bootCfg.childId.takeIf { it > 0L }
       ?: 1L
+    val pairingCode = bootCfg.pairingCode.ifBlank { thisDeviceBoundPairingCode }
+    // Pro 19: При возврате сети всегда гарантируем живой слушатель очереди команд Firebase
+    if (pairingCode.length >= 6) {
+      FirestoreCloudBridge.startChildCommandListener(ctx, cid, pairingCode)
+    }
     // v3.3.37 Pro 7: На домашнем Wi-Fi гарантируем, что TCP-сервер ребёнка 49152 активен,
     // и шлём мгновенный UDP-маяк, чтобы оба телефона родителей нашли ребёнка за <1 с!
     startChildTcpServerIfNeeded()
@@ -1439,10 +1715,22 @@ object DirectP2pSocketEngine {
         if (ok) {
           broadcastImmediateChildOnlinePresence()
         } else {
-          com.example.service.KidsGuardBootJobService.scheduleWaitForNetworkReturn(
-            ctx,
-            wifiOnly = !allowMobileData
-          )
+          // Pro 19: Даже если MQTT-порты заблокированы сетью/оператором — всё равно отправляем
+          // подтверждённый пульс в Firebase и забираем накопившиеся команды (LOCK / PING / WAKE)!
+          val cloudOk = if (pairingCode.length >= 6) {
+            FirestoreCloudBridge.publishConfirmedChildPulse(
+              context = ctx,
+              childId = cid,
+              rawPairingCode = pairingCode,
+              pulseSource = "NET_RECOVERY"
+            )
+          } else false
+          if (!cloudOk) {
+            com.example.service.KidsGuardBootJobService.scheduleWaitForNetworkReturn(
+              ctx,
+              wifiOnly = !allowMobileData
+            )
+          }
         }
       }
     }
@@ -2388,6 +2676,7 @@ object DirectP2pSocketEngine {
                 }
                 "PAIR_LOOKUP_REQ" -> {
                   val reqIp = json.optString("requesterIp", senderIp).ifBlank { senderIp }
+                  val reqCode = json.optString("pairingCode", "")
                   if (reqIp != myIp) {
                     if (currentRole == "CHILD") {
                       val wifiIp = wifiIpv4()
@@ -2406,6 +2695,16 @@ object DirectP2pSocketEngine {
                           put("ts", System.currentTimeMillis())
                         }
                         broadcastUdpJson(replyBeacon, targetIp = reqIp)
+                      }
+                      if (shouldReplyToPairLookupOnChild(currentRole, reqCode, thisDeviceBoundPairingCode)) {
+                        val nowLookupMs = System.currentTimeMillis()
+                        if (nowLookupMs - lastPairLookupChildPongMs >= 3_000L) {
+                          lastPairLookupChildPongMs = nowLookupMs
+                          val cid = thisDeviceBoundChildId.takeIf { it > 0L } ?: 1L
+                          scope.launch {
+                            RealtimeCloudRelay.publishChildPong(cid)
+                          }
+                        }
                       }
                     }
                     RealtimeCloudRelay.rebroadcastAllChildrenForPairing(reqIp)
@@ -4676,13 +4975,24 @@ object DirectP2pSocketEngine {
               markParentPresenceActive(cid)
               if (cmd == "MAP_VIEWING") {
                 lastParentMapViewMs = now
-              } else if (cmd == "PING" && payload == "WAKE") {
+              } else if (cmd == "PING") {
+                if (payload.equals("WAKE", ignoreCase = true) || payload.equals("WAKE_CONFIRM", ignoreCase = true)) {
+                  appContext?.let { ctx ->
+                    if (!com.example.service.KidsGuardBackgroundService.isRunning) {
+                      com.example.service.KidsGuardBackgroundService.start(ctx, cid, enableProjectionFgs = false)
+                    }
+                  }
+                  startChildTcpServerIfNeeded()
+                  sendSingleChildLanBeaconNow()
+                }
                 RealtimeCloudRelay.publishChildPong(cid)
-                RealtimeCloudRelay.publishChildDebugLogs(
-                  childId = cid,
-                  fullDump = false,
-                  triggerReason = "Сигнал пробуждения от родителя (Разбудить)"
-                )
+                if (payload.equals("WAKE", ignoreCase = true)) {
+                  RealtimeCloudRelay.publishChildDebugLogs(
+                    childId = cid,
+                    fullDump = false,
+                    triggerReason = "Сигнал пробуждения от родителя (Разбудить)"
+                  )
+                }
               } else if (cmd == "PARENT_SESSION_START") {
                 RealtimeCloudRelay.publishChildPong(cid)
                 RealtimeCloudRelay.publishChildDebugLogs(
@@ -4846,6 +5156,17 @@ object DirectP2pSocketEngine {
           type in listOf("CHILD_STATE", "CHILD_PATCH", "CHILD_PONG", "CHILD_OFFLINE", "CHILD_DELETE", "PAIR_LOOKUP_REQ") || topic.startsWith(TOPIC_STATE) -> {
             if (type == "PAIR_LOOKUP_REQ") {
               val reqIp = msg.optString("requesterIp", "")
+              val reqCode = msg.optString("pairingCode", "")
+              if (shouldReplyToPairLookupOnChild(currentRole, reqCode, thisDeviceBoundPairingCode)) {
+                val nowLookupMs = System.currentTimeMillis()
+                if (nowLookupMs - lastPairLookupChildPongMs >= 3_000L) {
+                  lastPairLookupChildPongMs = nowLookupMs
+                  val cid = thisDeviceBoundChildId.takeIf { it > 0L } ?: 1L
+                  startChildTcpServerIfNeeded()
+                  sendSingleChildLanBeaconNow()
+                  RealtimeCloudRelay.publishChildPong(cid)
+                }
+              }
               RealtimeCloudRelay.rebroadcastAllChildrenForPairing(reqIp)
             } else {
               // Блокировку/разблокировку управляем ТОЛЬКО через LOCK_STATE и CMD

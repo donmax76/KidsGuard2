@@ -784,21 +784,29 @@ object RealtimeCloudRelay {
   private val _childPermissionsFlow = MutableStateFlow<Map<Long, ChildPermissionsTelemetry>>(emptyMap())
   val childPermissionsFlow: StateFlow<Map<Long, ChildPermissionsTelemetry>> = _childPermissionsFlow.asStateFlow()
 
-  private fun parseAndStorePermissionsTelemetry(childId: Long, rawId: Long, permObj: JSONObject?) {
-    if (permObj == null || childId <= 0L) return
-    val a11y = permObj.optBoolean("a11y", true)
-    val a11yStuckInSystem = permObj.optBoolean("a11yStuckInSystem", false)
-    val waitingForFirstUnlock = permObj.optBoolean("waitingForFirstUnlock", false)
-    val isXiaomi = permObj.optBoolean("isXiaomi", false)
-    val gps = permObj.optBoolean("gps", true)
-    val installUpdates = permObj.optBoolean("installUpdates", true)
-    val liveStream = permObj.optBoolean("liveStream", true)
-    val usageStats = permObj.optBoolean("usageStats", true)
-    val overlay = permObj.optBoolean("overlay", true)
-    val deviceAdmin = permObj.optBoolean("deviceAdmin", true)
-    val batteryOpt = permObj.optBoolean("batteryOpt", true)
+  /**
+   * Pro 19: Безопасное слияние пакета permissionsStatus.
+   * Если старая версия ребёнка (например Pro 18) шлёт CHILD_STATE без поля `actualLockActive`,
+   * сохраняем предыдущее подтверждённое значение вместо сброса в false!
+   */
+  internal fun mergePermissionsTelemetry(
+    prev: ChildPermissionsTelemetry?,
+    permObj: JSONObject,
+    nowMs: Long = System.currentTimeMillis()
+  ): ChildPermissionsTelemetry {
+    val a11y = permObj.optBoolean("a11y", prev?.a11y ?: true)
+    val a11yStuckInSystem = permObj.optBoolean("a11yStuckInSystem", prev?.a11yStuckInSystem ?: false)
+    val waitingForFirstUnlock = permObj.optBoolean("waitingForFirstUnlock", prev?.waitingForFirstUnlock ?: false)
+    val isXiaomi = permObj.optBoolean("isXiaomi", prev?.isXiaomi ?: false)
+    val gps = permObj.optBoolean("gps", prev?.gps ?: true)
+    val installUpdates = permObj.optBoolean("installUpdates", prev?.installUpdates ?: true)
+    val liveStream = permObj.optBoolean("liveStream", prev?.liveStream ?: true)
+    val usageStats = permObj.optBoolean("usageStats", prev?.usageStats ?: true)
+    val overlay = permObj.optBoolean("overlay", prev?.overlay ?: true)
+    val deviceAdmin = permObj.optBoolean("deviceAdmin", prev?.deviceAdmin ?: true)
+    val batteryOpt = permObj.optBoolean("batteryOpt", prev?.batteryOpt ?: true)
     val list = listOf(a11y, gps, installUpdates, liveStream, usageStats, overlay, deviceAdmin, batteryOpt)
-    val telemetry = ChildPermissionsTelemetry(
+    return ChildPermissionsTelemetry(
       a11y = a11y,
       a11yStuckInSystem = a11yStuckInSystem,
       waitingForFirstUnlock = waitingForFirstUnlock,
@@ -812,18 +820,25 @@ object RealtimeCloudRelay {
       batteryOpt = batteryOpt,
       grantedCount = permObj.optInt("grantedCount", list.count { it }),
       totalCount = permObj.optInt("totalCount", 8),
-      actualLockActive = permObj.optBoolean("actualLockActive", false),
-      persistedLocked = permObj.optBoolean("persistedLocked", false),
-      lockUpdatedAtMs = permObj.optLong("lockUpdatedAtMs", 0L),
-      protectSettings = permObj.optBoolean("protectSettings", true),
-      allowLocalPinUnlock = permObj.optBoolean("allowLocalPinUnlock", true),
-      a11yTamperShield = permObj.optBoolean("a11yTamperShield", true),
-      dohBlockEnabled = permObj.optBoolean("dohBlockEnabled", true),
-      shadeGuardEnabled = permObj.optBoolean("shadeGuardEnabled", true),
-      dnsFilterEnabled = permObj.optBoolean("dnsFilterEnabled", true),
-      updatedAtMs = System.currentTimeMillis()
+      actualLockActive = if (permObj.has("actualLockActive")) permObj.optBoolean("actualLockActive", false) else (prev?.actualLockActive ?: false),
+      persistedLocked = if (permObj.has("persistedLocked")) permObj.optBoolean("persistedLocked", false) else (prev?.persistedLocked ?: false),
+      lockUpdatedAtMs = if (permObj.has("lockUpdatedAtMs")) permObj.optLong("lockUpdatedAtMs", 0L) else (prev?.lockUpdatedAtMs ?: 0L),
+      protectSettings = if (permObj.has("protectSettings")) permObj.optBoolean("protectSettings", true) else (prev?.protectSettings ?: true),
+      allowLocalPinUnlock = if (permObj.has("allowLocalPinUnlock")) permObj.optBoolean("allowLocalPinUnlock", true) else (prev?.allowLocalPinUnlock ?: true),
+      a11yTamperShield = if (permObj.has("a11yTamperShield")) permObj.optBoolean("a11yTamperShield", true) else (prev?.a11yTamperShield ?: true),
+      dohBlockEnabled = if (permObj.has("dohBlockEnabled")) permObj.optBoolean("dohBlockEnabled", true) else (prev?.dohBlockEnabled ?: true),
+      shadeGuardEnabled = if (permObj.has("shadeGuardEnabled")) permObj.optBoolean("shadeGuardEnabled", true) else (prev?.shadeGuardEnabled ?: true),
+      dnsFilterEnabled = if (permObj.has("dnsFilterEnabled")) permObj.optBoolean("dnsFilterEnabled", true) else (prev?.dnsFilterEnabled ?: true),
+      updatedAtMs = nowMs
     )
-    val next = HashMap(_childPermissionsFlow.value)
+  }
+
+  private fun parseAndStorePermissionsTelemetry(childId: Long, rawId: Long, permObj: JSONObject?) {
+    if (permObj == null || childId <= 0L) return
+    val currentMap = _childPermissionsFlow.value
+    val prev = currentMap[childId] ?: (if (rawId > 0L) currentMap[rawId] else null)
+    val telemetry = mergePermissionsTelemetry(prev, permObj, System.currentTimeMillis())
+    val next = HashMap(currentMap)
     next[childId] = telemetry
     if (rawId > 0L) next[rawId] = telemetry
     _childPermissionsFlow.value = next
@@ -832,6 +847,43 @@ object RealtimeCloudRelay {
   fun getChildPermissions(childId: Long): ChildPermissionsTelemetry? {
     val map = _childPermissionsFlow.value
     return map[childId] ?: idAliasMap[childId]?.let { map[it] } ?: map.values.firstOrNull()
+  }
+
+  fun isInLockToggleGrace(childId: Long, nowMs: Long = System.currentTimeMillis()): Boolean {
+    if (childId <= 0L) return false
+    val alias = idAliasMap[childId]
+    val untilDirect = lockToggleGraceUntilMs[childId] ?: 0L
+    val untilAlias = if (alias != null) (lockToggleGraceUntilMs[alias] ?: 0L) else 0L
+    return nowMs < maxOf(untilDirect, untilAlias)
+  }
+
+  /**
+   * Pro 19: Честная диагностика «Замок не активен на экране ребёнка» БЕЗ ложных срабатываний.
+   * Не поднимаем красную тревогу, если:
+   * - родитель только что включил замок (идёт 20-секундное окно доставки команды),
+   * - последний пакет permissionsStatus пришёл ДО момента включения блокировки (устаревшие данные до команды LOCK).
+   */
+  internal fun shouldShowLockBypassWarning(
+    waitingForUnlockAfterReboot: Boolean,
+    isLocked: Boolean,
+    childIsOnline: Boolean,
+    actualLockActive: Boolean,
+    inLockToggleGrace: Boolean,
+    permsUpdatedAtMs: Long,
+    authoritativeLockUpdatedAtMs: Long,
+    nowMs: Long = System.currentTimeMillis(),
+    confirmGraceMs: Long = 20_000L
+  ): Boolean {
+    if (waitingForUnlockAfterReboot || !isLocked || !childIsOnline || actualLockActive) {
+      return false
+    }
+    if (inLockToggleGrace) return false
+    if (authoritativeLockUpdatedAtMs > 0L) {
+      val sinceLockMs = nowMs - authoritativeLockUpdatedAtMs
+      if (sinceLockMs in 0L until confirmGraceMs) return false
+      if (permsUpdatedAtMs in 1L until authoritativeLockUpdatedAtMs) return false
+    }
+    return true
   }
 
   /**
@@ -2549,8 +2601,11 @@ object RealtimeCloudRelay {
   }
 
   fun rebroadcastAllChildrenForPairing(requesterIp: String? = null) {
+    val isChildRole = DirectP2pSocketEngine.currentRole == "CHILD"
+    val boundCid = DirectP2pSocketEngine.thisDeviceBoundChildId
     for (child in childrenCache.values) {
       if (deletedChildIds.contains(child.id)) continue
+      val isThisChildDevice = isChildRole && (boundCid <= 0L || boundCid == child.id)
       val json = JSONObject().apply {
         put("type", "CHILD_STATE")
         put("id", child.id)
@@ -2574,7 +2629,10 @@ object RealtimeCloudRelay {
         put("lastLocationLng", child.lastLocationLng)
         put("lastLocationAddress", child.lastLocationAddress)
         put("lastLocationTime", child.lastLocationTime)
-        put("isChildDevice", false)
+        put("isChildDevice", isThisChildDevice)
+        if (isThisChildDevice) {
+          put("lanIp", DirectP2pSocketEngine.getLocalIpv4Address())
+        }
         put("ts", System.currentTimeMillis())
       }
       DirectP2pSocketEngine.broadcastUdpJson(json, requesterIp)
@@ -2632,17 +2690,6 @@ object RealtimeCloudRelay {
         }
         put("activeAppName", activeLabel)
         val permJson = com.example.util.DeviceSecurityPermissionHelper.collectChildPermissionsStatusJson(ctx)
-        val actualLockVisible = com.example.service.KidsGuardAccessibilityService.isTotalLockOverlayShowing() ||
-          com.example.service.LockOverlayService.isShowingTotalLockOverlay
-        permJson.put("actualLockActive", actualLockVisible)
-        permJson.put("persistedLocked", com.example.util.BootPrefs.isDeviceLocked(ctx))
-        permJson.put("lockUpdatedAtMs", com.example.util.BootPrefs.getDeviceLockUpdatedAtMs(ctx))
-        permJson.put("protectSettings", com.example.util.BootPrefs.isProtectSettingsEnabled(ctx))
-        permJson.put("allowLocalPinUnlock", com.example.util.BootPrefs.isAllowLocalPinUnlock(ctx))
-        permJson.put("a11yTamperShield", com.example.util.BootPrefs.isA11yTamperShieldEnabled(ctx))
-        permJson.put("dohBlockEnabled", com.example.util.BootPrefs.isDohBlockEnabled(ctx))
-        permJson.put("shadeGuardEnabled", com.example.util.BootPrefs.isShadeGuardEnabled(ctx))
-        permJson.put("dnsFilterEnabled", com.example.util.BootPrefs.isDnsFilterEnabled(ctx))
         put("permissionsStatus", permJson)
       }
       put("ts", System.currentTimeMillis())
@@ -3105,22 +3152,26 @@ object RealtimeCloudRelay {
               updatedAtMs = now
             )
           }
-          // Если родитель просит экран/пинг, а у ребёнка в Firebase брокер NONE или отличается — будим его на наш брокер!
-          if (commandType == "START_LIVE_STREAM" || commandType == "TAKE_SCREENSHOT" || (commandType == "PING" && payload == "WAKE")) {
-            val parentBroker = DirectP2pSocketEngine.getPrimaryActiveBrokerLabel()
-            val childBroker = FirestoreCloudBridge.getBrokerRendezvousForChild(targetId)?.activeBroker.orEmpty()
-            val brokersDiffer = parentBroker != "NONE" &&
-              (childBroker.isBlank() || childBroker.equals("NONE", ignoreCase = true) ||
-                DirectP2pSocketEngine.brokerFamilyOf(childBroker) != DirectP2pSocketEngine.brokerFamilyOf(parentBroker))
-            if (brokersDiffer) {
-              FirestoreCloudBridge.enqueueParentCommand(
-                context = ctx,
-                childId = targetId,
-                rawPairingCode = cmdAuthCode,
-                command = "WAKE_P2P_BROKER",
-                payload = parentBroker
-              )
-            }
+          // Pro 19: Если родитель просит экран/пинг, а у ребёнка другой брокер ИЛИ ребёнок сейчас Оффлайн
+          // (его сокет на том же брокере мог зависнуть зомби в Doze) — всегда отправляем WAKE_P2P_BROKER!
+          val parentBroker = DirectP2pSocketEngine.getPrimaryActiveBrokerLabel()
+          val childBroker = FirestoreCloudBridge.getBrokerRendezvousForChild(targetId)?.activeBroker.orEmpty()
+          val isChildOnlineNow = isChildOnline(targetId)
+          if (DirectP2pSocketEngine.shouldSendWakeBrokerCommand(
+              commandType = commandType,
+              payload = payload,
+              parentBroker = parentBroker,
+              childBroker = childBroker,
+              isChildOnline = isChildOnlineNow
+            )
+          ) {
+            FirestoreCloudBridge.enqueueParentCommand(
+              context = ctx,
+              childId = targetId,
+              rawPairingCode = cmdAuthCode,
+              command = "WAKE_P2P_BROKER",
+              payload = parentBroker
+            )
           }
           FirestoreCloudBridge.enqueueParentCommand(
             context = ctx,

@@ -29,6 +29,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -859,6 +860,13 @@ class KidsGuardBackgroundService : Service() {
             ?: activeChildId
           if (boundId > 0L) activeChildId = boundId
           children.find { it.id == boundId } ?: children.firstOrNull()
+        }.distinctUntilChanged { old, new ->
+          // Pro 19: запись свежих координат/адреса в Room НЕ должна повторно дёргать
+          // setGpsTrackingAllowed / stopGpsTracking / startForeground() (защита от MIUI PowerKeeper!).
+          old?.id == new?.id &&
+            old?.pairingCode == new?.pairingCode &&
+            old?.gpsTrackingEnabled == new?.gpsTrackingEnabled &&
+            old?.networkLocationEnabled == new?.networkLocationEnabled
         }.collect { child ->
           if (child != null && child.id > 0L) {
             activeChildId = child.id
@@ -884,14 +892,21 @@ class KidsGuardBackgroundService : Service() {
         }
       }
 
-      // 1б. Pro 17: Постоянный фоновый трекер маршрута (каждые 5 мин или при смене сотовой вышки / сдвиге >= 150 м).
-      // Уважает две независимые кнопки родителя: «GPS (спутники)» и «По сети и вышкам».
-      // Если включены оба — берёт GPS, а при отсутствии спутников автоматически падает на мобильную сеть/вышки.
-      // Если интернета нет — сохраняет координаты или сигнатуру сотовой вышки локально в Room и выгружает в Firebase при появлении сети!
+      // 1б. Pro 19: Xiaomi-безопасный сверхэкономичный фоновый трекер маршрута (5 мин экран ВКЛ / 12 мин СОН).
+      // - БЕЗ 60-секундных пробуждений и непрерывного опроса TelephonyManager.allCellInfo (иначе MIUI PowerKeeper убивает процесс днём!).
+      // - Фильтр «пинг-понга» сотовых вышек (окно последних 3 вышек) + минимальная пауза 4 мин между замерами.
+      // - При сдвиге < 120 м переиспользует кэшированный адрес без лишних HTTP-запросов и спама в облако.
       launch(Dispatchers.IO) {
-        var lastCellSig = ""
+        val recentCellSignatures = ArrayDeque<String>(4)
         var lastSampleMs = 0L
+        var lastPublishedCloudLocMs = 0L
+        var lastSampledLat = 0.0
+        var lastSampledLng = 0.0
+        var lastSampledAddr = ""
+        // Небольшая начальная задержка (25 с) после старта сервиса, чтобы не нагружать холодный старт на Xiaomi
+        delay(25_000L)
         while (isActive) {
+          val screenOnNow = DeviceUsageTracker.isInteractive(applicationContext)
           try {
             if (!com.example.location.LiveLocationTracker.isEmulator()) {
               val latestCfg = dao.getFamilyConfigOnce()
@@ -910,21 +925,31 @@ class KidsGuardBackgroundService : Service() {
               ) {
                 val nowMs = System.currentTimeMillis()
                 val curCellSig = com.example.location.LiveLocationTracker.readServingCellSignature(applicationContext)
-                val cellChanged = curCellSig.isNotBlank() && lastCellSig.isNotBlank() && curCellSig != lastCellSig
-                val due5Min = lastSampleMs == 0L || (nowMs - lastSampleMs) >= 5L * 60_000L
-                if (cellChanged || due5Min) {
-                  if (curCellSig.isNotBlank()) lastCellSig = curCellSig
+                val shouldSample = shouldSampleBackgroundRoutePoint(
+                  nowMs = nowMs,
+                  lastSampleMs = lastSampleMs,
+                  screenOn = screenOnNow,
+                  currentCellSignature = curCellSig,
+                  recentCellSignatures = recentCellSignatures
+                )
+                if (shouldSample) {
+                  val isNewCellTower = curCellSig.isNotBlank() && recentCellSignatures.isNotEmpty() && curCellSig !in recentCellSignatures
+                  if (curCellSig.isNotBlank()) {
+                    recentCellSignatures.remove(curCellSig)
+                    recentCellSignatures.addLast(curCellSig)
+                    while (recentCellSignatures.size > 3) recentCellSignatures.removeFirst()
+                  }
                   lastSampleMs = nowMs
                   val sampledLoc = when {
                     gpsAllowed && netAllowed -> {
                       com.example.location.LiveLocationTracker.awaitHighAccuracyLocation(applicationContext, 8_000L)
-                        ?: com.example.location.LiveLocationTracker.awaitLowPowerNetworkOrCellLocation(applicationContext, 7_000L)
+                        ?: com.example.location.LiveLocationTracker.awaitLowPowerNetworkOrCellLocation(applicationContext, 6_000L)
                     }
                     gpsAllowed -> {
                       com.example.location.LiveLocationTracker.awaitHighAccuracyLocation(applicationContext, 8_000L)
                     }
                     else -> {
-                      com.example.location.LiveLocationTracker.awaitLowPowerNetworkOrCellLocation(applicationContext, 7_000L)
+                      com.example.location.LiveLocationTracker.awaitLowPowerNetworkOrCellLocation(applicationContext, 6_000L)
                     }
                   }
                   if (sampledLoc != null) {
@@ -936,19 +961,38 @@ class KidsGuardBackgroundService : Service() {
                     val provClassified = com.example.location.LiveLocationTracker.classifyLocationSource(sampledLoc.provider)
                     val src = if (provClassified == "GPS") {
                       "GPS"
-                    } else if (cellChanged || sampledLoc.provider.equals("cell", ignoreCase = true)) {
+                    } else if (isNewCellTower || sampledLoc.provider.equals("cell", ignoreCase = true)) {
                       "CELL"
                     } else {
                       provClassified
                     }
+                    val movedMeters = if (lastSampledLat != 0.0 || lastSampledLng != 0.0) {
+                      val distArr = FloatArray(1)
+                      try {
+                        android.location.Location.distanceBetween(
+                          lastSampledLat, lastSampledLng,
+                          sampledLoc.latitude, sampledLoc.longitude,
+                          distArr
+                        )
+                        distArr[0]
+                      } catch (_: Exception) { 999f }
+                    } else {
+                      999f
+                    }
                     val onlineNow = com.example.data.cloud.DirectP2pSocketEngine.childNetworkAllowed()
-                    val addr = if (onlineNow) {
+                    val addr = if (movedMeters < 120f && lastSampledAddr.isNotBlank()) {
+                      lastSampledAddr
+                    } else if (onlineNow) {
                       com.example.location.LiveLocationTracker.reverseGeocodeExact(
                         applicationContext, sampledLoc.latitude, sampledLoc.longitude
                       )
                     } else {
                       "Точка маршрута (%.4f, %.4f)".format(java.util.Locale.US, sampledLoc.latitude, sampledLoc.longitude)
                     }
+                    lastSampledLat = sampledLoc.latitude
+                    lastSampledLng = sampledLoc.longitude
+                    lastSampledAddr = addr
+
                     dao.updateChildLocation(cid, sampledLoc.latitude, sampledLoc.longitude, addr, nowMs)
                     com.example.data.cloud.OfflineStoreAndForwardManager.recordChildLocationOffline(
                       context = applicationContext,
@@ -962,14 +1006,20 @@ class KidsGuardBackgroundService : Service() {
                       cellSignature = curCellSig
                     )
                     if (onlineNow) {
-                      cloudSync.updateLocation(cid, sampledLoc.latitude, sampledLoc.longitude, addr)
-                      com.example.data.cloud.FirestoreCloudBridge.publishChildBrokerOrLockUpdateAsync(
-                        context = applicationContext,
-                        childId = cid,
-                        rawPairingCode = bootCfgNow.pairingCode,
-                        source = "LOC_FIX",
-                        force = false
-                      )
+                      val shouldPushCloud = movedMeters >= 120f ||
+                        lastPublishedCloudLocMs == 0L ||
+                        (nowMs - lastPublishedCloudLocMs) >= 15L * 60_000L
+                      if (shouldPushCloud) {
+                        lastPublishedCloudLocMs = nowMs
+                        cloudSync.updateLocation(cid, sampledLoc.latitude, sampledLoc.longitude, addr)
+                        com.example.data.cloud.FirestoreCloudBridge.publishChildBrokerOrLockUpdateAsync(
+                          context = applicationContext,
+                          childId = cid,
+                          rawPairingCode = bootCfgNow.pairingCode,
+                          source = "LOC_FIX",
+                          force = false
+                        )
+                      }
                     }
                     publishLiveDiagnostics(cid)
                   } else {
@@ -983,7 +1033,6 @@ class KidsGuardBackgroundService : Service() {
                     if (com.example.data.cloud.DirectP2pSocketEngine.childNetworkAllowed()) {
                       com.example.data.cloud.OfflineStoreAndForwardManager.flushUnsyncedHistoryToParent(applicationContext, cid)
                     }
-                    publishLiveDiagnostics(cid)
                   }
                 }
               } else if (isChildNow && com.example.data.cloud.DirectP2pSocketEngine.childNetworkAllowed()) {
@@ -991,7 +1040,7 @@ class KidsGuardBackgroundService : Service() {
               }
             }
           } catch (_: Exception) {}
-          delay(60_000L) // Проверяем смену сотовой вышки раз в 60 с; точку пишем по правилу 5 мин или >= 150 м
+          delay(if (screenOnNow) BG_ROUTE_INTERVAL_SCREEN_ON_MS else BG_ROUTE_INTERVAL_SCREEN_OFF_MS)
         }
       }
 
@@ -2440,6 +2489,37 @@ class KidsGuardBackgroundService : Service() {
 
   companion object {
     private const val ACTION_DOZE_STANDBY_PULSE = "com.example.ACTION_DOZE_STANDBY_PULSE"
+    internal const val BG_ROUTE_INTERVAL_SCREEN_ON_MS = 5L * 60_000L   // 5 мин при включённом экране (без 60с спама PowerKeeper!)
+    internal const val BG_ROUTE_INTERVAL_SCREEN_OFF_MS = 12L * 60_000L // 12 мин при выключенном экране
+    internal const val BG_ROUTE_MIN_CELL_COOLDOWN_MS = 4L * 60_000L    // защита от частых замеров при перескоке вышек
+
+    /**
+     * Pro 19: Xiaomi-безопасный фильтр замера маршрута.
+     * - При первом замере (lastSampleMs == 0) — всегда разрешаем.
+     * - Если прошло >= интервала (5 мин при экране ВКЛ / 12 мин при СНЕ) — разрешаем.
+     * - Если телефон переключился на НОВУЮ сотовую вышку (не входящую в окно последних 3 «домашних» вышек,
+     *   что исключает пинг-понг A ↔ B в квартире!) И прошла минимальная пауза >= 4 мин — разрешаем.
+     */
+    internal fun shouldSampleBackgroundRoutePoint(
+      nowMs: Long,
+      lastSampleMs: Long,
+      screenOn: Boolean,
+      currentCellSignature: String,
+      recentCellSignatures: Collection<String>
+    ): Boolean {
+      if (lastSampleMs <= 0L) return true
+      val elapsed = (nowMs - lastSampleMs).coerceAtLeast(0L)
+      val targetInterval = if (screenOn) BG_ROUTE_INTERVAL_SCREEN_ON_MS else BG_ROUTE_INTERVAL_SCREEN_OFF_MS
+      if (elapsed >= targetInterval) return true
+      val cleanCell = currentCellSignature.trim()
+      if (cleanCell.isNotBlank() &&
+          recentCellSignatures.isNotEmpty() &&
+          cleanCell !in recentCellSignatures &&
+          elapsed >= BG_ROUTE_MIN_CELL_COOLDOWN_MS) {
+        return true
+      }
+      return false
+    }
 
     /** True, пока фоновый сервис жив. Watchdog в AccessibilityService проверяет его. */
     @Volatile

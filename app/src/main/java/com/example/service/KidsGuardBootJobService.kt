@@ -74,8 +74,7 @@ class KidsGuardBootJobService : JobService() {
         // 4. Проверяем целостность полной блокировки экрана
         if (BootPrefs.isDeviceLocked(appContext)) {
           RealtimeCloudRelay.setLocalAuthoritativeLock(childId, true)
-          val overlayActive = KidsGuardAccessibilityService.isTotalLockOverlayShowing() ||
-            LockOverlayService.isShowingTotalLockOverlay
+          val overlayActive = DeviceTotalLockManager.isAnyTotalLockScreenActive()
           if (!overlayActive) {
             DeviceTotalLockManager.enforceTotalLock(
               appContext,
@@ -113,10 +112,18 @@ class KidsGuardBootJobService : JobService() {
           Log.w(TAG, "JobScheduler cloud & WAN not ready yet -> requesting OS reschedule (jobId=${params?.jobId}, childId=$childId)")
         }
 
-        // Если после паузы Accessibility всё ещё не привязана — уведомляем родителя (не чаще раза в 10 мин)
+        // Если после паузы Accessibility всё ещё не привязана (и окно холодного старта уже прошло) — уведомляем родителя
+        val nowA11yMs = System.currentTimeMillis()
         val a11yLive = KidsGuardAccessibilityService.instance != null
-        val a11ySetting = DeviceSecurityPermissionHelper.isAccessibilityServiceEnabled(appContext)
-        if (!a11yLive) {
+        val a11ySetting = DeviceSecurityPermissionHelper.isAccessibilityServiceInSecureSettings(appContext)
+        val (a11yEffectiveOk, _) = DeviceSecurityPermissionHelper.resolveA11yPermissionStatus(
+          a11yLive = a11yLive,
+          a11ySettingInSecure = a11ySetting,
+          isUserUnlocked = DeviceSecurityPermissionHelper.isUserUnlockedNow(appContext),
+          msSinceFirstUnlock = DeviceSecurityPermissionHelper.markAndGetMsSinceFirstUnlock(appContext, nowA11yMs),
+          processUptimeMs = DeviceSecurityPermissionHelper.getProcessUptimeMs(nowA11yMs)
+        )
+        if (!a11yEffectiveOk) {
           val oemHint = if (DeviceSecurityPermissionHelper.isXiaomiDevice()) {
             "На Xiaomi/MIUI включите «Автозапуск в фоне» и «Контроль активности → Нет ограничений», затем заново включите «Спец. возможности» для KidsGuard."
           } else {

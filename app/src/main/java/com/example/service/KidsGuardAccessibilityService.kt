@@ -555,7 +555,8 @@ class KidsGuardAccessibilityService : AccessibilityService() {
 
     fun isTotalLockOverlayShowing(): Boolean {
       val inst = instance ?: return false
-      return inst.overlayView != null && inst.isOverlayForTotalDeviceLock
+      val v = inst.overlayView ?: return false
+      return inst.isOverlayForTotalDeviceLock && (v.isAttachedToWindow || v.parent != null)
     }
 
     /** Текущая открытая программа — для короткого CHILD_PONG родителю. */
@@ -1624,6 +1625,16 @@ class KidsGuardAccessibilityService : AccessibilityService() {
             val apkVer = com.example.util.AppVersionInfo.installedApkVersion(applicationContext)
             dao.updateChildAppVersion(cid, apkVer)
             KidsGuardBackgroundService.start(applicationContext, cid, enableProjectionFgs = false)
+            if (resolvedCode.length >= 6 && com.example.data.cloud.DirectP2pSocketEngine.isChildNetworkAllowedNow()) {
+              try {
+                com.example.data.cloud.FirestoreCloudBridge.publishConfirmedChildPulse(
+                  context = applicationContext,
+                  childId = cid,
+                  rawPairingCode = resolvedCode,
+                  pulseSource = "A11Y_CONNECTED"
+                )
+              } catch (_: Exception) {}
+            }
 
             // v3.3.37 Pro 13: Ждём реального CONNACK (а не шлём в закрытый сокет на 0-й мс!),
             // затем отправляем обновлённую версию и контрольную пару CHILD_PONG!
@@ -2129,7 +2140,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
       while (isActive) {
         if (isChildDeviceRole && activeChildId > 0) {
           try {
-            cloudSync.observeRemoteCommands(activeChildId).collectLatest { cmdPair ->
+            cloudSync.observeRemoteCommands(activeChildId).collect { cmdPair ->
               val bootCfg = com.example.util.BootPrefs.load(applicationContext)
               val dao = if (isDeviceStorageUnlocked()) {
                 try { KidsGuardDatabase.getDatabase(applicationContext).kidsGuardDao() } catch (_: Exception) { null }
@@ -2139,7 +2150,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
               if (!isChildDeviceRole || com.example.location.LiveLocationTracker.isEmulator()) {
                 isDeviceLocked = false
                 launch(Dispatchers.Main) { hideLockOverlay() }
-                return@collectLatest
+                return@collect
               }
               cmdPair?.let { (cmd, payload) ->
                 Log.d(TAG, "Accessibility received Cloud command: $cmd (payload=$payload)")
@@ -2173,11 +2184,16 @@ class KidsGuardAccessibilityService : AccessibilityService() {
                   }
                   "LOCK" -> {
                     isDeviceLocked = true
+                    com.example.util.BootPrefs.saveDeviceLockState(applicationContext, true, updatedByRole = "PARENT")
                     com.example.data.cloud.RealtimeCloudRelay.setLocalAuthoritativeLock(activeChildId, true)
-                    dao?.setChildDeviceLocked(activeChildId, true)
-                    launch(Dispatchers.Main) {
-                      enforceTotalLockFromService("Экран заблокирован родителем.\nРазблокируйте через телефон родителя или введите PIN-код ниже.")
-                    }
+                    try {
+                      dao?.getAllChildrenOnce()?.forEach { dao.setChildDeviceLocked(it.id, true) }
+                      dao?.setChildDeviceLocked(activeChildId, true)
+                    } catch (_: Exception) {}
+                    DeviceTotalLockManager.enforceTotalLock(
+                      applicationContext,
+                      "Экран заблокирован родителем.\nРазблокируйте через телефон родителя или введите PIN-код ниже."
+                    )
                   }
                   "UNLOCK" -> {
                     isDeviceLocked = false
@@ -3656,10 +3672,15 @@ class KidsGuardAccessibilityService : AccessibilityService() {
     // Если оверлей уже висит на экране в том же режиме (блокировка программы или полная блокировка телефона),
     // НИКОГДА не вызываем removeViewImmediate + addView и не пересоздаём окно —
     // просто обновляем текст на месте (0 мс, 0 миганий между рабочим столом и окном блокировки)!
-    if (overlayView != null) {
-      if (isOverlayForTotalDeviceLock == isDeviceTotalLock) {
+    val existingOverlay = overlayView
+    if (existingOverlay != null) {
+      val stillAttached = existingOverlay.isAttachedToWindow || existingOverlay.parent != null
+      if (!stillAttached) {
+        // Оверлей был откреплён системой (MIUI/перезапуск поверхности) — сбрасываем ссылку и пересоздаём окно!
+        overlayView = null
+      } else if (isOverlayForTotalDeviceLock == isDeviceTotalLock) {
         currentBlockedOverlayPackage = if (isDeviceTotalLock) null else blockedPackageName
-        val tv = overlayView?.findViewById<TextView>(android.R.id.text1)
+        val tv = existingOverlay.findViewById<TextView>(android.R.id.text1)
         if (tv != null && tv.text?.toString() != reasonText) {
           tv.text = reasonText
         }
@@ -3751,22 +3772,26 @@ class KidsGuardAccessibilityService : AccessibilityService() {
         }
       )
 
+      val wm = windowManager ?: (getSystemService(Context.WINDOW_SERVICE) as? WindowManager)?.also { windowManager = it }
       var attached = false
-      try {
-        val a11yParams = buildParams(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY)
-        windowManager?.addView(layout, a11yParams)
-        attached = true
-      } catch (a11yErr: Exception) {
-        Log.w(TAG, "TYPE_ACCESSIBILITY_OVERLAY fallback to APPLICATION_OVERLAY: ${a11yErr.message}")
+      if (wm != null) {
+        try {
+          val a11yParams = buildParams(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY)
+          wm.addView(layout, a11yParams)
+          attached = true
+        } catch (a11yErr: Exception) {
+          Log.w(TAG, "TYPE_ACCESSIBILITY_OVERLAY fallback to APPLICATION_OVERLAY: ${a11yErr.message}")
+        }
       }
 
       if (!attached) {
-        if (!Settings.canDrawOverlays(applicationContext)) {
+        if (wm == null || !Settings.canDrawOverlays(applicationContext)) {
           com.example.ui.screens.ChildLockScreenActivity.launch(
             context = applicationContext,
             reason = reasonText,
             isDeviceTotalLock = isDeviceTotalLock,
-            blockedPackageName = blockedPackageName
+            blockedPackageName = blockedPackageName,
+            forceActivityFallback = true
           )
           return
         }
@@ -3776,7 +3801,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
           @Suppress("DEPRECATION")
           WindowManager.LayoutParams.TYPE_SYSTEM_ALERT
         }
-        windowManager?.addView(layout, buildParams(fallbackType))
+        wm.addView(layout, buildParams(fallbackType))
       }
 
       overlayView = layout
@@ -3802,7 +3827,8 @@ class KidsGuardAccessibilityService : AccessibilityService() {
         context = applicationContext,
         reason = reasonText,
         isDeviceTotalLock = isDeviceTotalLock,
-        blockedPackageName = blockedPackageName
+        blockedPackageName = blockedPackageName,
+        forceActivityFallback = true
       )
     }
   }

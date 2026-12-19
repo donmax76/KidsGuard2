@@ -36,6 +36,7 @@ class ChildLockScreenActivity : ComponentActivity() {
     }
 
     val isTotalLock = intent.getBooleanExtra("EXTRA_IS_TOTAL_LOCK", true)
+    val forceFallback = intent.getBooleanExtra("EXTRA_FORCE_ACTIVITY_FALLBACK", false)
     val blockedPkg = intent.getStringExtra("EXTRA_BLOCKED_PACKAGE")
     val reason = intent.getStringExtra("EXTRA_REASON")
       ?: if (isTotalLock) {
@@ -49,12 +50,15 @@ class ChildLockScreenActivity : ComponentActivity() {
     // не позволяя смотреть видео в уменьшенном окне или карусели Недавних!
     if (!isTotalLock && !blockedPkg.isNullOrBlank()) {
       com.example.service.KidsGuardAccessibilityService.killBlockedPackageCompletely(applicationContext, blockedPkg)
-    } else if (isTotalLock && Settings.canDrawOverlays(applicationContext) &&
+    } else if (isTotalLock && !forceFallback && Settings.canDrawOverlays(applicationContext) &&
         com.example.service.KidsGuardAccessibilityService.instance != null) {
       isUnlocked = true
       com.example.service.KidsGuardAccessibilityService.instance?.enforceTotalLockFromService(reason)
       finish()
       return
+    }
+    if (isTotalLock) {
+      DeviceTotalLockManager.isTotalLockActivityShowing = true
     }
 
     window.addFlags(
@@ -192,6 +196,9 @@ class ChildLockScreenActivity : ComponentActivity() {
   }
 
   override fun onDestroy() {
+    if (intent?.getBooleanExtra("EXTRA_IS_TOTAL_LOCK", true) == true) {
+      DeviceTotalLockManager.isTotalLockActivityShowing = false
+    }
     if (DeviceTotalLockManager.activeLockActivityCloser != null) {
       DeviceTotalLockManager.activeLockActivityCloser = null
     }
@@ -215,9 +222,11 @@ class ChildLockScreenActivity : ComponentActivity() {
       context: Context,
       reason: String = "Экран заблокирован родительским контролем KidsGuard",
       isDeviceTotalLock: Boolean = true,
-      blockedPackageName: String? = null
+      blockedPackageName: String? = null,
+      forceActivityFallback: Boolean = false
     ) {
       if (isDeviceTotalLock &&
+          !forceActivityFallback &&
           Settings.canDrawOverlays(context.applicationContext) &&
           com.example.service.KidsGuardAccessibilityService.instance != null) {
         com.example.service.KidsGuardAccessibilityService.instance?.enforceTotalLockFromService(reason)
@@ -238,6 +247,7 @@ class ChildLockScreenActivity : ComponentActivity() {
       val intent = Intent(context, ChildLockScreenActivity::class.java).apply {
         putExtra("EXTRA_REASON", reason)
         putExtra("EXTRA_IS_TOTAL_LOCK", isDeviceTotalLock)
+        putExtra("EXTRA_FORCE_ACTIVITY_FALLBACK", forceActivityFallback)
         if (!blockedPackageName.isNullOrBlank()) {
           putExtra("EXTRA_BLOCKED_PACKAGE", blockedPackageName)
         }

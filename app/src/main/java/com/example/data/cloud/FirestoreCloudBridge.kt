@@ -112,7 +112,34 @@ object FirestoreCloudBridge {
   private val parentLocListeners = ConcurrentHashMap<String, ListenerRegistration>()
   private val processedCommandIds = ConcurrentHashMap.newKeySet<String>()
   private val lastParentA11yAlertByChild = ConcurrentHashMap<Long, Long>()
+  private val firstA11yOffSeenByChild = ConcurrentHashMap<Long, Long>()
   private val lastCommandWriteTs = ConcurrentHashMap<String, Long>()
+
+  /**
+   * Pro 19: Анти-дребезг предупреждения «Спец. возможности отключены» на стороне родителя.
+   * При холодном запуске/переподключении ребёнка (CHILD_ACTIVITY_LAUNCH / POST_UPDATE / JOB_PERIODIC)
+   * единичный переходный пакет с a11yEnabled=false не должен мгновенно пугать родителя красной тревогой —
+   * ждём подтверждения устойчивости (>= 25 с), прежде чем показывать тревогу.
+   */
+  internal fun shouldRaiseParentA11yDisabledAlert(
+    a11yEnabled: Boolean,
+    pulseSource: String,
+    firstOffSeenAtMs: Long,
+    nowMs: Long,
+    confirmWindowMs: Long = 25_000L
+  ): Boolean {
+    if (a11yEnabled) return false
+    if (firstOffSeenAtMs <= 0L) return false
+    val elapsedOffMs = (nowMs - firstOffSeenAtMs).coerceAtLeast(0L)
+    if (elapsedOffMs >= confirmWindowMs) return true
+    val srcUpper = pulseSource.trim().uppercase()
+    val isTransientStartupSource = srcUpper.contains("LAUNCH") ||
+      srcUpper.contains("POST_UPDATE") ||
+      srcUpper.contains("BOOT") ||
+      srcUpper.contains("JOB_") ||
+      srcUpper.contains("WAKE")
+    return !isTransientStartupSource && elapsedOffMs >= 10_000L
+  }
 
   private val _cloudConnectedFlow = MutableStateFlow(false)
   val cloudConnectedFlow: StateFlow<Boolean> = _cloudConnectedFlow.asStateFlow()
@@ -263,12 +290,19 @@ object FirestoreCloudBridge {
     rawPairingCode: String,
     pulseSource: String = "WATCHDOG",
     activeAppOverride: String = "",
-    standbyTextOverride: String = ""
+    standbyTextOverride: String = "",
+    skipCommandDrain: Boolean = false
   ): Boolean {
     val appCtx = context.applicationContext
     val normCode = normalizePairingCode(rawPairingCode.ifBlank { BootPrefs.getPairingCode(appCtx) })
     if (normCode.isBlank()) return false
     val db = getDb(appCtx) ?: return false
+
+    // Pro 19: Сначала разбираем накопившиеся команды родителя (например, LOCK / UNLOCK),
+    // чтобы не перезаписать в Firebase свежую блокировку устаревшим локальным isDeviceLocked=false!
+    if (!skipCommandDrain) {
+      drainPendingCommandsOnce(appCtx, childId, normCode)
+    }
 
     val health = XiaomiDiagnosticsHelper.collect(appCtx)
     val modelName = "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}".trim().take(120)
@@ -385,7 +419,6 @@ object FirestoreCloudBridge {
         uploadDiagnosticEventOnce(appCtx, db, normCode, health, appVer)
       }
 
-      drainPendingCommandsOnce(appCtx, childId, normCode)
       OfflineStoreAndForwardManager.flushUnsyncedHistoryToParent(appCtx, childId)
     }
 
@@ -521,11 +554,16 @@ object FirestoreCloudBridge {
     }
   }
 
-  fun startChildCommandListener(context: Context, childId: Long, rawPairingCode: String) {
+  fun startChildCommandListener(
+    context: Context,
+    childId: Long,
+    rawPairingCode: String,
+    forceRestart: Boolean = false
+  ) {
     val appCtx = context.applicationContext
     val normCode = normalizePairingCode(rawPairingCode.ifBlank { BootPrefs.getPairingCode(appCtx) })
     if (normCode.isBlank()) return
-    if (activeChildCode == normCode && childCmdListener != null) return
+    if (!forceRestart && activeChildCode == normCode && childCmdListener != null) return
 
     val db = getDb(appCtx) ?: return
     stopChildCommandListener()
@@ -541,6 +579,16 @@ object FirestoreCloudBridge {
     childCmdListener = query.addSnapshotListener { snap, err ->
       if (err != null) {
         logStructuredFirestoreError(err, OperationType.LIST, path)
+        // Pro 19: При ошибке Firestore SDK навсегда закрывает SnapshotListener —
+        // сбрасываем ссылку и автоматически переподписываемся после короткой паузы!
+        stopChildCommandListener()
+        bridgeScope.launch {
+          kotlinx.coroutines.delay(5_000L)
+          if (BootPrefs.load(appCtx).role == "CHILD" && DirectP2pSocketEngine.isChildNetworkAllowedNow()) {
+            startChildCommandListener(appCtx, childId, normCode, forceRestart = true)
+            drainPendingCommandsOnce(appCtx, childId, normCode)
+          }
+        }
         return@addSnapshotListener
       }
       if (snap == null || snap.isEmpty) return@addSnapshotListener
@@ -620,11 +668,18 @@ object FirestoreCloudBridge {
     if (!isExpired) {
       Log.i(TAG, "Executing queued Firestore command $cmdId: $command for childId=$targetChildId")
       if (command == "WAKE_P2P_BROKER") {
-        // Родитель указал свой рабочий брокер — немедленно подключаемся к нему и подтверждаем в Firebase!
-        DirectP2pSocketEngine.handleParentWakeBrokerRequest(payload)
-        publishChildBrokerOrLockUpdateAsync(context, targetChildId, normCode, source = "WAKE_BROKER", force = true)
+        // Pro 19: Реальное пробуждение P2P/MQTT (проверка зомби + ожидание CONNACK) + публикация нового брокера и CHILD_PONG!
+        bridgeScope.launch {
+          DirectP2pSocketEngine.wakeChildNetworkAndRespondFromCloud(
+            context = context,
+            childId = targetChildId,
+            rawPairingCode = normCode,
+            preferredBrokerLabel = payload,
+            triggerReason = "WAKE_BROKER"
+          )
+        }
       } else {
-        DirectP2pSocketEngine.dispatchCloudCommandToChild(targetChildId, command, payload)
+        DirectP2pSocketEngine.dispatchCloudCommandToChild(targetChildId, command, payload, context)
       }
     }
 
@@ -727,6 +782,35 @@ object FirestoreCloudBridge {
     }
   }
 
+  suspend fun refreshParentPresenceFromServer(
+    context: Context,
+    childId: Long,
+    rawPairingCode: String
+  ): Boolean {
+    val appCtx = context.applicationContext
+    val normCode = normalizePairingCode(rawPairingCode)
+    if (normCode.isBlank()) return false
+    startParentPresenceListener(appCtx, childId, normCode)
+    val db = getDb(appCtx) ?: return false
+    val path = "$COLLECTION_DEVICES/$normCode"
+    return try {
+      val snap = withTimeoutOrNull(6_000L) {
+        db.collection(COLLECTION_DEVICES).document(normCode).get(Source.SERVER).awaitResult()
+      }
+      if (snap != null && snap.exists()) {
+        applyPresenceSnapshotToParent(appCtx, childId, normCode, snap.data ?: emptyMap())
+        true
+      } else {
+        false
+      }
+    } catch (e: Exception) {
+      if (e.message?.contains("PERMISSION_DENIED", ignoreCase = true) == true) {
+        logStructuredFirestoreError(e, OperationType.GET, path)
+      }
+      false
+    }
+  }
+
   fun startParentPresenceListener(context: Context, childId: Long, rawPairingCode: String) {
     val appCtx = context.applicationContext
     val normCode = normalizePairingCode(rawPairingCode)
@@ -757,6 +841,7 @@ object FirestoreCloudBridge {
     val reg = docRef.addSnapshotListener { snap, err ->
       if (err != null) {
         logStructuredFirestoreError(err, OperationType.GET, path)
+        parentPresenceListeners.remove(listenerKey)?.let { try { it.remove() } catch (_: Exception) {} }
         return@addSnapshotListener
       }
       if (snap == null || !snap.exists()) return@addSnapshotListener
@@ -773,6 +858,7 @@ object FirestoreCloudBridge {
         .addSnapshotListener { snap, err ->
           if (err != null) {
             Log.w(TAG, "Parent command status listener notice ($cmdPath): ${err.message}")
+            parentCmdListeners.remove(listenerKey)?.let { try { it.remove() } catch (_: Exception) {} }
             return@addSnapshotListener
           }
           val latest = snap?.documents?.firstOrNull() ?: return@addSnapshotListener
@@ -986,12 +1072,28 @@ object FirestoreCloudBridge {
     val activeLanPort = (data["activeLanPort"] as? Number)?.toInt() ?: 0
     val brokerUpdatedAtMs = (data["brokerUpdatedAtMs"] as? Number)?.toLong() ?: effectiveLastSeenMs
 
+    val nowPresenceMs = System.currentTimeMillis()
+    val effectiveA11yForUi: Boolean = if (a11yEnabled) {
+      firstA11yOffSeenByChild.remove(childId)
+      true
+    } else {
+      val firstOff = firstA11yOffSeenByChild.putIfAbsent(childId, nowPresenceMs) ?: nowPresenceMs
+      // Не мигаем красной плашкой «Спец. возм. выкл» на одиночном переходном стартовом пакете,
+      // пока отключение не подтвердится повторным пульсом или истечением окна привязки!
+      !shouldRaiseParentA11yDisabledAlert(
+        a11yEnabled = false,
+        pulseSource = pulseSource,
+        firstOffSeenAtMs = firstOff,
+        nowMs = nowPresenceMs
+      )
+    }
+
     val healthSnap = XiaomiDiagnosticsHelper.DeviceHealthSnapshot(
       isXiaomi = isXiaomi,
       batteryOptIgnored = batteryOptIgnored,
       powerSaveMode = powerSaveMode,
       backgroundRestricted = backgroundRestricted,
-      a11yEnabled = a11yEnabled,
+      a11yEnabled = effectiveA11yForUi,
       networkType = netType,
       lastExitReasonCode = lastExitCode,
       lastExitReasonText = lastExitText.ifBlank { "Работает стабильно без сбоев" },
@@ -1076,7 +1178,7 @@ object FirestoreCloudBridge {
       )
     }
 
-    if (!a11yEnabled && (System.currentTimeMillis() - effectiveLastSeenMs) <= 20L * 60_000L) {
+    if (!effectiveA11yForUi && (System.currentTimeMillis() - effectiveLastSeenMs) <= 20L * 60_000L) {
       val nowAlertMs = System.currentTimeMillis()
       val prevAlertMs = lastParentA11yAlertByChild[childId] ?: 0L
       if (nowAlertMs - prevAlertMs >= 15L * 60_000L) {

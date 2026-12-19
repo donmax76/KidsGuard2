@@ -120,12 +120,17 @@ object DeviceSecurityPermissionHelper {
     return (nowMs - firstUserUnlockedAtMs).coerceAtLeast(0L)
   }
 
+  fun getProcessUptimeMs(nowMs: Long = System.currentTimeMillis()): Long {
+    return (nowMs - processStartedAtMs).coerceAtLeast(0L)
+  }
+
   internal fun resolveA11yPermissionStatus(
     a11yLive: Boolean,
     a11ySettingInSecure: Boolean,
     isUserUnlocked: Boolean,
     msSinceFirstUnlock: Long,
-    postUnlockGraceMs: Long = 45_000L
+    postUnlockGraceMs: Long = 45_000L,
+    processUptimeMs: Long = Long.MAX_VALUE
   ): Pair<Boolean, Boolean> {
     if (a11yLive) return true to false
     // В Direct Boot (после перезагрузки до первого ввода пароля экрана) Android физически
@@ -133,7 +138,10 @@ object DeviceSecurityPermissionHelper {
     if (!isUserUnlocked) {
       return a11ySettingInSecure to false
     }
-    if (a11ySettingInSecure && msSinceFirstUnlock in 0L until postUnlockGraceMs) {
+    // Pro 19: После холодного старта процесса (открытие программы, обновление APK, пробуждение на Xiaomi)
+    // Android привязывает KidsGuardAccessibilityService.onServiceConnected() за 1–5 с (иногда до 20–30 с).
+    // Если системный тумблер в Settings.Secure ВКЛЮЧЁН — не шлём ложное «отключено» во время окна привязки!
+    if (a11ySettingInSecure && (msSinceFirstUnlock in 0L until postUnlockGraceMs || processUptimeMs in 0L until postUnlockGraceMs)) {
       return true to false
     }
     return false to a11ySettingInSecure
@@ -171,7 +179,8 @@ object DeviceSecurityPermissionHelper {
       a11yLive = a11yLive,
       a11ySettingInSecure = a11ySetting,
       isUserUnlocked = userUnlocked,
-      msSinceFirstUnlock = msSinceUnlock
+      msSinceFirstUnlock = msSinceUnlock,
+      processUptimeMs = getProcessUptimeMs(nowMs)
     )
     val gps = hasLocationPermission(context)
     val installUpdates = isAutoUpdatePermissionActive(context)
@@ -200,6 +209,15 @@ object DeviceSecurityPermissionHelper {
       put("batteryOpt", batteryOpt)
       put("grantedCount", grantedCount)
       put("totalCount", 8)
+      put("actualLockActive", DeviceTotalLockManager.isAnyTotalLockScreenActive())
+      put("persistedLocked", BootPrefs.isDeviceLocked(context))
+      put("lockUpdatedAtMs", BootPrefs.getDeviceLockUpdatedAtMs(context))
+      put("protectSettings", BootPrefs.isProtectSettingsEnabled(context))
+      put("allowLocalPinUnlock", BootPrefs.isAllowLocalPinUnlock(context))
+      put("a11yTamperShield", BootPrefs.isA11yTamperShieldEnabled(context))
+      put("dohBlockEnabled", BootPrefs.isDohBlockEnabled(context))
+      put("shadeGuardEnabled", BootPrefs.isShadeGuardEnabled(context))
+      put("dnsFilterEnabled", BootPrefs.isDnsFilterEnabled(context))
       put("updatedAtMs", nowMs)
     }
   }

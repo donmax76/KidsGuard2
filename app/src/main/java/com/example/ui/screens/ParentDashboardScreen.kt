@@ -234,9 +234,12 @@ fun ParentDashboardScreen(
             ).show()
             val needHardReset = !childIsOnline
             pingScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+              // Pro 19: Сначала мгновенно обновляем статус из сервера Firebase и ставим PING(WAKE) + WAKE_P2P_BROKER
+              // в облачную очередь БЕЗ ожидания 6.5с переподключения MQTT на стороне родителя!
               if (pCode.length >= 6) {
-                com.example.data.cloud.FirestoreCloudBridge.startParentPresenceListener(localContext, cid, pCode)
+                com.example.data.cloud.FirestoreCloudBridge.refreshParentPresenceFromServer(localContext, cid, pCode)
               }
+              com.example.data.cloud.RealtimeCloudRelay.publishRemoteCommand(cid, "PING", "WAKE")
               if (needHardReset) {
                 com.example.data.cloud.DirectP2pSocketEngine.probeOrReconnectWanForWake(
                   forceResetFirst = true,
@@ -250,9 +253,14 @@ fun ParentDashboardScreen(
                   maxReconnectWaitMs = 4_500L
                 )
               }
-              com.example.data.cloud.RealtimeCloudRelay.publishRemoteCommand(cid, "PING", "WAKE")
+              // После восстановления MQTT/LAN-сокетов родителя — дублируем живой запрос по P2P и подтягиваем ответ из Firebase
+              com.example.data.cloud.RealtimeCloudRelay.publishRemoteCommand(cid, "PING", "WAKE_CONFIRM")
               com.example.data.cloud.RealtimeCloudRelay.publishRemoteCommand(cid, "PARENT_SESSION_START", "")
               com.example.data.cloud.RealtimeCloudRelay.publishRemoteCommand(cid, "REQUEST_DEBUG_LOGS", "1")
+              if (pCode.length >= 6) {
+                kotlinx.coroutines.delay(3_500L)
+                com.example.data.cloud.FirestoreCloudBridge.refreshParentPresenceFromServer(localContext, cid, pCode)
+              }
             }
           }
         }
@@ -364,7 +372,16 @@ fun ParentDashboardScreen(
     // REAL-TIME TAMPER & LOCK HEALTH WARNING BANNER
     if (hasChildren && currentChild != null && activeChildPerms != null) {
       val waitingForUnlockAfterReboot = activeChildPerms.waitingForFirstUnlock
-      val lockBypassSuspected = !waitingForUnlockAfterReboot && isLocked && childIsOnline && !activeChildPerms.actualLockActive
+      val authLockTs = com.example.data.cloud.RealtimeCloudRelay.getAuthoritativeLock(currentChild.id)?.second ?: 0L
+      val lockBypassSuspected = com.example.data.cloud.RealtimeCloudRelay.shouldShowLockBypassWarning(
+        waitingForUnlockAfterReboot = waitingForUnlockAfterReboot,
+        isLocked = isLocked,
+        childIsOnline = childIsOnline,
+        actualLockActive = activeChildPerms.actualLockActive,
+        inLockToggleGrace = com.example.data.cloud.RealtimeCloudRelay.isInLockToggleGrace(currentChild.id),
+        permsUpdatedAtMs = activeChildPerms.updatedAtMs,
+        authoritativeLockUpdatedAtMs = authLockTs
+      )
       val missingCriticalPerms = if (waitingForUnlockAfterReboot) {
         emptyList()
       } else {
@@ -470,11 +487,16 @@ fun ParentDashboardScreen(
                   Button(
                     onClick = {
                       val cid = currentChild.id
+                      val pCode = currentChild.pairingCode
                       pingScope.launch(kotlinx.coroutines.Dispatchers.IO) {
                         com.example.data.cloud.DirectP2pSocketEngine.ensureConnectedAndWake()
                         com.example.data.cloud.RealtimeCloudRelay.publishAuthoritativeLock(cid, true)
                         com.example.data.cloud.RealtimeCloudRelay.publishRemoteCommand(cid, "LOCK", "RE_ENFORCE")
                         com.example.data.cloud.RealtimeCloudRelay.publishAuthoritativeParentPolicy(cid)
+                        if (pCode.length >= 6) {
+                          com.example.data.cloud.FirestoreCloudBridge.publishParentLockStateSync(localContext, pCode, true)
+                          com.example.data.cloud.FirestoreCloudBridge.enqueueParentCommand(localContext, cid, pCode, "LOCK", "RE_ENFORCE")
+                        }
                       }
                       android.widget.Toast.makeText(
                         localContext,
@@ -492,9 +514,13 @@ fun ParentDashboardScreen(
                 OutlinedButton(
                   onClick = {
                     val cid = currentChild.id
+                    val pCode = currentChild.pairingCode
                     pingScope.launch(kotlinx.coroutines.Dispatchers.IO) {
                       com.example.data.cloud.DirectP2pSocketEngine.ensureConnectedAndWake()
                       com.example.data.cloud.RealtimeCloudRelay.publishRemoteCommand(cid, "PING", "CHECK")
+                      if (pCode.length >= 6) {
+                        com.example.data.cloud.FirestoreCloudBridge.enqueueParentCommand(localContext, cid, pCode, "PING", "CHECK")
+                      }
                     }
                   },
                   shape = RoundedCornerShape(10.dp),

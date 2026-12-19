@@ -59,7 +59,7 @@ class KidsGuardWatchdogReceiver : BroadcastReceiver() {
       maxAgeMs = if (screenInteractive) 170_000L else 510_000L
     )
     val lockNeedsRepair = BootPrefs.isDeviceLocked(appContext) &&
-      !(KidsGuardAccessibilityService.isTotalLockOverlayShowing() || LockOverlayService.isShowingTotalLockOverlay)
+      !DeviceTotalLockManager.isAnyTotalLockScreenActive()
     val bgServiceRunning = KidsGuardBackgroundService.isRunning
 
     if (!hasNet) {
@@ -160,7 +160,16 @@ class KidsGuardWatchdogReceiver : BroadcastReceiver() {
 
         if (KidsGuardAccessibilityService.instance == null) {
           com.example.util.DeviceSecurityPermissionHelper.restoreAccessibilityServiceAfterOta(appContext)
-          if (KidsGuardAccessibilityService.instance == null && screenInteractive) {
+          val nowCheckMs = System.currentTimeMillis()
+          val a11ySettingNow = com.example.util.DeviceSecurityPermissionHelper.isAccessibilityServiceInSecureSettings(appContext)
+          val (a11yOkNow, _) = com.example.util.DeviceSecurityPermissionHelper.resolveA11yPermissionStatus(
+            a11yLive = KidsGuardAccessibilityService.instance != null,
+            a11ySettingInSecure = a11ySettingNow,
+            isUserUnlocked = com.example.util.DeviceSecurityPermissionHelper.isUserUnlockedNow(appContext),
+            msSinceFirstUnlock = com.example.util.DeviceSecurityPermissionHelper.markAndGetMsSinceFirstUnlock(appContext, nowCheckMs),
+            processUptimeMs = com.example.util.DeviceSecurityPermissionHelper.getProcessUptimeMs(nowCheckMs)
+          )
+          if (!a11yOkNow && screenInteractive) {
             val oemHint = if (com.example.util.DeviceSecurityPermissionHelper.isXiaomiDevice()) {
               "На Xiaomi/MIUI проверьте «Автозапуск в фоне» и «Контроль активности → Нет ограничений»."
             } else {

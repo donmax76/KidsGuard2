@@ -19,7 +19,20 @@ object DeviceTotalLockManager {
   var isCurrentlyLocked: Boolean = false
 
   @Volatile
+  var isTotalLockActivityShowing: Boolean = false
+
+  @Volatile
   var activeLockActivityCloser: (() -> Unit)? = null
+
+  /**
+   * Pro 19: Единая проверка — перекрыт ли сейчас экран ребёнка ЛЮБЫМ из механизмов
+   * полной блокировки (оверлей AccessibilityService, LockOverlayService или ChildLockScreenActivity).
+   */
+  fun isAnyTotalLockScreenActive(): Boolean {
+    return KidsGuardAccessibilityService.isTotalLockOverlayShowing() ||
+      LockOverlayService.isShowingTotalLockOverlay ||
+      isTotalLockActivityShowing
+  }
 
   /**
    * Авторитетное вычисление локального статуса блокировки ребёнка:
@@ -63,10 +76,10 @@ object DeviceTotalLockManager {
           Log.w(TAG, "Ignored enforceTotalLock because device role is $effectiveRole (not CHILD)")
           return@launch
         }
+        val cid = bootCfg.childId.takeIf { it > 0L } ?: 1L
         isCurrentlyLocked = true
         if (persistToBootPrefs) {
           BootPrefs.saveDeviceLockState(appContext, true, reason, updatedByRole = "PARENT")
-          val cid = bootCfg.childId.takeIf { it > 0L } ?: 1L
           val pCode = bootCfg.pairingCode
           if (pCode.isNotBlank()) {
             com.example.data.cloud.FirestoreCloudBridge.publishChildBrokerOrLockUpdateAsync(
@@ -87,8 +100,8 @@ object DeviceTotalLockManager {
         launch(Dispatchers.Main) {
           val canDraw = Settings.canDrawOverlays(appContext)
           val a11yService = KidsGuardAccessibilityService.instance
-          if (canDraw && a11yService != null) {
-            // Use the single AccessibilityService overlay and stop any competing overlay/activity!
+          if (a11yService != null) {
+            // TYPE_ACCESSIBILITY_OVERLAY works even without SYSTEM_ALERT_WINDOW and sits above MIUI floating windows!
             try {
               LockOverlayService.stop(appContext)
             } catch (_: Exception) {}
@@ -109,11 +122,33 @@ object DeviceTotalLockManager {
           } else {
             // Fallback when SYSTEM_ALERT_WINDOW is not yet granted: show single ChildLockScreenActivity
             try {
-              ChildLockScreenActivity.launch(appContext, reason)
+              ChildLockScreenActivity.launch(appContext, reason, forceActivityFallback = true)
             } catch (e: Exception) {
               Log.e(TAG, "Error launching ChildLockScreenActivity: ${e.message}")
             }
           }
+        }
+        // Pro 19: Самопроверка через 650 мс: если первичный оверлей по какой-то причине не прикрепился
+        // на экране (например, MIUI/ROM заблокировал TYPE_ACCESSIBILITY_OVERLAY), немедленно поднимаем
+        // резервный LockOverlayService + ChildLockScreenActivity(forceActivityFallback=true),
+        // а затем отправляем подтверждающий CHILD_PONG с actualLockActive=true!
+        launch(Dispatchers.IO) {
+          try {
+            kotlinx.coroutines.delay(650L)
+            if (isCurrentlyLocked && !isAnyTotalLockScreenActive()) {
+              Log.w(TAG, "Total lock overlay not attached after 650ms — escalating to LockOverlayService + Activity fallback")
+              launch(Dispatchers.Main) {
+                if (Settings.canDrawOverlays(appContext)) {
+                  try { LockOverlayService.start(appContext) } catch (_: Exception) {}
+                }
+                try {
+                  ChildLockScreenActivity.launch(appContext, reason, forceActivityFallback = true)
+                } catch (_: Exception) {}
+              }
+              kotlinx.coroutines.delay(500L)
+            }
+            com.example.data.cloud.RealtimeCloudRelay.publishChildPong(cid)
+          } catch (_: Exception) {}
         }
         Log.d(TAG, "Enforced total lock on CHILD device with message: $reason")
       } catch (e: Exception) {
@@ -126,6 +161,7 @@ object DeviceTotalLockManager {
     val appContext = context.applicationContext
     val unlockNowMs = System.currentTimeMillis()
     isCurrentlyLocked = false
+    isTotalLockActivityShowing = false
     if (persistToBootPrefs) {
       BootPrefs.saveDeviceLockState(appContext, false, updatedAtMs = unlockNowMs, updatedByRole = "CHILD")
     }
