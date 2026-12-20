@@ -21,7 +21,9 @@ function parseCliPort(argv) {
   return null;
 }
 
-const APP_PORT = parseCliPort(process.argv.slice(2)) || Number(process.env.KIDSGUARD_PORT || 3000);
+const APP_PORT =
+  parseCliPort(process.argv.slice(2)) ||
+  Number(process.env.PORT || process.env.KIDSGUARD_PORT || 3000);
 const SERVER_PY = path.join(__dirname, 'server.py');
 
 let child = null;
@@ -110,10 +112,19 @@ function startFallbackStaticServer() {
 
   fallbackServer.on('error', (err) => {
     console.error(`[server.mjs] Fallback server error: ${err.message}`);
+    if (err && err.code === 'EADDRINUSE' && !shuttingDown) {
+      setTimeout(() => {
+        if (!shuttingDown && fallbackServer && !fallbackServer.listening) {
+          try {
+            fallbackServer.listen(APP_PORT, '0.0.0.0');
+          } catch (_) {}
+        }
+      }, 1000).unref();
+    }
   });
 
   fallbackServer.listen(APP_PORT, '0.0.0.0', () => {
-    console.log(`[server.mjs] Fallback static server listening at http://0.0.0.0:${APP_PORT}`);
+    console.log(`[server.mjs] Fallback static server listening at http://localhost:${APP_PORT}`);
   });
 }
 
@@ -186,5 +197,12 @@ function shutdown(signal) {
 process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('SIGHUP', () => shutdown('SIGTERM'));
+process.on('exit', () => {
+  if (child && !child.killed) {
+    try {
+      child.kill('SIGKILL');
+    } catch (_) {}
+  }
+});
 
 startPythonServer();

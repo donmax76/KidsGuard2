@@ -114,13 +114,33 @@ class MainActivity : ComponentActivity() {
         val cfg = dao.getFamilyConfigOnce()
         if (cfg?.selectedRole != "PARENT") return@launch
 
+        val initialChildren = dao.getAllChildrenOnce()
+        val childrenNeedingMobileData = if (initialChildren.isNotEmpty()) {
+          val migratedParentPro22 = com.example.util.BootPrefs.consumePro22MobileDataMigrationOnce(
+            applicationContext,
+            "PARENT"
+          )
+          com.example.util.BootPrefs.resolvePro22ParentMobileDataMigrationTargets(
+            migratedParentNow = migratedParentPro22,
+            childrenAllowMobileState = initialChildren.map { it.id to it.allowMobileData }
+          )
+        } else {
+          emptyList()
+        }
+        if (childrenNeedingMobileData.isNotEmpty()) {
+          for (cid in childrenNeedingMobileData) {
+            try { dao.setChildAllowMobileData(cid, true) } catch (_: Exception) {}
+            com.example.data.cloud.RealtimeCloudRelay.setAuthoritativeParentToggle(cid, allowMobileData = true)
+          }
+        }
+
         com.example.data.cloud.DirectP2pSocketEngine.appContext = applicationContext
         com.example.data.cloud.RealtimeCloudRelay.hydrateParentPresenceFromDisk(applicationContext)
         com.example.data.cloud.DirectP2pSocketEngine.startEngine("PARENT")
         com.example.data.cloud.RealtimeCloudRelay.hydrateCacheFromLocalDbIfEmpty()
 
         com.example.data.cloud.FirestoreCloudBridge.verifyOrRetryConnection(applicationContext, force = false)
-        val allChildren = dao.getAllChildrenOnce()
+        val allChildren = if (childrenNeedingMobileData.isNotEmpty()) dao.getAllChildrenOnce() else initialChildren
         allChildren.forEach { child ->
           val code = child.pairingCode.trim()
           if (code.length >= 6) {
@@ -149,6 +169,17 @@ class MainActivity : ComponentActivity() {
         }
 
         val cloud = com.example.data.cloud.CloudSyncManager(applicationContext)
+        if (childrenNeedingMobileData.isNotEmpty()) {
+          for (cid in childrenNeedingMobileData) {
+            try { cloud.updateAllowMobileData(cid, true) } catch (_: Exception) {}
+          }
+          com.example.util.DeviceControlDebugger.logEvent(
+            action = "СЕТЬ_МИГРАЦИЯ_PRO22",
+            details = "Однократно включён режим Wi-Fi + 4G на родителе для детей: ${childrenNeedingMobileData.joinToString()}",
+            status = "SUCCESS",
+            source = "PARENT"
+          )
+        }
         cloud.sendRemoteCommand(childId, "PING", "WAKE")
         cloud.sendRemoteCommand(childId, "REQUEST_POWER_STATS", "1")
         com.example.data.cloud.DirectP2pSocketEngine.scanLocalWifiSubnetForChild(childId, force = false)

@@ -997,6 +997,41 @@ object BootPrefs {
     return if (migratedPro20Now) true else persistedAllowMobile
   }
 
+  /**
+   * Одноразовая миграция Pro 22 (раздельно для Родителя и Ребёнка):
+   * переводит режим сети в «Wi-Fi + 4G» на обоих телефонах, чтобы при подключении
+   * родитель не откатывал ребёнка обратно в «Только Wi-Fi».
+   * Последующее ручное переключение родителем на «Только Wi-Fi» сохраняется.
+   */
+  fun consumePro22MobileDataMigrationOnce(context: Context, roleTag: String): Boolean {
+    val cleanRole = roleTag.trim().uppercase().let { if (it == "PARENT") "parent" else "child" }
+    val key = "v3337_pro22_mobile_data_${cleanRole}_once"
+    return try {
+      val p = prefs(context)
+      val done = p.getBoolean(key, false)
+      if (!done) {
+        val editor = p.edit().putBoolean(key, true)
+        if (cleanRole == "child") {
+          editor.putBoolean(KEY_ALLOW_MOBILE, true)
+        }
+        editor.commit()
+        true
+      } else {
+        false
+      }
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  internal fun resolvePro22ParentMobileDataMigrationTargets(
+    migratedParentNow: Boolean,
+    childrenAllowMobileState: List<Pair<Long, Boolean>>
+  ): List<Long> {
+    if (!migratedParentNow) return emptyList()
+    return childrenAllowMobileState.filter { !it.second }.map { it.first }
+  }
+
   // --- v3.3.37 Pro 13: Детектор фонового автозапуска после обновления APK (Xiaomi MIUI/HyperOS) ---
   private const val KEY_LAST_BG_START_VER = "pro13_last_bg_start_ver"
   private const val KEY_LAST_BG_START_SRC = "pro13_last_bg_start_src"

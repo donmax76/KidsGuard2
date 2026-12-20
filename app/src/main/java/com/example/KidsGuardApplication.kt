@@ -69,10 +69,35 @@ class KidsGuardApplication : Application() {
     } catch (_: Exception) {}
   }
 
+  override fun onTrimMemory(level: Int) {
+    super.onTrimMemory(level)
+    try {
+      val aggressive = shouldAggressivelyTrimMemory(level)
+      if (aggressive || level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+        com.example.util.ScreenShotManager.trimMemoryCaches(aggressive = aggressive)
+        com.example.ui.components.trimHdMapTileMemoryCache(aggressive = aggressive)
+      }
+    } catch (_: Exception) {}
+  }
+
+  override fun onLowMemory() {
+    super.onLowMemory()
+    try {
+      com.example.util.ScreenShotManager.trimMemoryCaches(aggressive = true)
+      com.example.ui.components.trimHdMapTileMemoryCache(aggressive = true)
+    } catch (_: Exception) {}
+  }
+
   companion object {
     @Volatile
     private var crashHandlerInstalled = false
 
     internal fun shouldStartForegroundServiceFromApplicationOnCreate(): Boolean = false
+
+    internal fun shouldAggressivelyTrimMemory(level: Int): Boolean {
+      return level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+        level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+        level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
+    }
   }
 }

@@ -733,7 +733,8 @@ class KidsGuardBackgroundService : Service() {
           ?: com.example.util.BootPrefs.getPairingCode(applicationContext)
         val migratedLegacy = com.example.util.BootPrefs.consumeV3337EnableMobileDataMigrationOnce(applicationContext)
         val migratedPro20 = com.example.util.BootPrefs.consumePro20EnableMobileDataMigrationOnce(applicationContext)
-        val migratedMobile = migratedLegacy || migratedPro20
+        val migratedPro22 = com.example.util.BootPrefs.consumePro22MobileDataMigrationOnce(applicationContext, "CHILD")
+        val migratedMobile = migratedLegacy || migratedPro20 || migratedPro22
         val effectiveAllowMobile = com.example.util.BootPrefs.resolveEffectiveAllowMobileDataForPro20(
           migratedPro20Now = migratedMobile,
           persistedAllowMobile = bootChild?.allowMobileData ?: true

@@ -314,7 +314,8 @@ class BootCompletedReceiver : BroadcastReceiver() {
               com.example.util.BootPrefs.savePairingCode(appContext, resolvedCode)
             }
             val migratedMobile = com.example.util.BootPrefs.consumeV3337EnableMobileDataMigrationOnce(appContext) ||
-              com.example.util.BootPrefs.consumePro20EnableMobileDataMigrationOnce(appContext)
+              com.example.util.BootPrefs.consumePro20EnableMobileDataMigrationOnce(appContext) ||
+              com.example.util.BootPrefs.consumePro22MobileDataMigrationOnce(appContext, "CHILD")
             val effectiveAllowMobile = com.example.util.BootPrefs.resolveEffectiveAllowMobileDataForPro20(
               migratedPro20Now = migratedMobile,
               persistedAllowMobile = bootChild?.allowMobileData ?: bootCfg.allowMobileData

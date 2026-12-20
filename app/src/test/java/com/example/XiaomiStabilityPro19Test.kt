@@ -624,4 +624,86 @@ class XiaomiStabilityPro19Test {
     assertTrue(err3 != null && err3.first != err1.first)
     assertTrue(err3!!.second.contains("Спец. возможности ВЫКЛ"))
   }
+
+  @Test
+  fun pro22FirestoreDocIdAndCancellationFilterWorkCorrectly() {
+    // Stable coordinate-based docId matches Firestore isValidDocId regex (^[a-zA-Z0-9_\-]+$, len 3..64)
+    val id1 = FirestoreCloudBridge.buildSafeLocationDocId(1_797_725_550_000L, 40.409264, 49.867092)
+    val id2 = FirestoreCloudBridge.buildSafeLocationDocId(1_797_725_550_000L, 40.409264, 49.867092)
+    val idDifferentCoord = FirestoreCloudBridge.buildSafeLocationDocId(1_797_725_550_000L, 40.410000, 49.868000)
+    assertEquals(id1, id2)
+    assertTrue(id1 != idDifferentCoord)
+    assertTrue(id1.matches(Regex("^[a-zA-Z0-9_\\-]+$")))
+    assertTrue(id1.length in 3..64)
+
+    // Coroutine cancellation noise is ignored, while real Firestore errors are kept
+    assertTrue(
+      FirestoreCloudBridge.shouldIgnoreFirestoreLogError(
+        kotlinx.coroutines.CancellationException("StandaloneCoroutine was cancelled")
+      )
+    )
+    assertTrue(
+      FirestoreCloudBridge.shouldIgnoreFirestoreLogError(
+        IllegalStateException("StandaloneCoroutine was cancelled")
+      )
+    )
+    assertFalse(
+      FirestoreCloudBridge.shouldIgnoreFirestoreLogError(
+        RuntimeException("PERMISSION_DENIED: Missing or insufficient permissions.")
+      )
+    )
+  }
+
+  @Test
+  fun pro22ParentMobileDataMigrationAndSameVersionOtaBlockWork() {
+    // Parent one-time Pro 22 migration targets only children stuck on Wi-Fi only
+    assertEquals(
+      listOf(2L, 4L),
+      com.example.util.BootPrefs.resolvePro22ParentMobileDataMigrationTargets(
+        migratedParentNow = true,
+        childrenAllowMobileState = listOf(1L to true, 2L to false, 4L to false)
+      )
+    )
+    // Subsequent runs do NOT override manual Parent toggle back to Wi-Fi only
+    assertEquals(
+      emptyList<Long>(),
+      com.example.util.BootPrefs.resolvePro22ParentMobileDataMigrationTargets(
+        migratedParentNow = false,
+        childrenAllowMobileState = listOf(2L to false)
+      )
+    )
+
+    // Same-version and older-version child OTA must be skipped automatically
+    assertTrue(
+      com.example.util.ApkUpdateInstaller.shouldSkipSameOrOlderChildOta(
+        installedVersion = "3.3.37 Pro 20",
+        targetVersion = "3.3.37 Pro 20"
+      )
+    )
+    assertTrue(
+      com.example.util.ApkUpdateInstaller.shouldSkipSameOrOlderChildOta(
+        installedVersion = "3.3.37 Pro 22",
+        targetVersion = "3.3.37 Pro 21"
+      )
+    )
+    assertFalse(
+      com.example.util.ApkUpdateInstaller.shouldSkipSameOrOlderChildOta(
+        installedVersion = "3.3.37 Pro 20",
+        targetVersion = "3.3.37 Pro 22"
+      )
+    )
+    assertFalse(
+      com.example.util.ApkUpdateInstaller.shouldSkipSameOrOlderChildOta(
+        installedVersion = "3.3.37 Pro 20",
+        targetVersion = ""
+      )
+    )
+
+    // Aggressive memory trim activates for MIUI LMK pressure levels, not mild UI hide
+    assertTrue(KidsGuardApplication.shouldAggressivelyTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW))
+    assertTrue(KidsGuardApplication.shouldAggressivelyTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL))
+    assertTrue(KidsGuardApplication.shouldAggressivelyTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND))
+    assertTrue(KidsGuardApplication.shouldAggressivelyTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE))
+    assertFalse(KidsGuardApplication.shouldAggressivelyTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN))
+  }
 }

@@ -756,6 +756,30 @@ object ScreenShotManager {
     _capturedScreens.value = emptyList()
   }
 
+  /**
+   * Pro 22: Освобождает временные буферы снимков экрана при нехватке ОЗУ (onTrimMemory / onLowMemory),
+   * чтобы Xiaomi/MIUI LMK не выгружал фоновую службу KidsGuard.
+   * Ссылки обнуляются без принудительного recycle(), чтобы исключить краш активного Canvas.
+   */
+  fun trimMemoryCaches(aggressive: Boolean) {
+    try {
+      lastDecorViewBitmap = null
+      if (aggressive) {
+        lastHardwareBitmap = null
+        lastHardwareBitmapMs = 0L
+        if (!_isMediaProjectionActive.value) {
+          latestProjectionBitmap = null
+        }
+        _capturedScreens.value = emptyList()
+      } else {
+        val current = _capturedScreens.value
+        if (current.size > 2) {
+          _capturedScreens.value = current.take(2)
+        }
+      }
+    } catch (_: Exception) {}
+  }
+
   fun bitmapToBase64(bitmap: Bitmap): String {
     val stream = ByteArrayOutputStream()
     val targetWidth = 480

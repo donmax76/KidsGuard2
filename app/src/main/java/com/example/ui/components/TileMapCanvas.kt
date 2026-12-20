@@ -85,6 +85,14 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
+ * Pro 22: Вызывается из KidsGuardApplication.onTrimMemory / onLowMemory для освобождения
+ * 48 МБ кэша тайлов карт при нехватке ОЗУ на Xiaomi/MIUI.
+ */
+fun trimHdMapTileMemoryCache(aggressive: Boolean) {
+  HdMapTileRepository.trimMemory(aggressive)
+}
+
+/**
  * Shared thread-safe memory + disk cache for Google Maps HD tiles (lyrs=m & lyrs=y)
  * with OpenStreetMap fallback. Requires ZERO paid API keys and never expires during a session.
  */
@@ -97,6 +105,16 @@ private object HdMapTileRepository {
 
   fun getFromMemory(layer: String, z: Int, x: Int, y: Int): Bitmap? {
     return memoryCache.get("$layer/$z/$x/$y")
+  }
+
+  fun trimMemory(aggressive: Boolean) {
+    try {
+      if (aggressive) {
+        memoryCache.evictAll()
+      } else {
+        memoryCache.trimToSize(memoryCache.maxSize() / 4)
+      }
+    } catch (_: Exception) {}
   }
 
   fun requestTile(

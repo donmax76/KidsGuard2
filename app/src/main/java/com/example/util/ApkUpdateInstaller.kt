@@ -134,6 +134,20 @@ object ApkUpdateInstaller {
     return compareVersions(n1, n2) >= 0
   }
 
+  /**
+   * Pro 22: Блокирует повторное скачивание и переустановку OTA на телефоне ребёнка,
+   * если уже установлена такая же или более новая версия APK (даже при наличии прямой LAN/HTTP ссылки).
+   */
+  internal fun shouldSkipSameOrOlderChildOta(
+    installedVersion: String?,
+    targetVersion: String?
+  ): Boolean {
+    val installedParts = normalizeVersion(installedVersion).split(".", "-", " ").mapNotNull { it.toIntOrNull() }
+    val targetParts = normalizeVersion(targetVersion).split(".", "-", " ").mapNotNull { it.toIntOrNull() }
+    if (installedParts.isEmpty() || targetParts.isEmpty()) return false
+    return compareVersions(installedVersion, targetVersion) >= 0
+  }
+
   fun incrementPatchVersion(ver: String?): String {
     val parts = normalizeVersion(ver).split(".", "-", " ").mapNotNull { it.toIntOrNull() }
     val major = parts.getOrElse(0) { 3 }
@@ -661,33 +675,37 @@ object ApkUpdateInstaller {
         // 1. Check installed APK version
         if (isSilentChildUpdate || dbRole == "CHILD") {
           val installedApkVer = com.example.util.AppVersionInfo.installedApkVersion(context)
-          val isInstalledApkOlder = compareVersions(installedApkVer, resolvedTargetVer) < 0
-          val hasExplicitDownloadUrl = customUrl.contains("http://") || customUrl.contains("https://")
-          if (!isInstalledApkOlder && !hasExplicitDownloadUrl) {
-            CoreEngineHotUpdater.performSilentCoreUpdate(
-              context = context.applicationContext,
-              targetVersionName = BuildConfig.VERSION_NAME,
-              downloadUrlsRaw = customUrl.ifBlank { PUBLIC_DIRECT_APK_URL },
-              targetChildId = targetChildId,
-              onProgress = { pct, statusTxt ->
-                _updateProgress.value = pct
-                _updateStatusText.value = statusTxt
-              },
-              onComplete = { _, newVer ->
-                _updateVersion.value = newVer
-                _updateProgress.value = null
-                _updateStatusText.value = "✅ Ядро синхронизировано до $newVer"
-                isInstallingUpdate = false
-                isSilentChildInstall = false
-              }
+          if (shouldSkipSameOrOlderChildOta(installedApkVer, resolvedTargetVer)) {
+            Log.i(TAG, "Skipping same/older child OTA ($installedApkVer >= $resolvedTargetVer).")
+            try {
+              context.getSharedPreferences(OTA_PREFS_NAME, Context.MODE_PRIVATE).edit()
+                .remove("pending_target_version")
+                .remove("pending_silent_update_ts")
+                .apply()
+            } catch (_: Exception) {}
+            DeviceControlDebugger.logEvent(
+              "OTA_ПРОПУЩЕНО",
+              "На телефоне ребёнка уже установлена актуальная версия ($installedApkVer >= $resolvedTargetVer) — повторная переустановка отменена",
+              "SUCCESS",
+              "CHILD"
             )
+            try {
+              CoreEngineHotUpdater.syncUnifiedBuildConfigVersion(context.applicationContext, targetChildId)
+              com.example.data.cloud.RealtimeCloudRelay.publishChildPong(targetChildId)
+            } catch (_: Exception) {}
+            _updateVersion.value = installedApkVer
+            _updateProgress.value = null
+            _updateStatusText.value = "✅ Уже установлена актуальная версия $installedApkVer"
+            isInstallingUpdate = false
+            isSilentChildInstall = false
             return@launch
           }
-          Log.i(TAG, "Proceeding with full PackageInstaller.Session OTA commit (${BuildConfig.VERSION_NAME} -> $resolvedTargetVer).")
+          Log.i(TAG, "Proceeding with full PackageInstaller.Session OTA commit ($installedApkVer -> $resolvedTargetVer).")
           DeviceControlDebugger.logEvent(
             "OTA_START",
-            "Старт обновления APK: ${BuildConfig.VERSION_NAME} -> $resolvedTargetVer (DeviceOwner=${isDeviceOwnerProvisioned(context)})",
-            "INFO"
+            "Старт обновления APK: $installedApkVer -> $resolvedTargetVer (DeviceOwner=${isDeviceOwnerProvisioned(context)})",
+            "INFO",
+            "CHILD"
           )
         }
 

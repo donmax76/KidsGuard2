@@ -212,7 +212,7 @@ service cloud.firestore {
         allow delete: if false;
       }
 
-      // Immutable Xiaomi/Android process exit diagnostics
+      // Immutable Xiaomi/Android process exit diagnostics (idempotent retry allowed)
       match /diagnostics/{eventId} {
         allow get: if isValidPairingCode(pairingCode) && isValidDocId(eventId);
         allow list: if isValidPairingCode(pairingCode)
@@ -221,10 +221,17 @@ service cloud.firestore {
         allow create: if isValidPairingCode(pairingCode)
           && isValidDocId(eventId)
           && isValidDeviceDiagnostic(incoming(), pairingCode);
-        allow update, delete: if false;
+        allow update: if isValidPairingCode(pairingCode)
+          && isValidDocId(eventId)
+          && isValidDeviceDiagnostic(incoming(), pairingCode)
+          && incoming().pairingCode == existing().pairingCode
+          && incoming().exitTimestampMs == existing().exitTimestampMs
+          && incoming().reasonCode == existing().reasonCode;
+        allow delete: if false;
       }
 
-      // Immutable 24h location route history (GPS, Network/Wi-Fi, Cell tower) synced to all paired parents
+      // 24h location route history (GPS, Network/Wi-Fi, Cell tower) synced to all paired parents
+      // Idempotent retry updates are allowed only when pairingCode, childId, coordinates, and timestamp remain unchanged
       match /locations/{pointId} {
         allow get: if isValidPairingCode(pairingCode) && isValidDocId(pointId);
         allow list: if isValidPairingCode(pairingCode)
@@ -233,7 +240,15 @@ service cloud.firestore {
         allow create: if isValidPairingCode(pairingCode)
           && isValidDocId(pointId)
           && isValidDeviceLocationPoint(incoming(), pairingCode);
-        allow update, delete: if false;
+        allow update: if isValidPairingCode(pairingCode)
+          && isValidDocId(pointId)
+          && isValidDeviceLocationPoint(incoming(), pairingCode)
+          && incoming().pairingCode == existing().pairingCode
+          && incoming().childId == existing().childId
+          && incoming().recordedAtMs == existing().recordedAtMs
+          && incoming().lat == existing().lat
+          && incoming().lng == existing().lng;
+        allow delete: if false;
       }
     }
   }

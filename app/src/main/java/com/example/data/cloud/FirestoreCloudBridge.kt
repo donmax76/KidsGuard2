@@ -373,7 +373,23 @@ object FirestoreCloudBridge {
     }
   }
 
+  internal fun shouldIgnoreFirestoreLogError(error: Throwable): Boolean {
+    if (error is kotlinx.coroutines.CancellationException) return true
+    if (error.cause is kotlinx.coroutines.CancellationException) return true
+    val msg = error.message.orEmpty()
+    return msg.contains("StandaloneCoroutine was cancelled", ignoreCase = true) ||
+      msg.contains("Job was cancelled", ignoreCase = true)
+  }
+
+  internal fun buildSafeLocationDocId(recordedAtMs: Long, lat: Double, lng: Double): String {
+    val latE5 = kotlin.math.round(lat * 100_000.0).toLong()
+    val lngE5 = kotlin.math.round(lng * 100_000.0).toLong()
+    val hash = java.lang.Long.toHexString((latE5 * 31L + lngE5) and 0xFFFFFFL)
+    return "loc_${recordedAtMs.coerceAtLeast(1L)}_$hash"
+  }
+
   private fun logStructuredFirestoreError(error: Throwable, operationType: OperationType, path: String?) {
+    if (shouldIgnoreFirestoreLogError(error)) return
     val json = JSONObject().apply {
       put("error", error.message ?: error.toString())
       put("operationType", operationType.wire)
@@ -596,10 +612,14 @@ object FirestoreCloudBridge {
       .collection(SUBCOL_LOCATIONS)
 
     val validPoints = points.filter { p ->
-      p.latitude in -90.0..90.0 &&
+      p.latitude.isFinite() &&
+        p.longitude.isFinite() &&
+        p.latitude in -90.0..90.0 &&
         p.longitude in -180.0..180.0 &&
         !(p.latitude == 0.0 && p.longitude == 0.0) &&
         p.recordedAtMs > 0L
+    }.distinctBy { p ->
+      buildSafeLocationDocId(p.recordedAtMs, p.latitude, p.longitude)
     }
     if (validPoints.isEmpty()) return true
 
@@ -608,18 +628,24 @@ object FirestoreCloudBridge {
       // Отправляем порциями до 40 документов в одном WriteBatch
       for (chunk in validPoints.chunked(40)) {
         val batch = db.batch()
-        for ((idx, pt) in chunk.withIndex()) {
-          val docId = "loc_${pt.recordedAtMs}_${idx}"
+        for (pt in chunk) {
+          val docId = buildSafeLocationDocId(pt.recordedAtMs, pt.latitude, pt.longitude)
           val cleanSource = pt.source.trim().uppercase().let { src ->
             if (src in VALID_LOCATION_SOURCES) src else "NETWORK"
+          }
+          val safeAccuracy = pt.accuracyMeters.toDouble().let { v ->
+            if (v.isFinite()) v.coerceIn(0.0, 50_000.0) else 0.0
+          }
+          val safeSpeed = pt.speedKmh.toDouble().let { v ->
+            if (v.isFinite()) v.coerceIn(0.0, 500.0) else 0.0
           }
           val docData = hashMapOf<String, Any>(
             "pairingCode" to normCode,
             "childId" to childId.coerceAtLeast(1L),
             "lat" to pt.latitude,
             "lng" to pt.longitude,
-            "accuracyMeters" to pt.accuracyMeters.toDouble().coerceIn(0.0, 50_000.0),
-            "speedKmh" to pt.speedKmh.toDouble().coerceIn(0.0, 500.0),
+            "accuracyMeters" to safeAccuracy,
+            "speedKmh" to safeSpeed,
             "source" to cleanSource,
             "address" to pt.address.ifBlank {
               if (cleanSource == "GPS") "Точка маршрута GPS" else "Точка маршрута (Сеть / Вышки)"
