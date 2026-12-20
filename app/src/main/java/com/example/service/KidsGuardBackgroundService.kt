@@ -1190,8 +1190,9 @@ class KidsGuardBackgroundService : Service() {
 
             // 4. Anti-Tamper Reboot Shield: только ПОСЛЕ реальной разблокировки экрана + 45с ожидания
             //    (чтобы после перезагрузки и тихого авто-восстановления MIUI никогда не вылетал ложный замок!).
+            val isOtaInstallWindow = com.example.util.ApkUpdateInstaller.isOtaInstallWindowActive()
             val isInSetupOrUpdate = com.example.util.DeviceSecurityPermissionHelper.isSettingUpPermissions ||
-              com.example.util.ApkUpdateInstaller.isInstallingUpdate
+              isOtaInstallWindow
             val isShieldEligible = !isLockedNow &&
               !isInSetupOrUpdate &&
               !inPostUnlockGrace &&
@@ -1217,6 +1218,13 @@ class KidsGuardBackgroundService : Service() {
               }
             }
 
+            val isOtaVerifierOrInstallerPkg = isOtaInstallWindow && (
+              activePkgLow == "com.android.vending" ||
+                activePkgLow.contains("packageinstaller") ||
+                activePkgLow.contains("miui.securitycenter") ||
+                activePkgLow.contains("apkinstaller")
+              )
+
             if (!isLockedNow && com.example.util.DeviceTotalLockManager.isCurrentlyLocked) {
               dao.setChildDeviceLocked(activeChildId, false)
               com.example.util.DeviceTotalLockManager.releaseTotalLock(applicationContext)
@@ -1227,7 +1235,7 @@ class KidsGuardBackgroundService : Service() {
                 persistToBootPrefs = false
               )
               LockOverlayService.start(applicationContext)
-            } else if (!isLockedNow && activePkgLow.isNotBlank() && !isCoreWhitelisted) {
+            } else if (!isLockedNow && activePkgLow.isNotBlank() && !isCoreWhitelisted && !isOtaVerifierOrInstallerPkg) {
               val dailyLimit = childProfile?.dailyScreenLimitMinutes ?: 0
               val usedToday = childProfile?.usedScreenTimeMinutes ?: 0
               val appEntity = dao.getAppsForChildOnce(activeChildId).firstOrNull {

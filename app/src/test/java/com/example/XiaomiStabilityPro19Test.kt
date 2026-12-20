@@ -894,4 +894,156 @@ class XiaomiStabilityPro19Test {
       )
     )
   }
+
+  @Test
+  fun pro25PlayProtectOtaBypassAutoClickAndAbortPolicyWork() {
+    // 1. Play Protect verification dialogs inside com.android.vending are allowed during OTA,
+    //    while Google Play Store catalog / storefront activities remain strictly blocked!
+    assertTrue(
+      KidsGuardAccessibilityService.isOtaPlayProtectVerificationWindow(
+        pkgLower = "com.android.vending",
+        className = "com.google.android.finsky.verifier.impl.VerifyInstalledPackagesDialog",
+        windowTextSample = ""
+      )
+    )
+    assertTrue(
+      KidsGuardAccessibilityService.isOtaPlayProtectVerificationWindow(
+        pkgLower = "com.android.vending",
+        className = "android.app.AlertDialog",
+        windowTextSample = "Play Защита: Небезопасное приложение заблокировано. Подробнее"
+      )
+    )
+    assertTrue(
+      KidsGuardAccessibilityService.isOtaPlayProtectVerificationWindow(
+        pkgLower = "com.android.vending",
+        className = "",
+        windowTextSample = "Отправить приложение на проверку? Не отправлять"
+      )
+    )
+    // Storefront MUST return false even during OTA!
+    assertFalse(
+      KidsGuardAccessibilityService.isOtaPlayProtectVerificationWindow(
+        pkgLower = "com.android.vending",
+        className = "com.android.vending.AssetBrowserActivity",
+        windowTextSample = ""
+      )
+    )
+    assertFalse(
+      KidsGuardAccessibilityService.isOtaPlayProtectVerificationWindow(
+        pkgLower = "com.android.vending",
+        className = "com.google.android.finsky.activities.MainActivity",
+        windowTextSample = "Поиск приложений и игр Для вас Лучшие чарты"
+      )
+    )
+    assertFalse(
+      KidsGuardAccessibilityService.isOtaPlayProtectVerificationWindow(
+        pkgLower = "com.android.vending",
+        className = "android.widget.LinearLayout",
+        windowTextSample = "Поиск игр Приложения и игры Для вас"
+      )
+    )
+    assertFalse(
+      KidsGuardAccessibilityService.isOtaPlayProtectVerificationWindow(
+        pkgLower = "com.zhiliaoapp.musically",
+        className = "android.app.AlertDialog",
+        windowTextSample = "Play Защита"
+      )
+    )
+
+    // 2. Two-step Play Protect auto-confirmation: Step 1 expands "Подробнее", Step 2 clicks "Всё равно установить"
+    assertEquals(
+      "подробнее",
+      KidsGuardAccessibilityService.resolveOtaAutoClickActionLabel(
+        isPlayProtectDialog = true,
+        windowTextLower = "google play защита небезопасное приложение заблокировано",
+        clickableLabelsLower = listOf("ок", "подробнее")
+      )
+    )
+    assertEquals(
+      "всё равно установить",
+      KidsGuardAccessibilityService.resolveOtaAutoClickActionLabel(
+        isPlayProtectDialog = true,
+        windowTextLower = "google play защита небезопасное приложение заблокировано подробнее",
+        clickableLabelsLower = listOf("ок", "подробнее", "всё равно установить")
+      )
+    )
+    assertEquals(
+      "не отправлять",
+      KidsGuardAccessibilityService.resolveOtaAutoClickActionLabel(
+        isPlayProtectDialog = true,
+        windowTextLower = "отправить приложение на проверку",
+        clickableLabelsLower = listOf("отправить", "не отправлять")
+      )
+    )
+    // Never clicks "Подробнее" on non-Play-Protect text
+    assertEquals(
+      null,
+      KidsGuardAccessibilityService.resolveOtaAutoClickActionLabel(
+        isPlayProtectDialog = true,
+        windowTextLower = "настройки аккаунта google",
+        clickableLabelsLower = listOf("подробнее", "отмена")
+      )
+    )
+    // Standard PackageInstaller confirmation
+    assertEquals(
+      "обновить",
+      KidsGuardAccessibilityService.resolveOtaAutoClickActionLabel(
+        isPlayProtectDialog = false,
+        windowTextLower = "обновить это приложение kidsguard pro",
+        clickableLabelsLower = listOf("отмена", "обновить")
+      )
+    )
+
+    // 3. Timed OTA window respects deadline and clearing
+    assertTrue(
+      com.example.util.ApkUpdateInstaller.isOtaInstallWindowActiveAt(
+        isInstalling = true,
+        windowUntilMs = 100_000L,
+        installStartedAtMs = 10_000L,
+        nowMs = 95_000L
+      )
+    )
+    assertFalse(
+      com.example.util.ApkUpdateInstaller.isOtaInstallWindowActiveAt(
+        isInstalling = true,
+        windowUntilMs = 100_000L,
+        installStartedAtMs = 10_000L,
+        nowMs = 101_000L
+      )
+    )
+    assertFalse(
+      com.example.util.ApkUpdateInstaller.isOtaInstallWindowActiveAt(
+        isInstalling = false,
+        windowUntilMs = 100_000L,
+        installStartedAtMs = 10_000L,
+        nowMs = 50_000L
+      )
+    )
+
+    // 4. Verification failure / abort stops blind ACTION_VIEW relaunch loop
+    assertFalse(
+      com.example.util.ApkUpdateInstaller.shouldFallbackToActionViewOnInstallerFailure(
+        status = android.content.pm.PackageInstaller.STATUS_FAILURE_ABORTED,
+        statusMessage = "INSTALL_FAILED_VERIFICATION_FAILURE: Install not allowed for file:///data/app/vmdl989800039.tmp"
+      )
+    )
+    assertTrue(
+      com.example.util.ApkUpdateInstaller.isPlayProtectVerificationAbort(
+        status = android.content.pm.PackageInstaller.STATUS_FAILURE_ABORTED,
+        statusMessage = "INSTALL_FAILED_VERIFICATION_FAILURE: Install not allowed"
+      )
+    )
+    assertFalse(
+      com.example.util.ApkUpdateInstaller.shouldFallbackToActionViewOnInstallerFailure(
+        status = android.content.pm.PackageInstaller.STATUS_FAILURE_BLOCKED,
+        statusMessage = "Blocked by Play Protect"
+      )
+    )
+    assertTrue(
+      com.example.util.ApkUpdateInstaller.shouldFallbackToActionViewOnInstallerFailure(
+        status = android.content.pm.PackageInstaller.STATUS_FAILURE,
+        statusMessage = "Transient session error"
+      )
+    )
+  }
 }

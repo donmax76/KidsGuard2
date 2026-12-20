@@ -84,6 +84,8 @@ object ApkUpdateInstaller {
   private val _latestCloudUrl = MutableStateFlow(PUBLIC_DIRECT_APK_URL)
   val latestCloudUrl: StateFlow<String> = _latestCloudUrl.asStateFlow()
 
+  const val DEFAULT_OTA_INSTALL_WINDOW_MS: Long = 90_000L
+
   @Volatile
   var isInstallingUpdate: Boolean = false
 
@@ -92,6 +94,85 @@ object ApkUpdateInstaller {
 
   @Volatile
   private var lastInstallStartMs: Long = 0L
+
+  @Volatile
+  var otaInstallWindowUntilMs: Long = 0L
+
+  fun markOtaInstallWindowActive(durationMs: Long = DEFAULT_OTA_INSTALL_WINDOW_MS) {
+    val nowMs = System.currentTimeMillis()
+    isInstallingUpdate = true
+    lastInstallStartMs = nowMs
+    val newDeadline = nowMs + durationMs.coerceAtLeast(15_000L)
+    if (newDeadline > otaInstallWindowUntilMs) {
+      otaInstallWindowUntilMs = newDeadline
+    }
+  }
+
+  fun clearOtaInstallWindow() {
+    isInstallingUpdate = false
+    isSilentChildInstall = false
+    otaInstallWindowUntilMs = 0L
+  }
+
+  fun isOtaInstallWindowActive(nowMs: Long = System.currentTimeMillis()): Boolean {
+    return isOtaInstallWindowActiveAt(
+      isInstalling = isInstallingUpdate,
+      windowUntilMs = otaInstallWindowUntilMs,
+      installStartedAtMs = lastInstallStartMs,
+      nowMs = nowMs
+    )
+  }
+
+  internal fun isOtaInstallWindowActiveAt(
+    isInstalling: Boolean,
+    windowUntilMs: Long,
+    installStartedAtMs: Long,
+    nowMs: Long
+  ): Boolean {
+    if (!isInstalling) return false
+    if (windowUntilMs > 0L) return nowMs <= windowUntilMs
+    if (installStartedAtMs > 0L) return (nowMs - installStartedAtMs) in 0L..120_000L
+    return true
+  }
+
+  /**
+   * Pro 25: При отмене установки проверкой Google Play Protect / системой
+   * (`STATUS_FAILURE_ABORTED`, `STATUS_FAILURE_BLOCKED`, `INSTALL_FAILED_VERIFICATION_FAILURE`)
+   * НЕ запускаем слепой резервный ACTION_VIEW в цикле — вместо этого показываем понятную карточку повтора.
+   */
+  internal fun shouldFallbackToActionViewOnInstallerFailure(
+    status: Int,
+    statusMessage: String?
+  ): Boolean {
+    if (status == PackageInstaller.STATUS_FAILURE_ABORTED ||
+      status == PackageInstaller.STATUS_FAILURE_BLOCKED
+    ) {
+      return false
+    }
+    val msgUp = statusMessage.orEmpty().uppercase()
+    if (msgUp.contains("INSTALL_FAILED_VERIFICATION_FAILURE") ||
+      msgUp.contains("VERIFICATION_FAILURE") ||
+      msgUp.contains("INSTALL NOT ALLOWED") ||
+      msgUp.contains("USER_CANCELED") ||
+      msgUp.contains("ABORTED") ||
+      msgUp.contains("PLAY PROTECT")
+    ) {
+      return false
+    }
+    return true
+  }
+
+  internal fun isPlayProtectVerificationAbort(
+    status: Int,
+    statusMessage: String?
+  ): Boolean {
+    val msgUp = statusMessage.orEmpty().uppercase()
+    return status == PackageInstaller.STATUS_FAILURE_BLOCKED ||
+      msgUp.contains("VERIFICATION_FAILURE") ||
+      msgUp.contains("INSTALL NOT ALLOWED") ||
+      msgUp.contains("PLAY PROTECT") ||
+      status == PackageInstaller.STATUS_FAILURE_ABORTED
+  }
 
   @Volatile
   private var parentApkServerSocket: ServerSocket? = null
@@ -638,16 +719,15 @@ object ApkUpdateInstaller {
     targetVersionOverride: String = ""
   ) {
     val nowMs = System.currentTimeMillis()
-    if (isInstallingUpdate || _updateProgress.value != null) {
-      if (nowMs - lastInstallStartMs > 75_000L) {
-        isInstallingUpdate = false
+    if (isOtaInstallWindowActive(nowMs) || _updateProgress.value != null) {
+      if (nowMs - lastInstallStartMs > 95_000L) {
+        clearOtaInstallWindow()
         _updateProgress.value = null
       } else {
         return
       }
     }
-    lastInstallStartMs = nowMs
-    isInstallingUpdate = true
+    markOtaInstallWindowActive(DEFAULT_OTA_INSTALL_WINDOW_MS)
     isSilentChildInstall = isSilentChildUpdate
 
     scope.launch {
@@ -696,8 +776,7 @@ object ApkUpdateInstaller {
             _updateVersion.value = installedApkVer
             _updateProgress.value = null
             _updateStatusText.value = "✅ Уже установлена актуальная версия $installedApkVer"
-            isInstallingUpdate = false
-            isSilentChildInstall = false
+            clearOtaInstallWindow()
             return@launch
           }
           Log.i(TAG, "Proceeding with full PackageInstaller.Session OTA commit ($installedApkVer -> $resolvedTargetVer).")
@@ -777,8 +856,7 @@ object ApkUpdateInstaller {
         }
 
         if (!downloaded || !apkFile.exists()) {
-          isInstallingUpdate = false
-          isSilentChildInstall = false
+          clearOtaInstallWindow()
           _updateProgress.value = null
           _updateStatusText.value = "Не удалось скачать пакет обновления"
           DeviceControlDebugger.logEvent("OTA_DOWNLOAD_FAIL", "Все зеркала недоступны: $urlsToTry", "ERROR")
@@ -819,8 +897,7 @@ object ApkUpdateInstaller {
             installed.versionCode.toLong()
           }
           if (newCode in 1L until installedCode) {
-            isInstallingUpdate = false
-            isSilentChildInstall = false
+            clearOtaInstallWindow()
             _updateProgress.value = null
             _updateStatusText.value = "APK на сервере старее установленной — обновление отменено"
             DeviceControlDebugger.logEvent(
@@ -834,8 +911,7 @@ object ApkUpdateInstaller {
           val installedDigests = extractSigningCertSha256Digests(installed)
           val archiveDigests = extractSigningCertSha256Digests(archive)
           if (!isApkSignatureCompatible(installedDigests, archiveDigests)) {
-            isInstallingUpdate = false
-            isSilentChildInstall = false
+            clearOtaInstallWindow()
             _updateProgress.value = null
             _updateStatusText.value = "Подпись APK не совпадает с установленной версией"
             DeviceControlDebugger.logEvent(
@@ -963,8 +1039,7 @@ object ApkUpdateInstaller {
               } else {
                 _updateStatusText.value = "Разрешение не выдано — обновление отменено"
               }
-              isInstallingUpdate = false
-              isSilentChildInstall = false
+              clearOtaInstallWindow()
               _updateProgress.value = null
             }
             return@withContext
@@ -973,16 +1048,21 @@ object ApkUpdateInstaller {
           launchPackageInstallerSession(context, apkFile, isSilentChildUpdate)
         }
 
-        // Keep isInstallingUpdate = true for 60 seconds so KidsGuardAccessibilityService auto-clicks "Обновить"/"Установить" if prompted
-        delay(60_000)
-        isInstallingUpdate = false
-        isSilentChildInstall = false
-        _updateStatusText.value = null
+        // Pro 25: Удерживаем окно OTA до реального истечения продлеваемого дедлайна (90с с последнего шага),
+        // чтобы корутина загрузки не сбросила isInstallingUpdate в разгар проверки Google Play Защиты!
+        while (isInstallingUpdate) {
+          val remainingMs = otaInstallWindowUntilMs - System.currentTimeMillis()
+          if (remainingMs <= 0L) break
+          delay(remainingMs.coerceAtMost(5_000L))
+        }
+        if (System.currentTimeMillis() >= otaInstallWindowUntilMs) {
+          clearOtaInstallWindow()
+          _updateStatusText.value = null
+        }
       } catch (e: Exception) {
         Log.e(TAG, "Error downloading/installing APK: ${e.message}", e)
         DeviceControlDebugger.logEvent("OTA_EXCEPTION", "Ошибка OTA: ${e.javaClass.simpleName}: ${e.message}", "ERROR")
-        isInstallingUpdate = false
-        isSilentChildInstall = false
+        clearOtaInstallWindow()
         _updateProgress.value = null
         _updateStatusText.value = "Ошибка обновления: ${e.localizedMessage}"
         if (!isSilentChildUpdate) {
@@ -1162,7 +1242,8 @@ object ApkUpdateInstaller {
         pendingFlags
       )
 
-      // Заранее снимаем оверлей и включаем 15-секундный сторож автоподтверждения в AccessibilityService
+      // Заранее продлеваем окно OTA, снимаем оверлей и включаем 45-секундный сторож автоподтверждения в AccessibilityService
+      markOtaInstallWindowActive(DEFAULT_OTA_INSTALL_WINDOW_MS)
       KidsGuardAccessibilityService.instance?.prepareForSilentUpdate()
 
       // Commit transfers ownership and closes the session automatically
@@ -1199,7 +1280,7 @@ object ApkUpdateInstaller {
   fun launchActionViewFallback(context: Context, apkFile: File = File(context.cacheDir, "KidsGuard-update.apk"), isSilentChild: Boolean = isSilentChildInstall) {
     if (!apkFile.exists()) return
     try {
-      ApkUpdateInstaller.isInstallingUpdate = true
+      markOtaInstallWindowActive(DEFAULT_OTA_INSTALL_WINDOW_MS)
       val apkUri: Uri = FileProvider.getUriForFile(
         context,
         "${context.packageName}.fileprovider",

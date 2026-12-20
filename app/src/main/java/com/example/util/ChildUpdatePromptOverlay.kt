@@ -114,14 +114,60 @@ object ChildUpdatePromptOverlay {
     }
   }
 
-  fun show(context: Context, apkFile: File, targetVersion: String) {
+  /**
+   * Pro 25: Показывает понятную карточку с подсказкой и кнопкой «Повторить установку»
+   * при отмене проверки Google Play Защитой (`INSTALL_FAILED_VERIFICATION_FAILURE` / `STATUS_FAILURE_ABORTED`),
+   * БЕЗ слепого перезапуска установщика в бесконечном цикле.
+   */
+  fun showRetryAfterVerificationAbort(
+    context: Context,
+    reasonHint: String? = null
+  ) {
+    try {
+      val appCtx = context.applicationContext
+      val prefs = appCtx.getSharedPreferences(ApkUpdateInstaller.OTA_PREFS_NAME, Context.MODE_PRIVATE)
+      val savedPath = prefs.getString(KEY_PENDING_APK_PATH, null).orEmpty()
+      val targetVer = prefs.getString(KEY_PENDING_VERSION, "").orEmpty()
+        .ifBlank { ApkUpdateInstaller.updateVersion.value.ifBlank { "Новая версия" } }
+      val apkFile = when {
+        savedPath.isNotBlank() && File(savedPath).exists() -> File(savedPath)
+        else -> File(appCtx.cacheDir, "KidsGuard-update.apk")
+      }
+      if (!apkFile.exists() || apkFile.length() < 100_000L) return
+      val bodyHint = reasonHint?.takeIf { it.isNotBlank() }
+        ?: "Google Play Защита остановила проверку установки. Нажмите «Повторить установку», а в окне проверки выберите «Подробнее» → «Всё равно установить»."
+      show(
+        context = appCtx,
+        apkFile = apkFile,
+        targetVersion = targetVer,
+        customTitle = "⚠️ Проверка обновления прервана",
+        customBody = bodyHint,
+        primaryButtonText = "🔄 Повторить установку",
+        isWarningStyle = true
+      )
+    } catch (e: Exception) {
+      Log.w(TAG, "showRetryAfterVerificationAbort error: ${e.message}")
+    }
+  }
+
+  fun show(
+    context: Context,
+    apkFile: File,
+    targetVersion: String,
+    customTitle: String? = null,
+    customBody: String? = null,
+    primaryButtonText: String? = null,
+    isWarningStyle: Boolean = false
+  ) {
     val appCtx = context.applicationContext
     if (!apkFile.exists()) return
     savePendingReadyUpdate(appCtx, apkFile.absolutePath, targetVersion)
 
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(appCtx)) {
       Log.w(TAG, "SYSTEM_ALERT_WINDOW not granted; falling back to ACTION_VIEW / notification")
-      ApkUpdateInstaller.launchActionViewFallback(appCtx, apkFile, isSilentChild = false)
+      if (!isWarningStyle) {
+        ApkUpdateInstaller.launchActionViewFallback(appCtx, apkFile, isSilentChild = false)
+      }
       return
     }
 
@@ -130,7 +176,9 @@ object ChildUpdatePromptOverlay {
         dismissInternal()
         // Снимаем любые оверлеи блокировки, чтобы карточка обновления была полностью доступна
         try { LockOverlayService.stop(appCtx) } catch (_: Exception) {}
-        try { KidsGuardAccessibilityService.instance?.prepareForSilentUpdate() } catch (_: Exception) {}
+        if (!isWarningStyle) {
+          try { KidsGuardAccessibilityService.instance?.prepareForSilentUpdate() } catch (_: Exception) {}
+        }
 
         val wm = appCtx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return@post
         windowManager = wm
@@ -141,19 +189,22 @@ object ChildUpdatePromptOverlay {
           appCtx.resources.displayMetrics
         ).toInt()
 
+        val accentColorHex = if (isWarningStyle) "#F59E0B" else "#38BDF8"
+        val primaryBtnColorHex = if (isWarningStyle) "#D97706" else "#10B981"
+
         val rootCard = LinearLayout(appCtx).apply {
           orientation = LinearLayout.VERTICAL
           setPadding(dp(20), dp(18), dp(20), dp(18))
           background = GradientDrawable().apply {
             setColor(Color.parseColor("#0F172A"))
             cornerRadius = dp(20).toFloat()
-            setStroke(dp(2), Color.parseColor("#38BDF8"))
+            setStroke(dp(2), Color.parseColor(accentColorHex))
           }
           elevation = dp(14).toFloat()
         }
 
         val titleView = TextView(appCtx).apply {
-          text = "🔄 Доступно обновление KidsGuard Pro"
+          text = customTitle ?: "🔄 Доступно обновление KidsGuard Pro"
           setTextColor(Color.WHITE)
           textSize = 17f
           typeface = Typeface.DEFAULT_BOLD
@@ -161,14 +212,14 @@ object ChildUpdatePromptOverlay {
 
         val versionBadge = TextView(appCtx).apply {
           text = "Новая версия: $targetVersion"
-          setTextColor(Color.parseColor("#38BDF8"))
+          setTextColor(Color.parseColor(accentColorHex))
           textSize = 13.5f
           typeface = Typeface.DEFAULT_BOLD
           setPadding(0, dp(4), 0, dp(6))
         }
 
         val bodyView = TextView(appCtx).apply {
-          text = "Родитель отправил обновление программы. Нажмите «Обновить сейчас», затем подтвердите установку в системном окне Android."
+          text = customBody ?: "Родитель отправил обновление программы. Нажмите «Обновить сейчас», затем подтвердите установку в системном окне Android."
           setTextColor(Color.parseColor("#CBD5E1"))
           textSize = 13.5f
           setPadding(0, 0, 0, dp(16))
@@ -180,13 +231,13 @@ object ChildUpdatePromptOverlay {
         }
 
         val updateBtn = Button(appCtx).apply {
-          text = "⬇️ Обновить сейчас"
+          text = primaryButtonText ?: "⬇️ Обновить сейчас"
           isAllCaps = false
           setTextColor(Color.WHITE)
           textSize = 14.5f
           typeface = Typeface.DEFAULT_BOLD
           background = GradientDrawable().apply {
-            setColor(Color.parseColor("#10B981"))
+            setColor(Color.parseColor(primaryBtnColorHex))
             cornerRadius = dp(12).toFloat()
           }
           setPadding(dp(16), dp(12), dp(16), dp(12))
@@ -279,7 +330,7 @@ object ChildUpdatePromptOverlay {
 
   private fun launchInteractiveInstaller(context: Context, apkFile: File) {
     try {
-      ApkUpdateInstaller.isInstallingUpdate = true
+      ApkUpdateInstaller.markOtaInstallWindowActive()
       KidsGuardAccessibilityService.instance?.prepareForSilentUpdate()
 
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
@@ -299,13 +350,13 @@ object ChildUpdatePromptOverlay {
         return
       }
 
-      // Используем PackageInstaller.Session (с автоподтверждением через «Спец. возможности» на 25с и
-      // резервным ACTION_VIEW): ребёнок нажимает ТОЛЬКО «Обновить сейчас», а результат уходит родителю!
-      KidsGuardAccessibilityService.instance?.startOtaAutoClickWatcher(25_000L)
+      // Используем PackageInstaller.Session (с автоподтверждением через «Спец. возможности» на 45с,
+      // включая двухшаговый диалог Google Play Защиты): результат уходит родителю!
+      KidsGuardAccessibilityService.instance?.startOtaAutoClickWatcher(45_000L)
       ApkUpdateInstaller.launchPackageInstallerSession(context, apkFile, isSilentChild = true)
       DeviceControlDebugger.logEvent(
         "OTA_УСТАНОВЩИК_ОТКРЫТ",
-        "Ребёнок нажал «Обновить сейчас» — запущена сессия PackageInstaller с автоподтверждением",
+        "Ребёнок нажал «Обновить сейчас» — запущена сессия PackageInstaller с автоподтверждением Play Protect",
         "SUCCESS",
         "CHILD"
       )

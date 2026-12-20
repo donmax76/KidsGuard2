@@ -696,6 +696,164 @@ class KidsGuardAccessibilityService : AccessibilityService() {
         }
       } catch (_: Exception) {}
     }
+
+    /**
+     * Pro 25: Отличает системный диалог проверки Google Play Защиты (Play Protect) внутри `com.android.vending`
+     * от витрины магазина Google Play. Во время активного окна OTA-обновления KidsGuard разрешается
+     * ТОЛЬКО диалог проверки Play Protect, а каталог магазина остаётся заблокированным.
+     */
+    internal fun isOtaPlayProtectVerificationWindow(
+      pkgLower: String,
+      className: String?,
+      windowTextSample: String?
+    ): Boolean {
+      val cleanPkg = pkgLower.trim().lowercase()
+      if (cleanPkg != "com.android.vending") return false
+      val clsLow = className.orEmpty().trim().lowercase()
+      val textLow = windowTextSample.orEmpty().trim().lowercase()
+
+      val hasPlayProtectText = textLow.contains("play защита") ||
+        textLow.contains("play protect") ||
+        textLow.contains("небезопасн") ||
+        textLow.contains("вредоносн") ||
+        textLow.contains("заблокировано play") ||
+        textLow.contains("blocked by play protect") ||
+        textLow.contains("unsafe app blocked") ||
+        textLow.contains("отправить приложение на проверку") ||
+        textLow.contains("отправить на проверку") ||
+        textLow.contains("send app for scanning") ||
+        textLow.contains("не отправлять") ||
+        textLow.contains("don't send") ||
+        textLow.contains("всё равно установить") ||
+        textLow.contains("все равно установить") ||
+        textLow.contains("установить всё равно") ||
+        textLow.contains("установить все равно") ||
+        textLow.contains("install anyway") ||
+        textLow.contains("установить без проверки") ||
+        textLow.contains("install without scanning") ||
+        textLow.contains("проверка безопасности") ||
+        (textLow.contains("проверк") && (textLow.contains("приложен") || textLow.contains("установ") || textLow.contains("безопасн"))) ||
+        textLow.contains("kidsguard")
+      if (hasPlayProtectText) return true
+
+      // Витрина магазина Google Play всегда блокируется даже во время OTA
+      val isStorefrontClass = clsLow.contains("assetbrowseractivity") ||
+        clsLow.contains("finsky.activities.mainactivity") ||
+        clsLow.endsWith(".mainactivity") ||
+        clsLow.contains("storeactivity") ||
+        clsLow.contains("searchactivity") ||
+        clsLow.contains("detailsactivity")
+      if (isStorefrontClass) return false
+
+      val isStorefrontText = textLow.contains("поиск приложений") ||
+        textLow.contains("поиск игр") ||
+        textLow.contains("приложения и игры") ||
+        textLow.contains("лучшие чарты") ||
+        textLow.contains("для вас") ||
+        textLow.contains("search apps") ||
+        textLow.contains("top charts") ||
+        textLow.contains("for you") ||
+        (textLow.contains("книги") && textLow.contains("игры"))
+      if (isStorefrontText) return false
+
+      val isVerifierOrDialogClass = clsLow.contains("verifier") ||
+        clsLow.contains("protect") ||
+        clsLow.contains("packageverification") ||
+        clsLow.contains("verification") ||
+        clsLow.contains("harmful") ||
+        clsLow.contains("installwarning") ||
+        clsLow.contains("alertdialog") ||
+        clsLow.contains("bottomsheetdialog") ||
+        clsLow == "android.app.dialog" ||
+        clsLow.endsWith(".dialog")
+      if (isVerifierOrDialogClass) return true
+
+      // Первый пустой кадр диалога до отрисовки текста (если класс не относится к витрине магазина)
+      if (textLow.isBlank() && (clsLow.isBlank() || clsLow.contains("framelayout") || clsLow.contains("linearlayout"))) {
+        return true
+      }
+
+      return false
+    }
+
+    /**
+     * Pro 25: Двухшаговый выбор кнопки автоподтверждения при OTA:
+     * - В диалоге Google Play Защиты: приоритет прямым кнопкам («Всё равно установить» / «Не отправлять»),
+     *   а если кнопка скрыта в свёрнутом предупреждении — шаг 1 «Подробнее» / «More details».
+     * - В системном установщике Android/MIUI: «Обновить» / «Установить» / «Продолжить» / «Разрешить».
+     */
+    internal fun resolveOtaAutoClickActionLabel(
+      isPlayProtectDialog: Boolean,
+      windowTextLower: String,
+      clickableLabelsLower: List<String>
+    ): String? {
+      if (clickableLabelsLower.isEmpty()) return null
+      val normalized = clickableLabelsLower.map { it.trim().lowercase() }.filter { it.isNotBlank() }
+      if (normalized.isEmpty()) return null
+
+      if (isPlayProtectDialog) {
+        val directBypassLabels = listOf(
+          "всё равно установить",
+          "все равно установить",
+          "установить всё равно",
+          "установить все равно",
+          "install anyway",
+          "установить без проверки",
+          "install without scanning",
+          "не отправлять",
+          "don't send",
+          "dont send",
+          "разрешить",
+          "allow"
+        )
+        for (target in directBypassLabels) {
+          val match = normalized.firstOrNull { it == target || it.contains(target) }
+          if (match != null) return match
+        }
+        val textLow = windowTextLower.trim().lowercase()
+        val isWarningDialog = textLow.contains("play защита") ||
+          textLow.contains("play protect") ||
+          textLow.contains("небезопасн") ||
+          textLow.contains("вредоносн") ||
+          textLow.contains("заблокировано") ||
+          textLow.contains("blocked") ||
+          textLow.contains("unsafe") ||
+          textLow.contains("проверк")
+        if (isWarningDialog) {
+          val expandLabels = listOf("подробнее", "more details", "детали", "details")
+          for (target in expandLabels) {
+            val match = normalized.firstOrNull { it == target || it.startsWith(target) }
+            if (match != null) return match
+          }
+        }
+        return null
+      }
+
+      val installerLabels = listOf(
+        "обновить",
+        "обновить приложение",
+        "установить",
+        "установить всё равно",
+        "всё равно установить",
+        "все равно установить",
+        "продолжить",
+        "разрешить",
+        "готово",
+        "открыть",
+        "update",
+        "install",
+        "install anyway",
+        "continue",
+        "allow",
+        "done",
+        "open"
+      )
+      for (target in installerLabels) {
+        val match = normalized.firstOrNull { it == target }
+        if (match != null) return match
+      }
+      return null
+    }
   }
 
   private val serviceExceptionHandler = kotlinx.coroutines.CoroutineExceptionHandler { _, throwable ->
@@ -768,6 +926,9 @@ class KidsGuardAccessibilityService : AccessibilityService() {
   private var webFilterBannerHideJob: Job? = null
 
   private var otaAutoClickWatcherJob: kotlinx.coroutines.Job? = null
+
+  @Volatile
+  private var lastOtaAutoClickMs: Long = 0L
 
   @Volatile
   private var isChildDeviceRole = false
@@ -1225,6 +1386,17 @@ class KidsGuardAccessibilityService : AccessibilityService() {
               usageStatsTopPkg = usageTop,
               visibleWindowPkgs = visiblePkgs
             )) {
+            if (cleanPkg == "com.android.vending" && ApkUpdateInstaller.isOtaInstallWindowActive()) {
+              val rootSample = collectNodeTreeTextSample(try { rootInActiveWindow } catch (_: Exception) { null }, maxNodes = 45)
+              if (isOtaPlayProtectVerificationWindow("com.android.vending", null, rootSample)) {
+                DeviceControlDebugger.logEvent(
+                  "OTA_PLAY_PROTECT_ПРОПУСК",
+                  "Правило блокировки Google Play сохранено, но активный диалог проверки Play Protect пропущен на время OTA",
+                  "INFO"
+                )
+                return@launch
+              }
+            }
             val friendly = DeviceUsageTracker.getFriendlyAppLabel(applicationContext, packageName.trim())
             DeviceControlDebugger.logEvent(
               "ЗАКРЫТИЕ_В_РЕАЛЬНОМ_ВРЕМЕНИ",
@@ -1274,9 +1446,10 @@ class KidsGuardAccessibilityService : AccessibilityService() {
   }
 
   fun prepareForSilentUpdate() {
+    ApkUpdateInstaller.markOtaInstallWindowActive()
     serviceScope.launch(Dispatchers.Main) {
-      hideLockOverlay()
-      startOtaAutoClickWatcher(25_000L)
+      if (overlayView != null) hideLockOverlay()
+      startOtaAutoClickWatcher(45_000L)
     }
   }
 
@@ -1284,18 +1457,18 @@ class KidsGuardAccessibilityService : AccessibilityService() {
    * Запускает системное окно подтверждения установки PackageInstaller напрямую из привилегированного
    * контекста активной AccessibilityService (в обход ограничения Android 10–15 Background Activity Launch,
    * которое блокирует запуск Activity из BroadcastReceiver при закрытом приложении KidsGuard)
-   * и включает 25-секундный активный автокликер кнопки «Обновить» / «Установить».
+   * и включает 45-секундный активный автокликер для PackageInstaller и Google Play Защиты (Play Protect).
    */
   fun launchInstallerIntentFromAccessibility(installIntent: Intent): Boolean {
     return try {
-      ApkUpdateInstaller.isInstallingUpdate = true
+      ApkUpdateInstaller.markOtaInstallWindowActive()
       serviceScope.launch(Dispatchers.Main) {
-        hideLockOverlay()
+        if (overlayView != null) hideLockOverlay()
         DeviceTotalLockManager.activeLockActivityCloser?.invoke()
       }
       installIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
       startActivity(installIntent)
-      startOtaAutoClickWatcher(25_000L)
+      startOtaAutoClickWatcher(45_000L)
       Log.i(TAG, "Launched PackageInstaller confirmation directly from AccessibilityService context")
       true
     } catch (e: Exception) {
@@ -1304,21 +1477,41 @@ class KidsGuardAccessibilityService : AccessibilityService() {
     }
   }
 
-  fun startOtaAutoClickWatcher(durationMs: Long = 15_000L) {
+  fun startOtaAutoClickWatcher(durationMs: Long = 45_000L) {
     otaAutoClickWatcherJob?.cancel()
     otaAutoClickWatcherJob = serviceScope.launch(Dispatchers.Main) {
       val deadline = System.currentTimeMillis() + durationMs
-      while (isActive && ApkUpdateInstaller.isInstallingUpdate && System.currentTimeMillis() < deadline) {
-        hideLockOverlay()
+      while (isActive && ApkUpdateInstaller.isOtaInstallWindowActive() && System.currentTimeMillis() < deadline) {
+        if (overlayView != null) hideLockOverlay()
         try {
-          autoConfirmPackageInstallerUpdate(rootInActiveWindow)
+          val activeRoot = try { rootInActiveWindow } catch (_: Exception) { null }
+          val activePkgLow = activeRoot?.packageName?.toString()?.trim()?.lowercase().orEmpty()
+          if (activeRoot != null) {
+            if (activePkgLow == "com.android.vending") {
+              val sample = collectNodeTreeTextSample(activeRoot, maxNodes = 45)
+              if (isOtaPlayProtectVerificationWindow(activePkgLow, null, sample)) {
+                autoConfirmPackageInstallerUpdate(activeRoot, isPlayProtectDialog = true)
+              }
+            } else if (activePkgLow.contains("packageinstaller") ||
+              activePkgLow.contains("securitycenter") ||
+              activePkgLow.contains("apkinstaller")
+            ) {
+              autoConfirmPackageInstallerUpdate(activeRoot, isPlayProtectDialog = false)
+            }
+          }
           for (win in windows) {
             val wRoot = try { win.root } catch (_: Exception) { null } ?: continue
-            val wPkg = wRoot.packageName?.toString().orEmpty()
-            if (wPkg.contains("packageinstaller", ignoreCase = true) ||
-                wPkg.contains("securitycenter", ignoreCase = true) ||
-                wPkg.contains("apkinstaller", ignoreCase = true)) {
-              autoConfirmPackageInstallerUpdate(wRoot)
+            val wPkgLow = wRoot.packageName?.toString()?.trim()?.lowercase().orEmpty()
+            if (wPkgLow.contains("packageinstaller") ||
+              wPkgLow.contains("securitycenter") ||
+              wPkgLow.contains("apkinstaller")
+            ) {
+              autoConfirmPackageInstallerUpdate(wRoot, isPlayProtectDialog = false)
+            } else if (wPkgLow == "com.android.vending") {
+              val wSample = collectNodeTreeTextSample(wRoot, maxNodes = 45)
+              if (isOtaPlayProtectVerificationWindow(wPkgLow, null, wSample)) {
+                autoConfirmPackageInstallerUpdate(wRoot, isPlayProtectDialog = true)
+              }
             }
           }
         } catch (_: Exception) {}
@@ -2748,7 +2941,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
    */
   private fun scanVisibleWindowsForBlockedMultiWindow(nowMs: Long): Boolean {
     if (blockedPackageNames.isEmpty() && appLimitsMap.isEmpty()) return false
-    if (ApkUpdateInstaller.isInstallingUpdate) return false
+    if (ApkUpdateInstaller.isOtaInstallWindowActive(nowMs)) return false
     if ((nowMs - lastMultiWindowScanMs) < 320L) return false
     lastMultiWindowScanMs = nowMs
 
@@ -2920,7 +3113,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
     nowMs: Long
   ): Boolean {
     if (blockedPackageNames.isEmpty() && appLimitsMap.isEmpty()) return false
-    if (ApkUpdateInstaller.isInstallingUpdate) return false
+    if (ApkUpdateInstaller.isOtaInstallWindowActive(nowMs)) return false
 
     val eventType = event.eventType
     // 1. Проверка Multi-Window / Split-Screen / Плавающих окон строго по смене окон (без опроса на скролле!)
@@ -3279,13 +3472,22 @@ class KidsGuardAccessibilityService : AccessibilityService() {
     val pkgLower = packageName.trim().lowercase()
     val nowMs = System.currentTimeMillis()
 
-    // 0. Auto-click "Обновить"/"Установить" when OTA update is running inside PackageInstaller
+    // 0. Pro 25: Пропускаем и автоподтверждаем системный установщик И диалог проверки Google Play Защиты (Play Protect)
+    // во время активного окна OTA — без показа экрана блокировки Google Play и без мигания!
+    val isOtaWindowActive = ApkUpdateInstaller.isOtaInstallWindowActive(nowMs)
     val isInstallerPkg = pkgLower.contains("packageinstaller") ||
       pkgLower.contains("miui.securitycenter") ||
       pkgLower.contains("apkinstaller")
-    if (ApkUpdateInstaller.isInstallingUpdate && isInstallerPkg) {
-      hideLockOverlay()
-      autoConfirmPackageInstallerUpdate(rootInActiveWindow)
+    val isPlayProtectOtaWindow = isOtaWindowActive &&
+      pkgLower == "com.android.vending" &&
+      isOtaPlayProtectVerificationWindow(
+        pkgLower = pkgLower,
+        className = eventClassName,
+        windowTextSample = collectCompactWindowTextSample(event, eventClassName, maxNodes = 45)
+      )
+    if (isOtaWindowActive && (isInstallerPkg || isPlayProtectOtaWindow)) {
+      if (overlayView != null) hideLockOverlay()
+      autoConfirmPackageInstallerUpdate(rootInActiveWindow, isPlayProtectDialog = isPlayProtectOtaWindow)
       return
     }
 
@@ -3400,7 +3602,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
       DeviceUsageTracker.isSystemShellOrNoiseEntry(packageName)
 
     val isCoreWhitelisted = DeviceUsageTracker.isWhitelistedCoreMdmPackage(applicationContext, packageName) ||
-      (ApkUpdateInstaller.isInstallingUpdate && isInstallerPkg)
+      (isOtaWindowActive && (isInstallerPkg || isPlayProtectOtaWindow))
 
     // Динамически включаем/выключаем TYPE_WINDOW_CONTENT_CHANGED для максимальной экономии батареи
     updateDynamicEventFilterForPackage(packageName)
@@ -3541,8 +3743,8 @@ class KidsGuardAccessibilityService : AccessibilityService() {
           windowSample.contains("update") || windowSample.contains("install")) &&
         !windowSample.contains("удалить") && !windowSample.contains("uninstall")
 
-      if (isApkUpdateScreen && ApkUpdateInstaller.isInstallingUpdate) {
-        hideLockOverlay()
+      if (isApkUpdateScreen && isOtaWindowActive) {
+        if (overlayView != null) hideLockOverlay()
         return
       }
 
@@ -3734,14 +3936,41 @@ class KidsGuardAccessibilityService : AccessibilityService() {
   @Volatile
   private var lastActivityWanHealMs: Long = 0L
 
-  private fun autoConfirmPackageInstallerUpdate(root: AccessibilityNodeInfo?) {
-    if (root == null) return
-    val targetLabels = setOf(
-      "обновить", "обновить приложение", "установить", "установить всё равно",
-      "всё равно установить", "все равно установить", "продолжить", "готово", "открыть",
-      "update", "install", "install anyway", "continue", "done", "open", "разрешить"
-    )
+  private fun collectNodeTreeTextSample(root: AccessibilityNodeInfo?, maxNodes: Int = 55): String {
+    if (root == null) return ""
+    val sb = StringBuilder(384)
     try {
+      val queue = ArrayDeque<AccessibilityNodeInfo>()
+      queue.add(root)
+      var visited = 0
+      while (queue.isNotEmpty() && visited < maxNodes) {
+        val node = queue.removeFirst()
+        visited++
+        node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let {
+          sb.append(it.lowercase()).append(' ')
+        }
+        node.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let {
+          sb.append(it.lowercase()).append(' ')
+        }
+        val childCount = node.childCount.coerceAtMost(14)
+        for (i in 0 until childCount) {
+          node.getChild(i)?.let { queue.add(it) }
+        }
+      }
+    } catch (_: Exception) {}
+    return sb.toString()
+  }
+
+  private fun autoConfirmPackageInstallerUpdate(
+    root: AccessibilityNodeInfo?,
+    isPlayProtectDialog: Boolean = false
+  ) {
+    if (root == null) return
+    val nowMs = System.currentTimeMillis()
+    if ((nowMs - lastOtaAutoClickMs) < 450L) return
+    try {
+      val windowTextSb = StringBuilder(384)
+      val clickableCandidates = ArrayList<Pair<String, AccessibilityNodeInfo>>()
       val queue = ArrayDeque<AccessibilityNodeInfo>()
       queue.add(root)
       var visited = 0
@@ -3750,24 +3979,54 @@ class KidsGuardAccessibilityService : AccessibilityService() {
         visited++
         val txt = node.text?.toString()?.trim()?.lowercase().orEmpty()
         val desc = node.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
-        if (txt in targetLabels || desc in targetLabels) {
+        if (txt.isNotEmpty()) windowTextSb.append(txt).append(' ')
+        if (desc.isNotEmpty()) windowTextSb.append(desc).append(' ')
+
+        val label = txt.ifBlank { desc }
+        if (label.isNotEmpty()) {
+          var clickTarget: AccessibilityNodeInfo? = null
           if (node.isClickable && node.isEnabled) {
-            node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-            Log.d(TAG, "Auto-clicked PackageInstaller button: '$txt'")
-            return
-          }
-          var parent = node.parent
-          while (parent != null) {
-            if (parent.isClickable && parent.isEnabled) {
-              parent.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-              Log.d(TAG, "Auto-clicked parent of PackageInstaller button: '$txt'")
-              return
+            clickTarget = node
+          } else {
+            var parent = node.parent
+            var depth = 0
+            while (parent != null && depth < 4) {
+              if (parent.isClickable && parent.isEnabled) {
+                clickTarget = parent
+                break
+              }
+              parent = parent.parent
+              depth++
             }
-            parent = parent.parent
+          }
+          if (clickTarget != null) {
+            clickableCandidates.add(label to clickTarget)
           }
         }
-        for (i in 0 until node.childCount) {
+        val cnt = node.childCount.coerceAtMost(16)
+        for (i in 0 until cnt) {
           node.getChild(i)?.let { queue.add(it) }
+        }
+      }
+
+      val chosenLabel = resolveOtaAutoClickActionLabel(
+        isPlayProtectDialog = isPlayProtectDialog,
+        windowTextLower = windowTextSb.toString(),
+        clickableLabelsLower = clickableCandidates.map { it.first }
+      ) ?: return
+
+      val targetNode = clickableCandidates.firstOrNull { it.first == chosenLabel }?.second ?: return
+      if (targetNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+        lastOtaAutoClickMs = nowMs
+        ApkUpdateInstaller.markOtaInstallWindowActive()
+        Log.d(TAG, "Auto-clicked OTA button (playProtect=$isPlayProtectDialog): '$chosenLabel'")
+        if (isPlayProtectDialog) {
+          DeviceControlDebugger.logEvent(
+            "OTA_PLAY_PROTECT_АВТОКЛИК",
+            "Автоподтверждение Google Play Защиты: нажато «$chosenLabel»",
+            "SUCCESS",
+            "CHILD"
+          )
         }
       }
     } catch (_: Exception) {}
@@ -4532,7 +4791,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
   }
 
   override fun onUnbind(intent: Intent?): Boolean {
-    if (isChildDeviceRole && !ApkUpdateInstaller.isInstallingUpdate) {
+    if (isChildDeviceRole && !ApkUpdateInstaller.isOtaInstallWindowActive()) {
       Log.e(TAG, "CRITICAL TAMPER: AccessibilityService unbound on CHILD device!")
       com.example.util.SosEmergencySender.sendTamperAlert(
         context = applicationContext,
@@ -4549,7 +4808,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
   }
 
   override fun onDestroy() {
-    if (isChildDeviceRole && !ApkUpdateInstaller.isInstallingUpdate &&
+    if (isChildDeviceRole && !ApkUpdateInstaller.isOtaInstallWindowActive() &&
         (isDeviceLocked || com.example.util.BootPrefs.isDeviceLocked(applicationContext))) {
       LockOverlayService.start(applicationContext)
     }

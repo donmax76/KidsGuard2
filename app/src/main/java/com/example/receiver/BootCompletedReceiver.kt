@@ -47,8 +47,8 @@ class BootCompletedReceiver : BroadcastReceiver() {
       when (status) {
         PackageInstaller.STATUS_PENDING_USER_ACTION -> {
           // System requires confirmation dialog (when not provisioned as Device Owner);
-          // launch it cleanly and let KidsGuardAccessibilityService auto-click "Обновить"/"Установить" in <250ms!
-          ApkUpdateInstaller.isInstallingUpdate = true
+          // launch it cleanly and let KidsGuardAccessibilityService auto-click installer & Play Protect!
+          ApkUpdateInstaller.markOtaInstallWindowActive()
           val confirmIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
           } else {
@@ -79,16 +79,31 @@ class BootCompletedReceiver : BroadcastReceiver() {
           }
         }
         PackageInstaller.STATUS_SUCCESS -> {
-          ApkUpdateInstaller.isInstallingUpdate = false
+          ApkUpdateInstaller.clearOtaInstallWindow()
           com.example.util.ChildUpdatePromptOverlay.clearPendingReadyUpdate(appContext)
           Log.i(TAG, "OTA PackageInstaller STATUS_SUCCESS! Restoring child services & reporting new version.")
           restoreServicesAndNotifyParentAfterUpdate(appContext, isPackageReplacedOrSuccess = true)
         }
         else -> {
-          ApkUpdateInstaller.isInstallingUpdate = false
-          Log.e(TAG, "OTA PackageInstaller FAILED: status=$status ($statusName), msg='$statusMessage' -> Falling back to ACTION_VIEW installer")
-          notifyParentOfOtaError(appContext, statusName, statusMessage)
-          ApkUpdateInstaller.launchActionViewFallback(appContext)
+          ApkUpdateInstaller.clearOtaInstallWindow()
+          val allowAutoFallback = ApkUpdateInstaller.shouldFallbackToActionViewOnInstallerFailure(status, statusMessage)
+          val isVerifyAbort = ApkUpdateInstaller.isPlayProtectVerificationAbort(status, statusMessage)
+          Log.e(
+            TAG,
+            "OTA PackageInstaller FAILED: status=$status ($statusName), msg='$statusMessage' (allowFallback=$allowAutoFallback, verifyAbort=$isVerifyAbort)"
+          )
+          notifyParentOfOtaError(appContext, status, statusName, statusMessage)
+          if (allowAutoFallback) {
+            ApkUpdateInstaller.launchActionViewFallback(appContext)
+          } else {
+            DeviceControlDebugger.logEvent(
+              "OTA_ПРОВЕРКА_ПРЕРВАНА",
+              "Установка прервана проверкой системы ($statusName). Показана карточка повтора без зацикливания.",
+              "WARNING",
+              "CHILD"
+            )
+            com.example.util.ChildUpdatePromptOverlay.showRetryAfterVerificationAbort(appContext)
+          }
         }
       }
       return
@@ -114,7 +129,7 @@ class BootCompletedReceiver : BroadcastReceiver() {
       isSelfPackageReplaced
 
     if (isRecoveryEvent) {
-      ApkUpdateInstaller.isInstallingUpdate = false
+      ApkUpdateInstaller.clearOtaInstallWindow()
       Log.i(TAG, "Recovery event ($action). Restoring Accessibility Service & 24/7 KidsGuard protection with v${BuildConfig.VERSION_NAME}.")
 
       // Всегда ставим персистентный системный JobScheduler (переживает 0% разряд и ждёт Wi-Fi/4G!)
@@ -228,7 +243,12 @@ class BootCompletedReceiver : BroadcastReceiver() {
     else -> "STATUS_UNKNOWN_$status"
   }
 
-  private fun notifyParentOfOtaError(appContext: Context, statusName: String, statusMessage: String) {
+  private fun notifyParentOfOtaError(
+    appContext: Context,
+    status: Int,
+    statusName: String,
+    statusMessage: String
+  ) {
     CoroutineScope(Dispatchers.IO).launch {
       try {
         val dao = KidsGuardDatabase.getDatabase(appContext).kidsGuardDao()
@@ -237,11 +257,17 @@ class BootCompletedReceiver : BroadcastReceiver() {
           ?: cfg?.currentActiveChildId?.takeIf { it > 0L }
           ?: 1L
         dao.setChildUpdatePending(cid, false)
+        val isVerifyAbort = ApkUpdateInstaller.isPlayProtectVerificationAbort(status, statusMessage)
+        val humanMsg = if (isVerifyAbort) {
+          "Google Play Защита прервала проверку установки ($statusName). На телефоне ребёнка показана карточка «Повторить установку» с подсказкой («Подробнее» → «Всё равно установить»). Подробности: $statusMessage"
+        } else {
+          "При установке APK через PackageInstaller получен статус $statusName: $statusMessage"
+        }
         val alert = AlertNotificationEntity(
           childId = cid,
           type = "OTA_INSTALL_ERROR",
-          title = "⚠️ Диагностика OTA ($statusName)",
-          message = "При установке APK через PackageInstaller получен статус $statusName: $statusMessage",
+          title = if (isVerifyAbort) "⚠️ Play Защита прервала обновление" else "⚠️ Диагностика OTA ($statusName)",
+          message = humanMsg,
           extraPayload = BuildConfig.VERSION_NAME,
           timestamp = System.currentTimeMillis()
         )
