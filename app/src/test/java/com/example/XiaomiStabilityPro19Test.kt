@@ -540,4 +540,88 @@ class XiaomiStabilityPro19Test {
       )
     )
   }
+
+  @Test
+  fun crashSummaryAndTraceEnrichmentReplaceGenericCrashLabel() {
+    val formatted = com.example.util.XiaomiDiagnosticsHelper.formatUncaughtCrashSummary(
+      throwableClass = "java.lang.IllegalStateException",
+      message = "Not allowed to start service Intent",
+      topAppFrame = "KidsGuardBackgroundService.kt:2580 (start)",
+      threadName = "main"
+    )
+    assertTrue(formatted.startsWith("Сбой: IllegalStateException"))
+    assertTrue(formatted.contains("Not allowed to start service"))
+    assertTrue(formatted.contains("KidsGuardBackgroundService.kt:2580"))
+    assertTrue(formatted.length <= 235)
+
+    // Matching persisted crash replaces vague "(crash)" text
+    val crashRecord = com.example.util.XiaomiDiagnosticsHelper.PersistedCrashRecord(
+      timestampMs = 5_000_000L,
+      summary = formatted
+    )
+    val enriched = com.example.util.XiaomiDiagnosticsHelper.enrichExitReasonWithCrashDetails(
+      reasonCode = 4, // REASON_CRASH
+      baseHumanRu = "Произошёл сбой приложения (crash)",
+      exitTsMs = 5_002_000L,
+      persistedCrash = crashRecord,
+      traceSummary = null
+    )
+    assertEquals(formatted, enriched)
+
+    // When no persisted crash matches, traceInputStream parser extracts exception + app frame
+    val sampleTrace = """
+      Process: com.example.kidsguard, PID: 1234
+      java.lang.NullPointerException: Attempt to invoke virtual method on a null object
+          at android.os.Handler.dispatchMessage(Handler.java:106)
+          at com.example.data.cloud.DirectP2pSocketEngine.startEngine(DirectP2pSocketEngine.kt:412)
+    """.trimIndent()
+    val extracted = com.example.util.XiaomiDiagnosticsHelper.extractCrashSummaryFromTraceText(sampleTrace)
+    assertTrue(extracted != null && extracted.contains("NullPointerException") && extracted.contains("DirectP2pSocketEngine.kt:412"))
+
+    val enrichedFromTrace = com.example.util.XiaomiDiagnosticsHelper.enrichExitReasonWithCrashDetails(
+      reasonCode = 4,
+      baseHumanRu = "Произошёл сбой приложения (crash)",
+      exitTsMs = 9_000_000L,
+      persistedCrash = null,
+      traceSummary = extracted
+    )
+    assertTrue(enrichedFromTrace.startsWith("Сбой:"))
+    assertTrue(enrichedFromTrace.contains("NullPointerException"))
+  }
+
+  @Test
+  fun xiaomiProtectionErrorSummaryLogsOnlyRealIssuesWithStableFingerprint() {
+    val healthy = com.example.util.XiaomiDiagnosticsHelper.DeviceHealthSnapshot(
+      isXiaomi = true,
+      batteryOptIgnored = true,
+      powerSaveMode = false,
+      backgroundRestricted = false,
+      a11yEnabled = true,
+      networkType = "WIFI",
+      lastExitReasonCode = 10, // REASON_PACKAGE_UPDATED
+      lastExitReasonText = "Штатный перезапуск после обновления KidsGuard",
+      lastExitAtMs = 1_000_000L
+    )
+    assertEquals(
+      null,
+      com.example.util.XiaomiDiagnosticsHelper.buildXiaomiProtectionErrorSummary(healthy, childId = 2L)
+    )
+
+    val crashSnap = healthy.copy(
+      lastExitReasonCode = 4,
+      lastExitReasonText = "Сбой: NullPointerException @ DirectP2pSocketEngine.kt:412",
+      batteryOptIgnored = false
+    )
+    val err1 = com.example.util.XiaomiDiagnosticsHelper.buildXiaomiProtectionErrorSummary(crashSnap, childId = 2L)
+    val err2 = com.example.util.XiaomiDiagnosticsHelper.buildXiaomiProtectionErrorSummary(crashSnap, childId = 2L)
+    assertTrue(err1 != null && err2 != null)
+    assertEquals(err1!!.first, err2!!.first)
+    assertTrue(err1.second.contains("NullPointerException"))
+    assertTrue(err1.second.contains("Батарея ограничена"))
+
+    val a11yOffSnap = crashSnap.copy(a11yEnabled = false)
+    val err3 = com.example.util.XiaomiDiagnosticsHelper.buildXiaomiProtectionErrorSummary(a11yOffSnap, childId = 2L)
+    assertTrue(err3 != null && err3.first != err1.first)
+    assertTrue(err3!!.second.contains("Спец. возможности ВЫКЛ"))
+  }
 }

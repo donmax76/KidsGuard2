@@ -23,6 +23,8 @@ class KidsGuardApplication : Application() {
     super.onCreate()
     try {
       val appCtx = applicationContext
+      com.example.util.DeviceControlDebugger.init(appCtx)
+      installGlobalCrashRecorder(appCtx)
       DirectP2pSocketEngine.appContext = appCtx
       if (com.example.location.LiveLocationTracker.isEmulator()) return
 
@@ -51,7 +53,26 @@ class KidsGuardApplication : Application() {
     }
   }
 
+  private fun installGlobalCrashRecorder(appCtx: android.content.Context) {
+    try {
+      if (crashHandlerInstalled) return
+      crashHandlerInstalled = true
+      val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
+      Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+        try {
+          com.example.util.XiaomiDiagnosticsHelper.recordUncaughtException(appCtx, thread, throwable)
+        } catch (_: Throwable) {}
+        try {
+          previousHandler?.uncaughtException(thread, throwable)
+        } catch (_: Throwable) {}
+      }
+    } catch (_: Exception) {}
+  }
+
   companion object {
+    @Volatile
+    private var crashHandlerInstalled = false
+
     internal fun shouldStartForegroundServiceFromApplicationOnCreate(): Boolean = false
   }
 }

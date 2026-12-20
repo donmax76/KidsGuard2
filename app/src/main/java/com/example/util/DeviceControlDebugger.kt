@@ -142,6 +142,21 @@ object DeviceControlDebugger {
     forceLogInternal(action, details, status, source, appVersion)
   }
 
+  /**
+   * Pro 21: Немедленная синхронная запись критического события (сбой/crash или ошибка защиты Xiaomi)
+   * с принудительным сбросом на диск, чтобы запись не потерялась при завершении процесса.
+   */
+  fun logEventImmediate(
+    action: String,
+    details: String,
+    status: String = "ERROR",
+    source: String = "CHILD",
+    appVersion: String = BuildConfig.VERSION_NAME
+  ) {
+    if (!_isLoggingEnabled.value) return
+    forceLogInternal(action, details, status, source, appVersion, forceFlushDisk = true)
+  }
+
   internal fun formatA11ySnapshotLabel(
     a11yLive: Boolean,
     a11ySettingInSecure: Boolean,
@@ -269,7 +284,7 @@ object DeviceControlDebugger {
       timestamp = now,
       tag = TAG,
       action = action,
-      details = details.take(240),
+      details = details.take(360),
       status = status,
       source = source,
       appVersion = appVersion.ifBlank { BuildConfig.VERSION_NAME }

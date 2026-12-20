@@ -118,6 +118,7 @@ object FirestoreCloudBridge {
   private val lastParentA11yAlertByChild = ConcurrentHashMap<Long, Long>()
   private val firstA11yOffSeenByChild = ConcurrentHashMap<Long, Long>()
   private val lastCommandWriteTs = ConcurrentHashMap<String, Long>()
+  private val lastLoggedXiaomiErrorFingerprintByChild = ConcurrentHashMap<Long, String>()
 
   /**
    * Pro 19: Анти-дребезг предупреждения «Спец. возможности отключены» на стороне родителя.
@@ -1233,6 +1234,27 @@ object FirestoreCloudBridge {
     updatedHealth[childId] = healthSnap
     _xiaomiHealthByChildFlow.value = updatedHealth
     _cloudConnectedFlow.value = true
+
+    // Pro 21: Автоматически пишем ошибки и сбои из панели «Состояние защиты Xiaomi» в журнал диагностики родителя
+    try {
+      val errPair = XiaomiDiagnosticsHelper.buildXiaomiProtectionErrorSummary(healthSnap, childId)
+      if (errPair != null) {
+        val (fingerprint, errDetails) = errPair
+        val prevFp = lastLoggedXiaomiErrorFingerprintByChild[childId]
+        if (prevFp != fingerprint) {
+          lastLoggedXiaomiErrorFingerprintByChild[childId] = fingerprint
+          val isCritical = lastExitCode == 4 || lastExitCode == 5 || lastExitCode == 6 || !effectiveA11yForUi
+          DeviceControlDebugger.logEventImmediate(
+            action = "ЗАЩИТА_XIAOMI_ОШИБКА",
+            details = errDetails,
+            status = if (isCritical) "ERROR" else "WARNING",
+            source = "PARENT"
+          )
+        }
+      } else {
+        lastLoggedXiaomiErrorFingerprintByChild.remove(childId)
+      }
+    } catch (_: Exception) {}
 
     if (cloudGpsDiagCode.isNotBlank() || cloudGpsDiagLabel.isNotBlank()) {
       ChildPowerStats.updateFromFirestoreDiag(

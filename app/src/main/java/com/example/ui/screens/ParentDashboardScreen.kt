@@ -294,26 +294,39 @@ fun ParentDashboardScreen(
       }
     }
 
-    // Pro 15: Компактная карточка диагностики сна и Xiaomi (ApplicationExitInfo + состояние батареи/фона)
+    // Pro 21: Раскрываемая карточка диагностики сна и Xiaomi (ApplicationExitInfo + расшифровка сбоев + запись в журнал)
     if (hasChildren && currentChild != null && activeXiaomiHealth != null) {
       item {
         val h = activeXiaomiHealth
+        var isXiaomiHealthExpanded by remember(currentChild.id) { mutableStateOf(false) }
+        val isCrashExit = h.lastExitReasonCode == 4 || h.lastExitReasonCode == 5 || h.lastExitReasonCode == 6
+        val isAbnormalExit = h.lastExitReasonCode != 0 && h.lastExitReasonCode != 10
         val hasPowerWarning = !h.batteryOptIgnored || h.powerSaveMode || h.backgroundRestricted || !h.a11yEnabled
+        val hasAnyIssue = hasPowerWarning || isAbnormalExit
         val exitTimeStr = if (h.lastExitAtMs > 0L) {
           " (" + java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date(h.lastExitAtMs)) + ")"
         } else ""
+        val exitFullDateStr = if (h.lastExitAtMs > 0L) {
+          java.text.SimpleDateFormat("dd.MM HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date(h.lastExitAtMs))
+        } else "нет данных"
         val netLabel = when (h.networkType) {
           "WIFI" -> "Wi-Fi"
           "CELLULAR" -> "4G/Мобильная"
           else -> "Нет сети"
         }
         Card(
-          modifier = Modifier.fillMaxWidth(),
+          modifier = Modifier
+            .fillMaxWidth()
+            .clickable { isXiaomiHealthExpanded = !isXiaomiHealthExpanded },
           shape = RoundedCornerShape(16.dp),
           colors = CardDefaults.cardColors(containerColor = Slate900),
           border = androidx.compose.foundation.BorderStroke(
             1.dp,
-            if (hasPowerWarning) AmberWarning.copy(alpha = 0.5f) else CyanLight.copy(alpha = 0.25f)
+            when {
+              isCrashExit -> RoseLock.copy(alpha = 0.65f)
+              hasAnyIssue -> AmberWarning.copy(alpha = 0.55f)
+              else -> CyanLight.copy(alpha = 0.25f)
+            }
           )
         ) {
           Column(
@@ -329,19 +342,37 @@ fun ParentDashboardScreen(
                 text = if (h.isXiaomi) "🛡️ Состояние защиты Xiaomi" else "🛡️ Состояние фоновой связи",
                 color = Color.White,
                 fontWeight = FontWeight.Bold,
-                fontSize = 13.sp
+                fontSize = 13.sp,
+                modifier = Modifier.weight(1f)
               )
-              Text(
-                text = "☁️ Firebase • $netLabel",
-                color = CyanLight,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold
-              )
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+              ) {
+                Text(
+                  text = "☁️ Firebase • $netLabel",
+                  color = CyanLight,
+                  fontSize = 11.sp,
+                  fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                  text = if (isXiaomiHealthExpanded) "▲" else "▼",
+                  color = if (hasAnyIssue) AmberWarning else Slate400,
+                  fontSize = 10.sp,
+                  fontWeight = FontWeight.Bold
+                )
+              }
             }
             Text(
               text = "Причина последней паузы: ${h.lastExitReasonText}$exitTimeStr",
-              color = if (h.lastExitReasonCode != 0 && h.lastExitReasonCode != 10) AmberWarning else Slate200,
-              fontSize = 12.sp
+              color = when {
+                isCrashExit -> RoseLock
+                isAbnormalExit -> AmberWarning
+                else -> Slate200
+              },
+              fontSize = 12.sp,
+              maxLines = if (isXiaomiHealthExpanded) 10 else 2,
+              overflow = TextOverflow.Ellipsis
             )
             Row(
               modifier = Modifier.fillMaxWidth(),
@@ -363,6 +394,51 @@ fun ParentDashboardScreen(
                   color = AmberWarning,
                   fontSize = 11.sp
                 )
+              }
+            }
+
+            androidx.compose.animation.AnimatedVisibility(visible = isXiaomiHealthExpanded) {
+              Column(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .padding(top = 6.dp)
+                  .clip(RoundedCornerShape(10.dp))
+                  .background(Slate800.copy(alpha = 0.7f))
+                  .padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+              ) {
+                Text(
+                  text = "Подробности диагностики (код #${h.lastExitReasonCode}, время: $exitFullDateStr)",
+                  color = CyanLight,
+                  fontSize = 10.5.sp,
+                  fontWeight = FontWeight.Bold
+                )
+                if (isCrashExit) {
+                  Text(
+                    text = if (h.lastExitReasonText.contains("Сбой:", ignoreCase = true)) {
+                      "Точная причина падения записана выше и сохранена в журнале диагностики (ЗАЩИТА_XIAOMI_ОШИБКА / СБОЙ_ПРИЛОЖЕНИЯ)."
+                    } else {
+                      "Этот сбой произошёл до обновления на Pro 21 — при следующем сбое здесь и в логах появится точный класс ошибки и строка кода."
+                    },
+                    color = Slate200,
+                    fontSize = 10.5.sp,
+                    lineHeight = 14.sp
+                  )
+                }
+                Text(
+                  text = "Питание: ${if (h.batteryOptIgnored) "Нет ограничений" else "Ограничено"} • Фон: ${if (h.backgroundRestricted) "Ограничен" else "Разрешён"} • Энергосбережение: ${if (h.powerSaveMode) "ВКЛ" else "ВЫКЛ"}",
+                  color = Slate200,
+                  fontSize = 10.5.sp,
+                  lineHeight = 14.sp
+                )
+                if (hasAnyIssue) {
+                  Text(
+                    text = "✓ Все ошибки из этой панели автоматически фиксируются в журнале диагностики.",
+                    color = EmeraldShieldLight,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Medium
+                  )
+                }
               }
             }
           }

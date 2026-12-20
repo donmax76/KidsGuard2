@@ -110,6 +110,7 @@ fun LiveMapScreen(
   modifier: Modifier = Modifier
 ) {
   var isAddZoneDialogVisible by remember { mutableStateOf(false) }
+  var isTopPanelExpanded by remember { mutableStateOf(false) }
   var isBottomPanelExpanded by remember { mutableStateOf(false) }
   // 0 = История перемещений 24ч, 1 = Геозоны
   var activePanelTab by remember { mutableIntStateOf(0) }
@@ -298,18 +299,21 @@ fun LiveMapScreen(
       modifier = Modifier.fillMaxSize()
     )
 
-    // 2. Top Header HUD with clear GPS telemetry & 24h Route Toggle
+    // 2. Pro 21: Раздвижная верхняя панель GPS и телеметрии (свёрнута по умолчанию для максимального обзора карты)
     Card(
       modifier = Modifier
         .align(Alignment.TopCenter)
-        .padding(horizontal = 14.dp, vertical = 10.dp)
+        .padding(horizontal = 12.dp, vertical = 8.dp)
         .fillMaxWidth()
         .testTag("map_telemetry_hud"),
       shape = RoundedCornerShape(18.dp),
       colors = CardDefaults.cardColors(containerColor = Slate900.copy(alpha = 0.94f)),
-      border = androidx.compose.foundation.BorderStroke(1.dp, CyanLight.copy(alpha = 0.45f))
+      border = androidx.compose.foundation.BorderStroke(
+        1.dp,
+        if (isTopPanelExpanded) CyanLight.copy(alpha = 0.55f) else CyanLight.copy(alpha = 0.35f)
+      )
     ) {
-      Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+      Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
         if (child == null) {
           Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -324,18 +328,28 @@ fun LiveMapScreen(
             )
           }
         } else {
+          val gpsEnabled = child.gpsTrackingEnabled
+          val netLocEnabled = child.networkLocationEnabled
+
+          // Компактная всегда видимая шапка (нажатие плавно разворачивает/сворачивает панель GPS)
           Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+              .fillMaxWidth()
+              .clickable { isTopPanelExpanded = !isTopPanelExpanded }
+              .testTag("map_top_panel_header"),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
           ) {
             Row(
+              modifier = Modifier
+                .weight(1f)
+                .padding(end = 6.dp),
               verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(8.dp)
+              horizontalArrangement = Arrangement.spacedBy(7.dp)
             ) {
               Box(
                 modifier = Modifier
-                  .size(10.dp)
+                  .size(9.dp)
                   .clip(CircleShape)
                   .background(if (effectiveLat != 0.0) EmeraldShield else Color(0xFFF59E0B))
               )
@@ -343,57 +357,74 @@ fun LiveMapScreen(
                 text = "${child.name} • $lastUpdatedTime",
                 color = Color.White,
                 fontWeight = FontWeight.Bold,
-                fontSize = 14.sp
+                fontSize = 13.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
               )
             }
 
             Row(
               verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(6.dp)
+              horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
-              // Toggle 24h Route Trail on Map
+              // Мини-индикаторы состояния GPS и Сети прямо в свёрнутой шапке
               Box(
                 modifier = Modifier
-                  .clip(RoundedCornerShape(8.dp))
-                  .background(if (showRouteTrailOnMap) CyanContainer else Slate800)
-                  .border(1.dp, if (showRouteTrailOnMap) CyanLight else Slate400.copy(alpha = 0.3f), RoundedCornerShape(8.dp))
-                  .clickable { showRouteTrailOnMap = !showRouteTrailOnMap }
-                  .padding(horizontal = 7.dp, vertical = 3.dp)
+                  .clip(RoundedCornerShape(6.dp))
+                  .background(if (gpsEnabled) EmeraldShield.copy(alpha = 0.22f) else Slate800)
+                  .border(
+                    1.dp,
+                    if (gpsEnabled) EmeraldShield.copy(alpha = 0.7f) else AmberWarning.copy(alpha = 0.45f),
+                    RoundedCornerShape(6.dp)
+                  )
+                  .padding(horizontal = 5.dp, vertical = 2.dp)
               ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                  Icon(
-                    imageVector = Icons.Default.Timeline,
-                    contentDescription = "Линия маршрута 24ч",
-                    tint = if (showRouteTrailOnMap) CyanLight else Slate400,
-                    modifier = Modifier.size(12.dp)
+                Text(
+                  text = if (gpsEnabled) "GPS" else "GPS✕",
+                  color = if (gpsEnabled) EmeraldShieldLight else AmberWarning,
+                  fontSize = 9.5.sp,
+                  fontWeight = FontWeight.Bold,
+                  maxLines = 1
+                )
+              }
+
+              Box(
+                modifier = Modifier
+                  .clip(RoundedCornerShape(6.dp))
+                  .background(if (netLocEnabled) CyanContainer else Slate800)
+                  .border(
+                    1.dp,
+                    if (netLocEnabled) CyanLight.copy(alpha = 0.7f) else Slate400.copy(alpha = 0.35f),
+                    RoundedCornerShape(6.dp)
                   )
-                  Text(
-                    text = if (showRouteTrailOnMap) "Трек 24ч" else "Скрыт",
-                    color = if (showRouteTrailOnMap) CyanLight else Slate400,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1
-                  )
-                }
+                  .padding(horizontal = 5.dp, vertical = 2.dp)
+              ) {
+                Text(
+                  text = if (netLocEnabled) "Сеть" else "Сеть✕",
+                  color = if (netLocEnabled) CyanLight else Slate400,
+                  fontSize = 9.5.sp,
+                  fontWeight = FontWeight.Bold,
+                  maxLines = 1
+                )
               }
 
               Box(
                 modifier = Modifier
                   .clip(RoundedCornerShape(6.dp))
                   .background(if (batteryPercent > 20) EmeraldShield.copy(alpha = 0.2f) else if (batteryPercent in 1..20) RoseLock.copy(alpha = 0.2f) else Slate800)
-                  .padding(horizontal = 6.dp, vertical = 2.dp)
+                  .padding(horizontal = 5.dp, vertical = 2.dp)
               ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                   Icon(
                     imageVector = Icons.Default.BatteryChargingFull,
                     contentDescription = null,
                     tint = if (batteryPercent > 20) EmeraldShieldLight else if (batteryPercent in 1..20) RoseLock else AmberWarning,
-                    modifier = Modifier.size(12.dp)
+                    modifier = Modifier.size(11.dp)
                   )
                   Text(
                     text = if (batteryPercent in 1..100) "$batteryPercent%" else "—%",
                     color = if (batteryPercent > 20) EmeraldShieldLight else if (batteryPercent in 1..20) RoseLock else AmberWarning,
-                    fontSize = 10.sp,
+                    fontSize = 9.5.sp,
                     fontWeight = FontWeight.Bold
                   )
                 }
@@ -404,269 +435,341 @@ fun LiveMapScreen(
                   selectedHistoryPoint = null
                   onRefreshLocation()
                 },
-                modifier = Modifier.size(28.dp)
+                modifier = Modifier.size(26.dp)
               ) {
-                Icon(Icons.Default.Refresh, contentDescription = "Обновить координаты", tint = CyanLight, modifier = Modifier.size(18.dp))
+                Icon(Icons.Default.Refresh, contentDescription = "Обновить координаты", tint = CyanLight, modifier = Modifier.size(16.dp))
               }
-            }
-          }
 
-          // Pro 17: Две независимые кнопки режимов геолокации прямо на экране карты!
-          Spacer(modifier = Modifier.height(6.dp))
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
-          ) {
-            val gpsEnabled = child.gpsTrackingEnabled
-            val netLocEnabled = child.networkLocationEnabled
-            Box(
-              modifier = Modifier
-                .weight(1f)
-                .clip(RoundedCornerShape(9.dp))
-                .background(if (gpsEnabled) EmeraldShield.copy(alpha = 0.22f) else AmberWarning.copy(alpha = 0.14f))
-                .border(1.dp, if (gpsEnabled) EmeraldShield else AmberWarning.copy(alpha = 0.65f), RoundedCornerShape(9.dp))
-                .clickable { onToggleGpsTracking(child.id) }
-                .padding(horizontal = 8.dp, vertical = 5.dp)
-                .testTag("map_toggle_gps_tracking_chip"),
-              contentAlignment = Alignment.Center
-            ) {
-              Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+              Box(
+                modifier = Modifier
+                  .size(26.dp)
+                  .clip(CircleShape)
+                  .background(Slate800)
+                  .border(1.dp, CyanLight.copy(alpha = 0.45f), CircleShape)
+                  .clickable { isTopPanelExpanded = !isTopPanelExpanded }
+                  .testTag("map_top_panel_toggle_btn"),
+                contentAlignment = Alignment.Center
+              ) {
                 Icon(
-                  imageVector = if (gpsEnabled) Icons.Default.LocationOn else Icons.Default.LocationOff,
-                  contentDescription = "Вкл/Выкл GPS (спутники)",
-                  tint = if (gpsEnabled) EmeraldShieldLight else AmberWarning,
-                  modifier = Modifier.size(13.dp)
-                )
-                Text(
-                  text = if (gpsEnabled) "🛰️ GPS ВКЛ" else "🛰️ GPS ВЫКЛ",
-                  color = if (gpsEnabled) EmeraldShieldLight else AmberWarning,
-                  fontSize = 11.sp,
-                  fontWeight = FontWeight.Bold,
-                  maxLines = 1,
-                  overflow = TextOverflow.Ellipsis
+                  imageVector = if (isTopPanelExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                  contentDescription = if (isTopPanelExpanded) "Свернуть панель GPS" else "Развернуть панель GPS",
+                  tint = CyanLight,
+                  modifier = Modifier.size(18.dp)
                 )
               }
             }
+          }
 
-            Box(
-              modifier = Modifier
-                .weight(1f)
-                .clip(RoundedCornerShape(9.dp))
-                .background(if (netLocEnabled) CyanContainer else Slate800)
-                .border(1.dp, if (netLocEnabled) CyanLight else Slate400.copy(alpha = 0.45f), RoundedCornerShape(9.dp))
-                .clickable { onToggleNetworkLocation(child.id) }
-                .padding(horizontal = 8.dp, vertical = 5.dp)
-                .testTag("map_toggle_network_location_chip"),
-              contentAlignment = Alignment.Center
+          // Компактная строка выбранной точки истории при свёрнутой верхней панели
+          if (!isTopPanelExpanded && selectedHistoryPoint != null) {
+            val selTime = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(selectedHistoryPoint!!.timestamp))
+            Spacer(modifier = Modifier.height(4.dp))
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically
             ) {
               Text(
-                text = if (netLocEnabled) "📶 Сеть/Вышки ВКЛ" else "📶 Сеть/Вышки ВЫКЛ",
-                color = if (netLocEnabled) CyanLight else Slate400,
+                text = "🕒 $selTime • ${selectedHistoryPoint!!.title}",
+                color = AmberWarning,
                 fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f).padding(end = 8.dp)
               )
-            }
-          }
-
-          Spacer(modifier = Modifier.height(4.dp))
-
-          Box(
-            modifier = Modifier
-              .fillMaxWidth()
-              .height(34.dp),
-            contentAlignment = Alignment.CenterStart
-          ) {
-            Text(
-              text = if (selectedHistoryPoint != null) {
-                val selTime = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(selectedHistoryPoint!!.timestamp))
-                "🕒 Точка в $selTime: ${selectedHistoryPoint!!.title}"
-              } else {
-                effectiveAddress
-              },
-              color = if (selectedHistoryPoint != null) AmberWarning else Slate200,
-              fontSize = 12.sp,
-              lineHeight = 15.sp,
-              fontWeight = FontWeight.Medium,
-              maxLines = 2,
-              overflow = TextOverflow.Ellipsis
-            )
-          }
-
-          Spacer(modifier = Modifier.height(2.dp))
-
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-          ) {
-            Text(
-              text = if (effectiveLat != 0.0) "GPS: %.5f, %.5f".format(effectiveLat, effectiveLng) else "Ожидание спутников GPS...",
-              color = Slate400,
-              fontSize = 10.sp
-            )
-            if (selectedHistoryPoint != null) {
               Text(
-                text = "Вернуться к LIVE →",
+                text = "LIVE →",
                 color = CyanLight,
-                fontSize = 10.sp,
+                fontSize = 10.5.sp,
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier.clickable { selectedHistoryPoint = null }
               )
             }
           }
 
-          // Живая строка диагностики GPS/Сети и текущего CPU% за последнюю минуту на телефоне ребёнка
-          Spacer(modifier = Modifier.height(6.dp))
-          val rawDiagCode = childDiag?.gpsStatusCode.orEmpty()
-          val rawDiagLabel = childDiag?.gpsStatusLabel.orEmpty()
-          val anyGeoEnabledNow = child.gpsTrackingEnabled || child.networkLocationEnabled
-          // Pro 17: Никогда не показываем устаревший кэш «GPS выключен родителем», если родитель уже включил GPS или Сеть!
-          val isStaleDisabledDiag = anyGeoEnabledNow && (
-            rawDiagCode == "GPS_DISABLED_BY_PARENT" ||
-              rawDiagLabel.contains("выключен родителем", ignoreCase = true) ||
-              rawDiagLabel.contains("выключена родителем", ignoreCase = true)
-            )
-          val diagCode = if (isStaleDisabledDiag) "WAITING_FIX" else rawDiagCode
-          val diagAccent = when (diagCode) {
-            "OK" -> EmeraldShieldLight
-            "SYSTEM_LOCATION_OFF", "NO_PERMISSION", "NO_BG_PERMISSION", "FIX_TIMEOUT" -> RoseLock
-            "BATTERY_RESTRICTED", "GPS_DISABLED_BY_PARENT", "WIFI_ONLY_WAITING" -> AmberWarning
-            else -> CyanLight
-          }
-          val diagText = if (!isStaleDisabledDiag && rawDiagLabel.isNotBlank()) {
-            rawDiagLabel
-          } else {
-            when {
-              child.gpsTrackingEnabled && child.networkLocationEnabled -> "Режим GPS + Сеть активен — обновление координат..."
-              child.gpsTrackingEnabled -> "GPS (спутники) включён — поиск сигнала..."
-              child.networkLocationEnabled -> "Режим «По сети и вышкам» активен (работает без GPS)"
-              else -> "Геолокация выключена родителем (GPS и Сеть)"
-            }
-          }
-          val cpuPct = childDiag?.cpuPercent1m ?: -1f
-          val cpuColor = when {
-            cpuPct < 0f -> Slate400
-            cpuPct <= 2.0f -> EmeraldShieldLight
-            cpuPct <= 5.0f -> AmberWarning
-            else -> RoseLock
-          }
-          val netTag = when (childDiag?.networkType) {
-            "WIFI" -> "Wi-Fi"
-            "CELLULAR" -> "4G"
-            "NONE" -> "Нет сети"
-            else -> ""
-          }
-          Row(
-            modifier = Modifier
-              .fillMaxWidth()
-              .clip(RoundedCornerShape(9.dp))
-              .background(Slate800.copy(alpha = 0.85f))
-              .border(1.dp, diagAccent.copy(alpha = 0.45f), RoundedCornerShape(9.dp))
-              .padding(horizontal = 8.dp, vertical = 5.dp)
-              .testTag("map_live_gps_cpu_diag_strip"),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-          ) {
-            Row(
-              modifier = Modifier.weight(1f).padding(end = 6.dp),
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(5.dp)
-            ) {
-              Box(
-                modifier = Modifier
-                  .size(7.dp)
-                  .clip(CircleShape)
-                  .background(diagAccent)
-              )
-              Text(
-                text = if (netTag.isNotBlank() && !diagText.contains(netTag, ignoreCase = true)) {
-                  "$diagText • $netTag"
-                } else {
-                  diagText
-                },
-                color = diagAccent,
-                fontSize = 10.sp,
-                lineHeight = 13.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-              )
-            }
-            Row(
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-              if (childDiag?.dnsVpnActive == true) {
+          // Раздвижной блок управления GPS, Сетью, треком 24ч, адресом и живой диагностикой
+          androidx.compose.animation.AnimatedVisibility(visible = isTopPanelExpanded) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+              Spacer(modifier = Modifier.height(8.dp))
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+              ) {
                 Box(
                   modifier = Modifier
-                    .clip(RoundedCornerShape(5.dp))
-                    .background(CyanContainer.copy(alpha = 0.55f))
-                    .padding(horizontal = 4.dp, vertical = 2.dp)
+                    .weight(1f)
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(if (gpsEnabled) EmeraldShield.copy(alpha = 0.22f) else AmberWarning.copy(alpha = 0.14f))
+                    .border(1.dp, if (gpsEnabled) EmeraldShield else AmberWarning.copy(alpha = 0.65f), RoundedCornerShape(9.dp))
+                    .clickable { onToggleGpsTracking(child.id) }
+                    .padding(horizontal = 7.dp, vertical = 6.dp)
+                    .testTag("map_toggle_gps_tracking_chip"),
+                  contentAlignment = Alignment.Center
+                ) {
+                  Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Icon(
+                      imageVector = if (gpsEnabled) Icons.Default.LocationOn else Icons.Default.LocationOff,
+                      contentDescription = "Вкл/Выкл GPS (спутники)",
+                      tint = if (gpsEnabled) EmeraldShieldLight else AmberWarning,
+                      modifier = Modifier.size(13.dp)
+                    )
+                    Text(
+                      text = if (gpsEnabled) "🛰️ GPS ВКЛ" else "🛰️ GPS ВЫКЛ",
+                      color = if (gpsEnabled) EmeraldShieldLight else AmberWarning,
+                      fontSize = 10.5.sp,
+                      fontWeight = FontWeight.Bold,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis
+                    )
+                  }
+                }
+
+                Box(
+                  modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(if (netLocEnabled) CyanContainer else Slate800)
+                    .border(1.dp, if (netLocEnabled) CyanLight else Slate400.copy(alpha = 0.45f), RoundedCornerShape(9.dp))
+                    .clickable { onToggleNetworkLocation(child.id) }
+                    .padding(horizontal = 7.dp, vertical = 6.dp)
+                    .testTag("map_toggle_network_location_chip"),
+                  contentAlignment = Alignment.Center
                 ) {
                   Text(
-                    text = "VPN",
+                    text = if (netLocEnabled) "📶 Сеть ВКЛ" else "📶 Сеть ВЫКЛ",
+                    color = if (netLocEnabled) CyanLight else Slate400,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                  )
+                }
+
+                // Переключатель линии маршрута 24ч на карте
+                Box(
+                  modifier = Modifier
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(if (showRouteTrailOnMap) CyanContainer else Slate800)
+                    .border(1.dp, if (showRouteTrailOnMap) CyanLight else Slate400.copy(alpha = 0.35f), RoundedCornerShape(9.dp))
+                    .clickable { showRouteTrailOnMap = !showRouteTrailOnMap }
+                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                ) {
+                  Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Icon(
+                      imageVector = Icons.Default.Timeline,
+                      contentDescription = "Линия маршрута 24ч",
+                      tint = if (showRouteTrailOnMap) CyanLight else Slate400,
+                      modifier = Modifier.size(12.dp)
+                    )
+                    Text(
+                      text = if (showRouteTrailOnMap) "Трек" else "Скрыт",
+                      color = if (showRouteTrailOnMap) CyanLight else Slate400,
+                      fontSize = 10.sp,
+                      fontWeight = FontWeight.Bold,
+                      maxLines = 1
+                    )
+                  }
+                }
+              }
+
+              Spacer(modifier = Modifier.height(6.dp))
+
+              Box(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .heightIn(min = 24.dp, max = 36.dp),
+                contentAlignment = Alignment.CenterStart
+              ) {
+                Text(
+                  text = if (selectedHistoryPoint != null) {
+                    val selTime = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(selectedHistoryPoint!!.timestamp))
+                    "🕒 Точка в $selTime: ${selectedHistoryPoint!!.title}"
+                  } else {
+                    effectiveAddress
+                  },
+                  color = if (selectedHistoryPoint != null) AmberWarning else Slate200,
+                  fontSize = 12.sp,
+                  lineHeight = 15.sp,
+                  fontWeight = FontWeight.Medium,
+                  maxLines = 2,
+                  overflow = TextOverflow.Ellipsis
+                )
+              }
+
+              Spacer(modifier = Modifier.height(2.dp))
+
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+              ) {
+                Text(
+                  text = if (effectiveLat != 0.0) "GPS: %.5f, %.5f".format(effectiveLat, effectiveLng) else "Ожидание спутников GPS...",
+                  color = Slate400,
+                  fontSize = 10.sp
+                )
+                if (selectedHistoryPoint != null) {
+                  Text(
+                    text = "Вернуться к LIVE →",
                     color = CyanLight,
-                    fontSize = 9.sp,
-                    fontWeight = FontWeight.Bold
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.clickable { selectedHistoryPoint = null }
                   )
                 }
               }
-              Box(
-                modifier = Modifier
-                  .clip(RoundedCornerShape(6.dp))
-                  .background(cpuColor.copy(alpha = 0.16f))
-                  .border(1.dp, cpuColor.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
-                  .padding(horizontal = 6.dp, vertical = 2.dp)
-              ) {
-                Text(
-                  text = if (cpuPct >= 0f) "CPU ${"%.1f".format(Locale.US, cpuPct)}%" else "CPU —",
-                  color = cpuColor,
-                  fontSize = 9.sp,
-                  fontWeight = FontWeight.Bold,
-                  maxLines = 1
-                )
-              }
-            }
-          }
 
-          if (!child.allowMobileData) {
-            Spacer(modifier = Modifier.height(6.dp))
-            Row(
-              modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(10.dp))
-                .background(AmberWarning.copy(alpha = 0.14f))
-                .border(1.dp, AmberWarning.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
-                .padding(horizontal = 9.dp, vertical = 6.dp),
-              horizontalArrangement = Arrangement.SpaceBetween,
-              verticalAlignment = Alignment.CenterVertically
-            ) {
-              Text(
-                text = "Режим «Только Wi-Fi»: в дороге маршрут копится локально и придёт при подключении к Wi-Fi",
-                color = AmberWarning,
-                fontSize = 10.sp,
-                lineHeight = 13.sp,
-                modifier = Modifier.weight(1f).padding(end = 8.dp)
-              )
-              Box(
-                modifier = Modifier
-                  .clip(RoundedCornerShape(8.dp))
-                  .background(AmberWarning.copy(alpha = 0.25f))
-                  .border(1.dp, AmberWarning, RoundedCornerShape(8.dp))
-                  .clickable { onEnableMobileData(child.id) }
-                  .padding(horizontal = 8.dp, vertical = 4.dp)
-                  .testTag("map_enable_mobile_data_btn")
-              ) {
-                Text(
-                  text = "Вкл. 4G",
-                  color = Color.White,
-                  fontSize = 10.sp,
-                  fontWeight = FontWeight.Bold,
-                  maxLines = 1
+              // Живая строка диагностики GPS/Сети и текущего CPU% за последнюю минуту на телефоне ребёнка
+              Spacer(modifier = Modifier.height(6.dp))
+              val rawDiagCode = childDiag?.gpsStatusCode.orEmpty()
+              val rawDiagLabel = childDiag?.gpsStatusLabel.orEmpty()
+              val anyGeoEnabledNow = child.gpsTrackingEnabled || child.networkLocationEnabled
+              val isStaleDisabledDiag = anyGeoEnabledNow && (
+                rawDiagCode == "GPS_DISABLED_BY_PARENT" ||
+                  rawDiagLabel.contains("выключен родителем", ignoreCase = true) ||
+                  rawDiagLabel.contains("выключена родителем", ignoreCase = true)
                 )
+              val diagCode = if (isStaleDisabledDiag) "WAITING_FIX" else rawDiagCode
+              val diagAccent = when (diagCode) {
+                "OK" -> EmeraldShieldLight
+                "SYSTEM_LOCATION_OFF", "NO_PERMISSION", "NO_BG_PERMISSION", "FIX_TIMEOUT" -> RoseLock
+                "BATTERY_RESTRICTED", "GPS_DISABLED_BY_PARENT", "WIFI_ONLY_WAITING" -> AmberWarning
+                else -> CyanLight
+              }
+              val diagText = if (!isStaleDisabledDiag && rawDiagLabel.isNotBlank()) {
+                rawDiagLabel
+              } else {
+                when {
+                  child.gpsTrackingEnabled && child.networkLocationEnabled -> "Режим GPS + Сеть активен — обновление координат..."
+                  child.gpsTrackingEnabled -> "GPS (спутники) включён — поиск сигнала..."
+                  child.networkLocationEnabled -> "Режим «По сети и вышкам» активен (работает без GPS)"
+                  else -> "Геолокация выключена родителем (GPS и Сеть)"
+                }
+              }
+              val cpuPct = childDiag?.cpuPercent1m ?: -1f
+              val cpuColor = when {
+                cpuPct < 0f -> Slate400
+                cpuPct <= 2.0f -> EmeraldShieldLight
+                cpuPct <= 5.0f -> AmberWarning
+                else -> RoseLock
+              }
+              val netTag = when (childDiag?.networkType) {
+                "WIFI" -> "Wi-Fi"
+                "CELLULAR" -> "4G"
+                "NONE" -> "Нет сети"
+                else -> ""
+              }
+              Row(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .clip(RoundedCornerShape(9.dp))
+                  .background(Slate800.copy(alpha = 0.85f))
+                  .border(1.dp, diagAccent.copy(alpha = 0.45f), RoundedCornerShape(9.dp))
+                  .padding(horizontal = 8.dp, vertical = 5.dp)
+                  .testTag("map_live_gps_cpu_diag_strip"),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+              ) {
+                Row(
+                  modifier = Modifier.weight(1f).padding(end = 6.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                  Box(
+                    modifier = Modifier
+                      .size(7.dp)
+                      .clip(CircleShape)
+                      .background(diagAccent)
+                  )
+                  Text(
+                    text = if (netTag.isNotBlank() && !diagText.contains(netTag, ignoreCase = true)) {
+                      "$diagText • $netTag"
+                    } else {
+                      diagText
+                    },
+                    color = diagAccent,
+                    fontSize = 10.sp,
+                    lineHeight = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                  )
+                }
+                Row(
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                  if (childDiag?.dnsVpnActive == true) {
+                    Box(
+                      modifier = Modifier
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(CyanContainer.copy(alpha = 0.55f))
+                        .padding(horizontal = 4.dp, vertical = 2.dp)
+                    ) {
+                      Text(
+                        text = "VPN",
+                        color = CyanLight,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold
+                      )
+                    }
+                  }
+                  Box(
+                    modifier = Modifier
+                      .clip(RoundedCornerShape(6.dp))
+                      .background(cpuColor.copy(alpha = 0.16f))
+                      .border(1.dp, cpuColor.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
+                      .padding(horizontal = 6.dp, vertical = 2.dp)
+                  ) {
+                    Text(
+                      text = if (cpuPct >= 0f) "CPU ${"%.1f".format(Locale.US, cpuPct)}%" else "CPU —",
+                      color = cpuColor,
+                      fontSize = 9.sp,
+                      fontWeight = FontWeight.Bold,
+                      maxLines = 1
+                    )
+                  }
+                }
+              }
+
+              if (!child.allowMobileData) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(AmberWarning.copy(alpha = 0.14f))
+                    .border(1.dp, AmberWarning.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 9.dp, vertical = 6.dp),
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                  verticalAlignment = Alignment.CenterVertically
+                ) {
+                  Text(
+                    text = "Режим «Только Wi-Fi»: в дороге маршрут копится локально и придёт при подключении к Wi-Fi",
+                    color = AmberWarning,
+                    fontSize = 10.sp,
+                    lineHeight = 13.sp,
+                    modifier = Modifier.weight(1f).padding(end = 8.dp)
+                  )
+                  Box(
+                    modifier = Modifier
+                      .clip(RoundedCornerShape(8.dp))
+                      .background(AmberWarning.copy(alpha = 0.25f))
+                      .border(1.dp, AmberWarning, RoundedCornerShape(8.dp))
+                      .clickable { onEnableMobileData(child.id) }
+                      .padding(horizontal = 8.dp, vertical = 4.dp)
+                      .testTag("map_enable_mobile_data_btn")
+                  ) {
+                    Text(
+                      text = "Вкл. 4G",
+                      color = Color.White,
+                      fontSize = 10.sp,
+                      fontWeight = FontWeight.Bold,
+                      maxLines = 1
+                    )
+                  }
+                }
               }
             }
           }

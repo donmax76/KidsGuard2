@@ -18,6 +18,15 @@ object XiaomiDiagnosticsHelper {
   private const val PREFS_NAME = "kidsguard_xiaomi_diag"
   private const val KEY_LAST_REPORTED_EXIT_TS = "last_reported_exit_ts"
   private const val KEY_LAST_LOGGED_DEBUGGER_EXIT_TS = "last_logged_debugger_exit_ts"
+  private const val KEY_LAST_CRASH_TS = "last_uncaught_crash_ts"
+  private const val KEY_LAST_CRASH_SUMMARY = "last_uncaught_crash_summary"
+  private const val KEY_LAST_CRASH_DETAIL = "last_uncaught_crash_detail"
+
+  data class PersistedCrashRecord(
+    val timestampMs: Long,
+    val summary: String,
+    val detail: String = ""
+  )
 
   data class DeviceHealthSnapshot(
     val isXiaomi: Boolean = false,
@@ -178,11 +187,262 @@ object XiaomiDiagnosticsHelper {
       val latest = reasons.first()
       val code = latest.reason
       val desc = latest.description?.trim().orEmpty()
-      val human = translateExitReasonRu(code, desc, isXiaomi)
-      Triple(code, human, latest.timestamp.coerceAtLeast(0L))
+      val baseHuman = translateExitReasonRu(code, desc, isXiaomi)
+      val exitTs = latest.timestamp.coerceAtLeast(0L)
+      val persistedCrash = loadPersistedCrashRecord(context)
+      val traceSummary = if (
+        code == ApplicationExitInfo.REASON_CRASH ||
+        code == ApplicationExitInfo.REASON_CRASH_NATIVE ||
+        code == ApplicationExitInfo.REASON_ANR
+      ) {
+        readTraceSummaryFromExitInfo(latest)
+      } else {
+        null
+      }
+      val enriched = enrichExitReasonWithCrashDetails(
+        reasonCode = code,
+        baseHumanRu = baseHuman,
+        exitTsMs = exitTs,
+        persistedCrash = persistedCrash,
+        traceSummary = traceSummary
+      )
+      Triple(code, enriched, exitTs)
     } catch (_: Exception) {
       Triple(0, "Работает стабильно", 0L)
     }
+  }
+
+  private fun readTraceSummaryFromExitInfo(exitInfo: ApplicationExitInfo): String? {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+    return try {
+      exitInfo.traceInputStream?.use { stream ->
+        val buf = ByteArray(8192)
+        val read = stream.read(buf)
+        if (read > 0) {
+          extractCrashSummaryFromTraceText(String(buf, 0, read, Charsets.UTF_8))
+        } else {
+          null
+        }
+      }
+    } catch (_: Exception) {
+      null
+    }
+  }
+
+  internal fun formatUncaughtCrashSummary(
+    throwableClass: String,
+    message: String?,
+    topAppFrame: String?,
+    threadName: String?
+  ): String {
+    val cleanClass = throwableClass.substringAfterLast('.').ifBlank { "Exception" }
+    val cleanMsg = message.orEmpty()
+      .replace('\n', ' ')
+      .replace('\r', ' ')
+      .replace(Regex("\\s+"), " ")
+      .trim()
+      .take(90)
+    val cleanFrame = topAppFrame.orEmpty().trim().take(70)
+    val cleanThread = threadName.orEmpty().trim().take(24)
+    return buildString {
+      append("Сбой: ").append(cleanClass)
+      if (cleanMsg.isNotBlank()) {
+        append(" (").append(cleanMsg).append(")")
+      }
+      if (cleanFrame.isNotBlank()) {
+        append(" @ ").append(cleanFrame)
+      }
+      if (cleanThread.isNotBlank() && cleanThread != "main") {
+        append(" [").append(cleanThread).append("]")
+      }
+    }.take(235)
+  }
+
+  internal fun extractCrashSummaryFromTraceText(traceText: String?): String? {
+    if (traceText.isNullOrBlank()) return null
+    val lines = traceText.lineSequence()
+      .map { it.trim() }
+      .filter { it.isNotBlank() }
+      .take(60)
+      .toList()
+    if (lines.isEmpty()) return null
+    val exLine = lines.firstOrNull { line ->
+      line.contains("Exception") || line.contains("Error") || line.startsWith("Fatal signal")
+    }
+    val appFrameLine = lines.firstOrNull { line ->
+      line.contains("com.example.") && (line.startsWith("at ") || line.contains(".kt:") || line.contains(".java:"))
+    }?.removePrefix("at ")?.substringAfter("com.example.")
+    if (exLine == null && appFrameLine == null) return null
+    return buildString {
+      if (exLine != null) append(exLine.take(140))
+      if (appFrameLine != null) {
+        if (isNotEmpty()) append(" @ ")
+        append(appFrameLine.take(80))
+      }
+    }.take(220)
+  }
+
+  internal fun enrichExitReasonWithCrashDetails(
+    reasonCode: Int,
+    baseHumanRu: String,
+    exitTsMs: Long,
+    persistedCrash: PersistedCrashRecord?,
+    traceSummary: String?
+  ): String {
+    val isCrashLike = reasonCode == 4 /* REASON_CRASH */ ||
+      reasonCode == 5 /* REASON_CRASH_NATIVE */ ||
+      reasonCode == 6 /* REASON_ANR */
+    if (!isCrashLike) return baseHumanRu.take(235)
+
+    if (persistedCrash != null && persistedCrash.summary.isNotBlank()) {
+      val deltaMs = if (exitTsMs > 0L && persistedCrash.timestampMs > 0L) {
+        kotlin.math.abs(exitTsMs - persistedCrash.timestampMs)
+      } else {
+        0L
+      }
+      if (deltaMs <= 180_000L) {
+        return persistedCrash.summary.take(235)
+      }
+    }
+    if (!traceSummary.isNullOrBlank()) {
+      return "Сбой: ${traceSummary.trim()}".take(235)
+    }
+    if (persistedCrash != null && persistedCrash.summary.isNotBlank()) {
+      val ageMs = if (exitTsMs > 0L) kotlin.math.abs(exitTsMs - persistedCrash.timestampMs) else 0L
+      if (ageMs <= 24L * 3600_000L) {
+        return "$baseHumanRu • последний: ${persistedCrash.summary}".take(235)
+      }
+    }
+    return baseHumanRu.take(235)
+  }
+
+  fun recordUncaughtException(context: Context, thread: Thread, throwable: Throwable) {
+    try {
+      val appCtx = context.applicationContext
+      var root: Throwable = throwable
+      var depth = 0
+      while (root.cause != null && root.cause !== root && depth < 6) {
+        root = root.cause!!
+        depth++
+      }
+      val appElem = root.stackTrace.firstOrNull { it.className.startsWith("com.example.") }
+        ?: throwable.stackTrace.firstOrNull { it.className.startsWith("com.example.") }
+        ?: root.stackTrace.firstOrNull()
+      val frameStr = appElem?.let { elem ->
+        val file = elem.fileName?.takeIf { it.isNotBlank() } ?: elem.className.substringAfterLast('.')
+        if (elem.lineNumber > 0) "$file:${elem.lineNumber} (${elem.methodName})" else "$file (${elem.methodName})"
+      }
+      val nowMs = System.currentTimeMillis()
+      val summary = formatUncaughtCrashSummary(
+        throwableClass = root.javaClass.simpleName.ifBlank { root.javaClass.name },
+        message = root.message ?: throwable.message,
+        topAppFrame = frameStr,
+        threadName = thread.name
+      )
+      val stackSnippet = root.stackTrace
+        .filter { it.className.startsWith("com.example.") }
+        .ifEmpty { root.stackTrace.take(3).toList() }
+        .take(3)
+        .joinToString(" -> ") { e ->
+          val f = e.fileName?.takeIf { it.isNotBlank() } ?: e.className.substringAfterLast('.')
+          if (e.lineNumber > 0) "$f:${e.lineNumber}" else "$f.${e.methodName}"
+        }
+      val detail = buildString {
+        append(summary)
+        if (stackSnippet.isNotBlank() && !summary.contains(stackSnippet)) {
+          append(" | Стек: ").append(stackSnippet)
+        }
+      }.take(350)
+
+      appCtx
+        .createDeviceProtectedStorageContext()
+        .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .edit()
+        .putLong(KEY_LAST_CRASH_TS, nowMs)
+        .putString(KEY_LAST_CRASH_SUMMARY, summary)
+        .putString(KEY_LAST_CRASH_DETAIL, detail)
+        .commit()
+
+      val role = try {
+        val cfg = BootPrefs.load(appCtx)
+        if (cfg.role == "CHILD" || cfg.permanentHardwareRole == "CHILD") "CHILD" else "PARENT"
+      } catch (_: Exception) {
+        "CHILD"
+      }
+      DeviceControlDebugger.logEventImmediate(
+        action = "СБОЙ_ПРИЛОЖЕНИЯ",
+        details = detail,
+        status = "ERROR",
+        source = role
+      )
+    } catch (_: Exception) {}
+  }
+
+  fun loadPersistedCrashRecord(context: Context): PersistedCrashRecord? {
+    return try {
+      val prefs = context.applicationContext
+        .createDeviceProtectedStorageContext()
+        .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      val ts = prefs.getLong(KEY_LAST_CRASH_TS, 0L)
+      val summary = prefs.getString(KEY_LAST_CRASH_SUMMARY, "").orEmpty().trim()
+      val detail = prefs.getString(KEY_LAST_CRASH_DETAIL, "").orEmpty().trim()
+      if (ts > 0L && summary.isNotBlank()) {
+        PersistedCrashRecord(timestampMs = ts, summary = summary, detail = detail)
+      } else {
+        null
+      }
+    } catch (_: Exception) {
+      null
+    }
+  }
+
+  /**
+   * Pro 21: Формирует отпечаток (для дедупликации) и понятное описание всех ошибок/предупреждений
+   * панели «Состояние защиты Xiaomi» для автоматической записи в журнал диагностики родителя.
+   * Возвращает null, если ошибок и предупреждений нет.
+   */
+  internal fun buildXiaomiProtectionErrorSummary(
+    snap: DeviceHealthSnapshot,
+    childId: Long
+  ): Pair<String, String>? {
+    val issues = mutableListOf<String>()
+    val isAbnormalExit = snap.lastExitReasonCode != 0 &&
+      snap.lastExitReasonCode != 10 /* REASON_PACKAGE_UPDATED */
+    if (isAbnormalExit && snap.lastExitReasonText.isNotBlank()) {
+      issues.add("Пауза/сбой: ${snap.lastExitReasonText}")
+    }
+    if (!snap.batteryOptIgnored) {
+      issues.add("Батарея ограничена (включите «Нет ограничений»)")
+    }
+    if (!snap.a11yEnabled) {
+      issues.add("Спец. возможности ВЫКЛ")
+    }
+    if (snap.powerSaveMode) {
+      issues.add("Режим энергосбережения ВКЛ")
+    }
+    if (snap.backgroundRestricted) {
+      issues.add("Фоновая работа ограничена системой")
+    }
+    if (issues.isEmpty()) return null
+
+    val fingerprint = buildString {
+      append(childId).append('|')
+      append(snap.lastExitReasonCode).append('|')
+      append(snap.lastExitAtMs).append('|')
+      append(snap.batteryOptIgnored).append('|')
+      append(snap.a11yEnabled).append('|')
+      append(snap.powerSaveMode).append('|')
+      append(snap.backgroundRestricted).append('|')
+      append(snap.lastExitReasonText.trim().hashCode())
+    }
+    val prefix = if (snap.isXiaomi) "Защита Xiaomi" else "Фоновая защита"
+    val net = when (snap.networkType) {
+      "WIFI" -> "Wi-Fi"
+      "CELLULAR" -> "4G"
+      else -> "Нет сети"
+    }
+    val details = "$prefix (#$childId, $net): ${issues.joinToString(" | ")}".take(350)
+    return fingerprint to details
   }
 
   fun translateExitReasonRu(reasonCode: Int, rawDesc: String, isXiaomi: Boolean): String {
