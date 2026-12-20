@@ -1577,14 +1577,15 @@ class KidsGuardAccessibilityService : AccessibilityService() {
         try {
           com.example.util.CoreEngineHotUpdater.initializeHotCore(applicationContext)
         } catch (_: Exception) {}
+        // Pro 24: Ждём разблокировки экрана после перезагрузки телефона (Direct Boot),
+        // прежде чем вызывать publishChildPong (Firebase SQLite) и Room!
+        while (isActive && !isDeviceStorageUnlocked()) {
+          delay(1_500L)
+        }
         if (isChildDeviceRole && activeChildId > 0L) {
           try {
             com.example.data.cloud.RealtimeCloudRelay.publishChildPong(activeChildId)
           } catch (_: Exception) {}
-        }
-        // Ждём разблокировки экрана после перезагрузки телефона (Direct Boot), чтобы Room не упал с исключением
-        while (isActive && !isDeviceStorageUnlocked()) {
-          delay(1_500L)
         }
         try {
           val dao = KidsGuardDatabase.getDatabase(applicationContext).kidsGuardDao()
@@ -3088,8 +3089,8 @@ class KidsGuardAccessibilityService : AccessibilityService() {
       return
     }
 
-    // Pro 23: Активное самовосстановление во время работы ребёнка на телефоне (не чаще 1 раза в 60с).
-    if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+    // Pro 23/24: Активное самовосстановление во время работы ребёнка на телефоне (не чаще 1 раза в 60с).
+    if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && isDeviceStorageUnlocked()) {
       val nowHealMs = System.currentTimeMillis()
       val bgAlive = com.example.service.KidsGuardBackgroundService.isRunning
       val cloudFreshNow = com.example.data.cloud.FirestoreCloudBridge.isLastCloudPulseFresh(maxAgeMs = 4L * 60L * 1000L)

@@ -245,7 +245,12 @@ object DeviceControlDebugger {
       }
       val powerOk = batteryOptOk && !bgRestricted
       val cachedChild = com.example.data.cloud.RealtimeCloudRelay.getCachedChild(childId)
-      val wifi4gMode = if (cachedChild?.allowMobileData != false) "Wi-Fi+4G" else "Только Wi-Fi"
+      val effectiveAllow4g = if (role == "CHILD") {
+        com.example.data.cloud.DirectP2pSocketEngine.isMobileDataAllowed()
+      } else {
+        cachedChild?.allowMobileData != false
+      }
+      val wifi4gMode = if (effectiveAllow4g) "Wi-Fi+4G" else "Только Wi-Fi"
       val gpsMode = if (cachedChild?.gpsTrackingEnabled != false) "ВКЛ" else "ВЫКЛ"
       val studyMode = if (cachedChild?.studyModeActive == true) "ВКЛ" else "ВЫКЛ"
 

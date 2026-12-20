@@ -831,4 +831,67 @@ class XiaomiStabilityPro19Test {
     assertTrue(summary.contains("A11Y_ACTIVE_HEAL"))
     assertTrue(summary.contains("exit=10"))
   }
+
+  @Test
+  fun pro24DirectBootGuardCommandOrderingAndParentRecoveryLogWork() {
+    // 1. Direct Boot guard blocks Firestore SQLite until user unlocks storage
+    assertFalse(FirestoreCloudBridge.canOpenFirestoreInCurrentStorageState(isUserUnlocked = false))
+    assertTrue(FirestoreCloudBridge.canOpenFirestoreInCurrentStorageState(isUserUnlocked = true))
+
+    // 2. Chronological sorting + superseding older mutually exclusive toggles
+    // Reproduces 15:16:19 NET_ALL followed by older 15:16:21 NET_WIFI_ONLY
+    val (orderedIds, supersededIds) = FirestoreCloudBridge.resolveOrderedPendingCommands(
+      listOf(
+        FirestoreCloudBridge.QueuedCommandCandidate(id = "cmd_net_all_new", command = "NET_ALL", createdClientMs = 2_000L),
+        FirestoreCloudBridge.QueuedCommandCandidate(id = "cmd_wifi_old", command = "NET_WIFI_ONLY", createdClientMs = 1_000L),
+        FirestoreCloudBridge.QueuedCommandCandidate(id = "cmd_ping_mid", command = "PING", createdClientMs = 1_500L),
+        FirestoreCloudBridge.QueuedCommandCandidate(id = "cmd_lock_old", command = "LOCK", createdClientMs = 500L),
+        FirestoreCloudBridge.QueuedCommandCandidate(id = "cmd_unlock_new", command = "UNLOCK", createdClientMs = 1_800L)
+      )
+    )
+    assertEquals(
+      listOf("cmd_lock_old", "cmd_wifi_old", "cmd_ping_mid", "cmd_unlock_new", "cmd_net_all_new"),
+      orderedIds
+    )
+    assertEquals(setOf("cmd_lock_old", "cmd_wifi_old"), supersededIds)
+
+    // Explicit manual toggle to NET_WIFI_ONLY AFTER NET_ALL is preserved
+    val (_, supersededManualWifi) = FirestoreCloudBridge.resolveOrderedPendingCommands(
+      listOf(
+        FirestoreCloudBridge.QueuedCommandCandidate(id = "cmd_net_all", command = "NET_ALL", createdClientMs = 2_000L),
+        FirestoreCloudBridge.QueuedCommandCandidate(id = "cmd_wifi_manual", command = "NET_WIFI_ONLY", createdClientMs = 3_000L)
+      )
+    )
+    assertEquals(setOf("cmd_net_all"), supersededManualWifi)
+
+    // 3. Parent immediate presence logging bypasses 60s rate limit on stale -> fresh recovery
+    assertTrue(
+      FirestoreCloudBridge.shouldLogPresenceImmediatelyOnParent(
+        forceLogPresence = true,
+        prevWasStale = false,
+        isStaleNow = false
+      )
+    )
+    assertTrue(
+      FirestoreCloudBridge.shouldLogPresenceImmediatelyOnParent(
+        forceLogPresence = false,
+        prevWasStale = true,
+        isStaleNow = false
+      )
+    )
+    assertFalse(
+      FirestoreCloudBridge.shouldLogPresenceImmediatelyOnParent(
+        forceLogPresence = false,
+        prevWasStale = false,
+        isStaleNow = false
+      )
+    )
+    assertFalse(
+      FirestoreCloudBridge.shouldLogPresenceImmediatelyOnParent(
+        forceLogPresence = false,
+        prevWasStale = true,
+        isStaleNow = true
+      )
+    )
+  }
 }

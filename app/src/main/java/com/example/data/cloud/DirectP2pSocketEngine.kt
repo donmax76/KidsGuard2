@@ -1651,11 +1651,22 @@ object DirectP2pSocketEngine {
     }
   }
 
+  fun isMobileDataAllowed(): Boolean = allowMobileData
+
   /** Родитель переключил режим сети ребёнка: применяем мгновенно и фиксируем источник в журнале. */
   fun setAllowMobileData(allow: Boolean, sourceTag: String = "SYSTEM") {
+    val cid = thisDeviceBoundChildId.takeIf { it > 0L } ?: 1L
+    if (currentRole == "CHILD") {
+      try {
+        RealtimeCloudRelay.getCachedChild(cid)?.let { cached ->
+          if (cached.allowMobileData != allow) {
+            RealtimeCloudRelay.replaceCachedChildProfile(cached.copy(allowMobileData = allow))
+          }
+        }
+      } catch (_: Exception) {}
+    }
     if (allowMobileData == allow) return
     val prev = allowMobileData
-    val cid = thisDeviceBoundChildId.takeIf { it > 0L } ?: 1L
     if (currentRole == "CHILD") {
       refreshNetworkState()
       com.example.util.DeviceControlDebugger.logEventImmediate(
@@ -1693,19 +1704,21 @@ object DirectP2pSocketEngine {
           ?: bootCfg.childId.takeIf { it > 0L }
           ?: 1L
         val realBatt = com.example.util.DeviceBatteryUtil.getAccurateBatteryPercentage(ctx)
-        try {
-          val dao = com.example.data.local.KidsGuardDatabase.getDatabase(ctx).kidsGuardDao()
-          val cfg = dao.getFamilyConfigOnce()
-          val dbCid = cfg?.thisDeviceChildId?.takeIf { it > 0L }
-            ?: cfg?.currentActiveChildId?.takeIf { it > 0L }
-          if (dbCid != null && dbCid > 0L) {
-            cid = dbCid
-            thisDeviceBoundChildId = dbCid
-          }
-          if (realBatt in 1..100) {
-            dao.updateChildBattery(cid, realBatt)
-          }
-        } catch (_: Exception) {}
+        if (com.example.util.DeviceSecurityPermissionHelper.isUserUnlockedNow(ctx)) {
+          try {
+            val dao = com.example.data.local.KidsGuardDatabase.getDatabase(ctx).kidsGuardDao()
+            val cfg = dao.getFamilyConfigOnce()
+            val dbCid = cfg?.thisDeviceChildId?.takeIf { it > 0L }
+              ?: cfg?.currentActiveChildId?.takeIf { it > 0L }
+            if (dbCid != null && dbCid > 0L) {
+              cid = dbCid
+              thisDeviceBoundChildId = dbCid
+            }
+            if (realBatt in 1..100) {
+              dao.updateChildBattery(cid, realBatt)
+            }
+          } catch (_: Exception) {}
+        }
 
         if (realBatt in 1..100) {
           RealtimeCloudRelay.publishChildFields(
@@ -2027,32 +2040,36 @@ object DirectP2pSocketEngine {
     val ctx = appContext
     if (ctx != null && currentRole == "CHILD") {
       try {
-        val bootCode = com.example.util.BootPrefs.load(ctx).pairingCode
-        updateBoundPairingCode(bootCode)
+        val bootCfgSnap = com.example.util.BootPrefs.load(ctx)
+        allowMobileData = bootCfgSnap.allowMobileData
+        updateBoundPairingCode(bootCfgSnap.pairingCode)
       } catch (_: Exception) {}
-      scope.launch {
-        try {
-          val dao = com.example.data.local.KidsGuardDatabase.getDatabase(ctx).kidsGuardDao()
-          val cfg = dao.getFamilyConfigOnce()
-          val prevCid = thisDeviceBoundChildId
-          val cid = boundChildId.takeIf { it > 0L }
-            ?: thisDeviceBoundChildId.takeIf { it > 0L }
-            ?: cfg?.thisDeviceChildId?.takeIf { it > 0L }
-            ?: cfg?.currentActiveChildId?.takeIf { it > 0L }
-            ?: dao.getAllChildrenOnce().firstOrNull()?.id
-            ?: 0L
-          if (cid > 0L) {
-            thisDeviceBoundChildId = cid
-            val child = dao.getChildByIdOnce(cid)
-            child?.let {
-              allowMobileData = it.allowMobileData
-              updateBoundPairingCode(it.pairingCode)
+      if (com.example.util.DeviceSecurityPermissionHelper.isUserUnlockedNow(ctx)) {
+        scope.launch {
+          try {
+            val dao = com.example.data.local.KidsGuardDatabase.getDatabase(ctx).kidsGuardDao()
+            val cfg = dao.getFamilyConfigOnce()
+            val prevCid = thisDeviceBoundChildId
+            val cid = boundChildId.takeIf { it > 0L }
+              ?: thisDeviceBoundChildId.takeIf { it > 0L }
+              ?: cfg?.thisDeviceChildId?.takeIf { it > 0L }
+              ?: cfg?.currentActiveChildId?.takeIf { it > 0L }
+              ?: dao.getAllChildrenOnce().firstOrNull()?.id
+              ?: 0L
+            if (cid > 0L) {
+              thisDeviceBoundChildId = cid
+              val child = dao.getChildByIdOnce(cid)
+              child?.let {
+                val bootAllowNow = com.example.util.BootPrefs.load(ctx).allowMobileData
+                allowMobileData = bootAllowNow
+                updateBoundPairingCode(it.pairingCode)
+              }
+              if (prevCid != cid) {
+                resubscribeChildExactTopics()
+              }
             }
-            if (prevCid != cid) {
-              resubscribeChildExactTopics()
-            }
-          }
-        } catch (_: Exception) {}
+          } catch (_: Exception) {}
+        }
       }
     }
   }

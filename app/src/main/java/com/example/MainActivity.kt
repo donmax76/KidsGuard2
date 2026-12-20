@@ -116,12 +116,15 @@ class MainActivity : ComponentActivity() {
 
         val initialChildren = dao.getAllChildrenOnce()
         val childrenNeedingMobileData = if (initialChildren.isNotEmpty()) {
-          val migratedParentPro22 = com.example.util.BootPrefs.consumePro22MobileDataMigrationOnce(
+          val migratedParentNow = com.example.util.BootPrefs.consumePro22MobileDataMigrationOnce(
+            applicationContext,
+            "PARENT"
+          ) || com.example.util.BootPrefs.consumePro24MobileDataMigrationOnce(
             applicationContext,
             "PARENT"
           )
           com.example.util.BootPrefs.resolvePro22ParentMobileDataMigrationTargets(
-            migratedParentNow = migratedParentPro22,
+            migratedParentNow = migratedParentNow,
             childrenAllowMobileState = initialChildren.map { it.id to it.allowMobileData }
           )
         } else {

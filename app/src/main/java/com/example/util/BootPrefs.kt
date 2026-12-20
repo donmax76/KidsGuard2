@@ -1039,6 +1039,32 @@ object BootPrefs {
     return childrenAllowMobileState.filter { !it.second }.map { it.first }
   }
 
+  /**
+   * Одноразовая коррекция Pro 24 (раздельно для Родителя и Ребёнка):
+   * восстанавливает режим «Wi-Fi + 4G» после случайного отката старой командой NET_WIFI_ONLY из очереди Pro 23.
+   * Последующее ручное переключение родителем на «Только Wi-Fi» сохраняется.
+   */
+  fun consumePro24MobileDataMigrationOnce(context: Context, roleTag: String): Boolean {
+    val cleanRole = roleTag.trim().uppercase().let { if (it == "PARENT") "parent" else "child" }
+    val key = "v3337_pro24_mobile_data_${cleanRole}_once"
+    return try {
+      val p = prefs(context)
+      val done = p.getBoolean(key, false)
+      if (!done) {
+        val editor = p.edit().putBoolean(key, true)
+        if (cleanRole == "child") {
+          editor.putBoolean(KEY_ALLOW_MOBILE, true)
+        }
+        editor.commit()
+        true
+      } else {
+        false
+      }
+    } catch (_: Exception) {
+      false
+    }
+  }
+
   // --- v3.3.37 Pro 13: Детектор фонового автозапуска после обновления APK (Xiaomi MIUI/HyperOS) ---
   private const val KEY_LAST_BG_START_VER = "pro13_last_bg_start_ver"
   private const val KEY_LAST_BG_START_SRC = "pro13_last_bg_start_src"

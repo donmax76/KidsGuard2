@@ -167,6 +167,8 @@ class KidsGuardBackgroundService : Service() {
             // Pro 15: Не показываем навязчивые всплывающие окна обновления поверх экрана ребёнка при разблокировке.
             serviceScope.launch(Dispatchers.IO) {
               delay(900L)
+              com.example.data.cloud.FirestoreCloudBridge.verifyOrRetryConnection(applicationContext, force = false)
+              com.example.data.cloud.DirectP2pSocketEngine.ensureChildLanServerRunning()
               com.example.location.SystemLocationController.executePendingOnUnlockIfAny(applicationContext) { ok, _ ->
                 if (ok && com.example.location.LiveLocationTracker.isGpsTrackingAllowed) {
                   serviceScope.launch(Dispatchers.Main) {
@@ -189,6 +191,8 @@ class KidsGuardBackgroundService : Service() {
 
   private fun wakeSocketAndSendHeartbeatNow(reason: String) {
     if (com.example.location.LiveLocationTracker.isEmulator()) return
+    // Pro 24: До разблокировки хранилища (Direct Boot) не открываем Room/Firebase SQLite!
+    if (!isDeviceStorageUnlocked()) return
     // Pro.91: Foreground-служба уже защищена системой — НЕ берём лишний PARTIAL_WAKE_LOCK на каждый SCREEN_ON/OFF!
     serviceScope.launch(Dispatchers.IO) {
       try {
@@ -757,7 +761,8 @@ class KidsGuardBackgroundService : Service() {
         val migratedLegacy = com.example.util.BootPrefs.consumeV3337EnableMobileDataMigrationOnce(applicationContext)
         val migratedPro20 = com.example.util.BootPrefs.consumePro20EnableMobileDataMigrationOnce(applicationContext)
         val migratedPro22 = com.example.util.BootPrefs.consumePro22MobileDataMigrationOnce(applicationContext, "CHILD")
-        val migratedMobile = migratedLegacy || migratedPro20 || migratedPro22
+        val migratedPro24 = com.example.util.BootPrefs.consumePro24MobileDataMigrationOnce(applicationContext, "CHILD")
+        val migratedMobile = migratedLegacy || migratedPro20 || migratedPro22 || migratedPro24
         val effectiveAllowMobile = com.example.util.BootPrefs.resolveEffectiveAllowMobileDataForPro20(
           migratedPro20Now = migratedMobile,
           persistedAllowMobile = bootChild?.allowMobileData ?: true
@@ -1622,6 +1627,9 @@ class KidsGuardBackgroundService : Service() {
                         )
                         com.example.util.BootPrefs.setAllowMobileData(applicationContext, false)
                         dao.setChildAllowMobileData(activeChildId, false)
+                        com.example.data.cloud.RealtimeCloudRelay.getCachedChild(activeChildId)?.let { cached ->
+                          com.example.data.cloud.RealtimeCloudRelay.replaceCachedChildProfile(cached.copy(allowMobileData = false))
+                        }
                         com.example.util.DeviceControlDebugger.logEvent(
                           "РЕЖИМ_СЕТИ",
                           "Переключён сетевой режим ребёнка: ТОЛЬКО Wi-Fi (мобильные данные 4G запрещены для сокетов)",
@@ -1637,6 +1645,9 @@ class KidsGuardBackgroundService : Service() {
                         )
                         com.example.util.BootPrefs.setAllowMobileData(applicationContext, true)
                         dao.setChildAllowMobileData(activeChildId, true)
+                        com.example.data.cloud.RealtimeCloudRelay.getCachedChild(activeChildId)?.let { cached ->
+                          com.example.data.cloud.RealtimeCloudRelay.replaceCachedChildProfile(cached.copy(allowMobileData = true))
+                        }
                         com.example.util.DeviceControlDebugger.logEvent(
                           "РЕЖИМ_СЕТИ",
                           "Переключён сетевой режим ребёнка: Wi-Fi + 4G (все сети разрешены)",

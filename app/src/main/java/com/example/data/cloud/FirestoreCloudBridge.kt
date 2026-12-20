@@ -121,6 +121,64 @@ object FirestoreCloudBridge {
   private val lastLoggedXiaomiErrorFingerprintByChild = ConcurrentHashMap<Long, String>()
   private val lastLoggedParentCmdStatusByChild = ConcurrentHashMap<Long, String>()
   private val lastLoggedPresenceTsByChild = ConcurrentHashMap<Long, Long>()
+  private val lastLoggedPresenceWasStaleByChild = ConcurrentHashMap<Long, Boolean>()
+
+  /**
+   * Pro 24: Жёсткий барьер Direct Boot — открывать Firebase Firestore (SQLite-кэш SDK)
+   * разрешено ТОЛЬКО после разблокировки хранилища пользователя (`isUserUnlocked == true`).
+   */
+  internal fun canOpenFirestoreInCurrentStorageState(isUserUnlocked: Boolean): Boolean = isUserUnlocked
+
+  /**
+   * Pro 24: Определяет, нужно ли записать `FIREBASE_СТАТУС_РЕБЁНКА` немедленно (в обход 60с лимита) —
+   * например, при явном запросе с сервера или при восстановлении пульса из устаревшего в свежий.
+   */
+  internal fun shouldLogPresenceImmediatelyOnParent(
+    forceLogPresence: Boolean,
+    prevWasStale: Boolean,
+    isStaleNow: Boolean
+  ): Boolean = forceLogPresence || (prevWasStale && !isStaleNow)
+
+  internal data class QueuedCommandCandidate(
+    val id: String,
+    val command: String,
+    val createdClientMs: Long
+  )
+
+  private fun exclusiveToggleGroupForCommand(command: String): String? = when (command.trim().uppercase()) {
+    "NET_ALL", "NET_WIFI_ONLY" -> "NET_MODE"
+    "LOCK", "UNLOCK" -> "DEVICE_LOCK"
+    "STUDY_ON", "STUDY_OFF" -> "STUDY_MODE"
+    "GPS_TRACKING_ON", "GPS_TRACKING_OFF" -> "GPS_TRACKING"
+    "NETWORK_LOC_ON", "NETWORK_LOC_OFF" -> "NETWORK_LOC"
+    else -> null
+  }
+
+  /**
+   * Pro 24: Сортирует PENDING-команды по времени создания (createdClientMs ASC) и схлопывает
+   * взаимоисключающие переключатели (NET_ALL/NET_WIFI_ONLY, LOCK/UNLOCK и т.д.), оставляя
+   * к исполнению только самую свежую команду каждой группы.
+   * Возвращает Pair(упорядоченный список ID всех документов, множество перекрытых ID без исполнения).
+   */
+  internal fun resolveOrderedPendingCommands(
+    items: List<QueuedCommandCandidate>
+  ): Pair<List<String>, Set<String>> {
+    if (items.isEmpty()) return emptyList<String>() to emptySet()
+    val sorted = items.sortedWith(compareBy<QueuedCommandCandidate> { it.createdClientMs }.thenBy { it.id })
+    val newestIdByGroup = HashMap<String, String>()
+    for (item in sorted) {
+      val group = exclusiveToggleGroupForCommand(item.command) ?: continue
+      newestIdByGroup[group] = item.id
+    }
+    val superseded = HashSet<String>()
+    for (item in sorted) {
+      val group = exclusiveToggleGroupForCommand(item.command) ?: continue
+      if (newestIdByGroup[group] != item.id) {
+        superseded.add(item.id)
+      }
+    }
+    return sorted.map { it.id } to superseded
+  }
 
   /**
    * Pro 23: Чистый форматтер сводки облачного пульса ребёнка для журнала диагностики родителя.
@@ -295,6 +353,13 @@ object FirestoreCloudBridge {
 
   private fun getDb(context: Context): FirebaseFirestore? {
     val appCtx = context.applicationContext
+    // Pro 24: В режиме Direct Boot (до ввода ПИН-кода после перезагрузки) CE-хранилище заблокировано —
+    // не открываем Firebase Firestore SDK, иначе его внутренний SQLite-кэш роняет процесс (SQLITE_CANTOPEN code 14)!
+    val unlocked = com.example.util.DeviceSecurityPermissionHelper.isUserUnlockedNow(appCtx)
+    if (!canOpenFirestoreInCurrentStorageState(unlocked)) {
+      _cloudDiagnosticStatusFlow.value = "ожидание разблокировки"
+      return null
+    }
     firestoreInstance?.let { cached ->
       if (!connectionVerified) {
         verifyOrRetryConnection(appCtx, force = false)
@@ -338,6 +403,28 @@ object FirestoreCloudBridge {
     }
   }
 
+  private fun triggerPostConnectChildPulseRetry(appCtx: Context) {
+    val bootCfg = try { BootPrefs.load(appCtx) } catch (_: Exception) { return }
+    val isChild = bootCfg.role == "CHILD" || bootCfg.permanentHardwareRole == "CHILD" || DirectP2pSocketEngine.currentRole == "CHILD"
+    if (!isChild) return
+    val cid = bootCfg.childId.takeIf { it > 0L } ?: 1L
+    val code = bootCfg.pairingCode.trim()
+    if (code.length < 6) return
+    bridgeScope.launch {
+      try {
+        DirectP2pSocketEngine.ensureChildLanServerRunning()
+        if (!isLastCloudPulseFresh(maxAgeMs = 60_000L) && DirectP2pSocketEngine.isChildNetworkAllowedNow()) {
+          publishConfirmedChildPulse(
+            context = appCtx,
+            childId = cid,
+            rawPairingCode = code,
+            pulseSource = "FIREBASE_CONNECTED_RETRY"
+          )
+        }
+      } catch (_: Exception) {}
+    }
+  }
+
   fun verifyOrRetryConnection(context: Context, force: Boolean = false) {
     val now = System.currentTimeMillis()
     if (!force && connectionVerified) return
@@ -370,6 +457,7 @@ object FirestoreCloudBridge {
             status = "SUCCESS",
             source = "FIREBASE"
           )
+          triggerPostConnectChildPulseRetry(context.applicationContext)
         }
       } else {
         Log.w(TAG, "Firestore connection probe failed: $label")
@@ -389,6 +477,7 @@ object FirestoreCloudBridge {
             status = "SUCCESS",
             source = "FIREBASE"
           )
+          triggerPostConnectChildPulseRetry(context.applicationContext)
         }
       } else {
         Log.w(TAG, "Firestore connection probe: $label ($msg)")
@@ -782,9 +871,27 @@ object FirestoreCloudBridge {
         return@addSnapshotListener
       }
       if (snap == null || snap.isEmpty) return@addSnapshotListener
+      val docsById = snap.documents.mapNotNull { d -> d.data?.let { d.id to it } }.toMap()
+      val candidates = docsById.map { (id, data) ->
+        QueuedCommandCandidate(
+          id = id,
+          command = (data["command"] as? String).orEmpty(),
+          createdClientMs = (data["createdClientMs"] as? Number)?.toLong() ?: 0L
+        )
+      }
+      val (orderedIds, supersededIds) = resolveOrderedPendingCommands(candidates)
       bridgeScope.launch {
-        for (doc in snap.documents) {
-          handlePendingCommandDoc(appCtx, db, normCode, childId, doc.id, doc.data ?: continue)
+        for (docId in orderedIds) {
+          val data = docsById[docId] ?: continue
+          handlePendingCommandDoc(
+            context = appCtx,
+            db = db,
+            normCode = normCode,
+            fallbackChildId = childId,
+            cmdId = docId,
+            data = data,
+            superseded = docId in supersededIds
+          )
         }
       }
     }
@@ -816,10 +923,28 @@ object FirestoreCloudBridge {
           .awaitResult()
       } ?: return 0
 
+      val docsById = snap.documents.mapNotNull { d -> d.data?.let { d.id to it } }.toMap()
+      val candidates = docsById.map { (id, data) ->
+        QueuedCommandCandidate(
+          id = id,
+          command = (data["command"] as? String).orEmpty(),
+          createdClientMs = (data["createdClientMs"] as? Number)?.toLong() ?: 0L
+        )
+      }
+      val (orderedIds, supersededIds) = resolveOrderedPendingCommands(candidates)
       var executed = 0
-      for (doc in snap.documents) {
-        val data = doc.data ?: continue
-        if (handlePendingCommandDoc(appCtx, db, normCode, childId, doc.id, data)) {
+      for (docId in orderedIds) {
+        val data = docsById[docId] ?: continue
+        if (handlePendingCommandDoc(
+            context = appCtx,
+            db = db,
+            normCode = normCode,
+            fallbackChildId = childId,
+            cmdId = docId,
+            data = data,
+            superseded = docId in supersededIds
+          )
+        ) {
           executed += 1
         }
       }
@@ -836,7 +961,8 @@ object FirestoreCloudBridge {
     normCode: String,
     fallbackChildId: Long,
     cmdId: String,
-    data: Map<String, Any>
+    data: Map<String, Any>,
+    superseded: Boolean = false
   ): Boolean {
     if (!processedCommandIds.add(cmdId)) return false
     val command = (data["command"] as? String)?.trim().orEmpty()
@@ -853,9 +979,15 @@ object FirestoreCloudBridge {
       else -> 3L * 60_000L // Живые команды (экран, снимок, пробуждение брокера, пинг) актуальны 3 минуты
     }
     val isExpired = createdMs > 0L && (now - createdMs) > maxAgeMs
+    val shouldExecute = !isExpired && !superseded
     val newStatus = if (isExpired) "EXPIRED" else "ACKED"
+    val resultNote = when {
+      isExpired -> "Устарело"
+      superseded -> "Перекрыто более новой командой"
+      else -> "Выполнено на телефоне ребёнка"
+    }
 
-    if (!isExpired) {
+    if (shouldExecute) {
       Log.i(TAG, "Executing queued Firestore command $cmdId: $command for childId=$targetChildId")
       DeviceControlDebugger.logEvent(
         action = "FIREBASE_КОМАНДА_ПРИНЯТА",
@@ -877,6 +1009,8 @@ object FirestoreCloudBridge {
       } else {
         DirectP2pSocketEngine.dispatchCloudCommandToChild(targetChildId, command, payload, context)
       }
+    } else if (superseded) {
+      Log.i(TAG, "Skipping superseded Firestore command $cmdId: $command (newer toggle in batch)")
     }
 
     val cmdPath = "$COLLECTION_DEVICES/$normCode/$SUBCOL_COMMANDS/$cmdId"
@@ -890,7 +1024,7 @@ object FirestoreCloudBridge {
             mapOf(
               "status" to newStatus,
               "ackedAt" to FieldValue.serverTimestamp(),
-              "resultNote" to if (isExpired) "Устарело" else "Выполнено на телефоне ребёнка"
+              "resultNote" to resultNote
             )
           )
           .awaitResult()
@@ -898,7 +1032,7 @@ object FirestoreCloudBridge {
     } catch (e: Exception) {
       logStructuredFirestoreError(e, OperationType.UPDATE, cmdPath)
     }
-    return !isExpired
+    return shouldExecute
   }
 
   // ==================== PARENT SIDE ====================
@@ -1324,11 +1458,16 @@ object FirestoreCloudBridge {
     _xiaomiHealthByChildFlow.value = updatedHealth
     _cloudConnectedFlow.value = true
 
-    // Pro 23: Фиксируем возраст и состояние последнего облачного пульса ребёнка в журнале родителя
+    // Pro 23/24: Фиксируем возраст и состояние последнего облачного пульса ребёнка в журнале родителя
+    // (при восстановлении из устаревшего пульса в свежий пишем немедленно в обход 60с лимита!)
     try {
       val prevLoggedTs = lastLoggedPresenceTsByChild[childId] ?: 0L
+      val ageMs = (nowPresenceMs - effectiveLastSeenMs).coerceAtLeast(0L)
+      val isStaleNow = ageMs > 180_000L
+      val prevWasStale = lastLoggedPresenceWasStaleByChild[childId] == true
       if (forceLogPresence || effectiveLastSeenMs != prevLoggedTs) {
         lastLoggedPresenceTsByChild[childId] = effectiveLastSeenMs
+        lastLoggedPresenceWasStaleByChild[childId] = isStaleNow
         val summary = formatParentCloudPresenceLogSummary(
           childId = childId,
           snap = healthSnap,
@@ -1336,13 +1475,26 @@ object FirestoreCloudBridge {
           activeLanIp = activeLanIp,
           nowMs = nowPresenceMs
         )
-        val ageMs = (nowPresenceMs - effectiveLastSeenMs).coerceAtLeast(0L)
-        DeviceControlDebugger.logEvent(
-          action = "FIREBASE_СТАТУС_РЕБЁНКА",
-          details = summary,
-          status = if (ageMs > 180_000L) "WARNING" else "INFO",
-          source = "FIREBASE"
+        val logImmediately = shouldLogPresenceImmediatelyOnParent(
+          forceLogPresence = forceLogPresence,
+          prevWasStale = prevWasStale,
+          isStaleNow = isStaleNow
         )
+        if (logImmediately) {
+          DeviceControlDebugger.logEventImmediate(
+            action = "FIREBASE_СТАТУС_РЕБЁНКА",
+            details = summary,
+            status = if (isStaleNow) "WARNING" else "INFO",
+            source = "FIREBASE"
+          )
+        } else {
+          DeviceControlDebugger.logEvent(
+            action = "FIREBASE_СТАТУС_РЕБЁНКА",
+            details = summary,
+            status = if (isStaleNow) "WARNING" else "INFO",
+            source = "FIREBASE"
+          )
+        }
       }
     } catch (_: Exception) {}
 

@@ -119,18 +119,24 @@ class BootCompletedReceiver : BroadcastReceiver() {
 
       // Всегда ставим персистентный системный JobScheduler (переживает 0% разряд и ждёт Wi-Fi/4G!)
       val bootCheck = com.example.util.BootPrefs.load(appContext)
+      val isStorageUnlockedNow = action != Intent.ACTION_LOCKED_BOOT_COMPLETED &&
+        com.example.util.DeviceSecurityPermissionHelper.isUserUnlockedNow(appContext)
       if (bootCheck.permanentHardwareRole == "CHILD" || bootCheck.role == "CHILD") {
         com.example.service.KidsGuardBootJobService.scheduleAll(appContext)
         KidsGuardWatchdogReceiver.scheduleWatchdog(appContext)
         if (bootCheck.pairingCode.length >= 6) {
           val bootCid = bootCheck.childId.takeIf { it > 0L } ?: 1L
           com.example.data.cloud.DirectP2pSocketEngine.updateBoundPairingCode(bootCheck.pairingCode)
-          com.example.data.cloud.FirestoreCloudBridge.startChildCommandListener(appContext, bootCid, bootCheck.pairingCode)
+          // Pro 24: НИКОГДА не открываем Firebase Firestore во время Direct Boot (до ввода ПИН-кода),
+          // иначе SQLite-кэш Firebase падает с SQLiteCantOpenDatabaseException (code 14)!
+          if (isStorageUnlockedNow) {
+            com.example.data.cloud.FirestoreCloudBridge.startChildCommandListener(appContext, bootCid, bootCheck.pairingCode)
+          }
         }
         if (isSelfPackageReplaced) {
           com.example.util.ChildUpdatePromptOverlay.clearPendingReadyUpdate(appContext)
         }
-        if (action != Intent.ACTION_LOCKED_BOOT_COMPLETED) {
+        if (isStorageUnlockedNow) {
           com.example.service.KidsGuardDnsFilterVpnService.startOrSyncIfPrepared(appContext)
         }
       }
@@ -194,8 +200,12 @@ class BootCompletedReceiver : BroadcastReceiver() {
           LockOverlayService.start(appContext)
         }
         kotlinx.coroutines.delay(1_800L)
-        com.example.data.cloud.RealtimeCloudRelay.publishChildPong(cid)
-        Log.i(TAG, "LOCKED_BOOT_COMPLETED: started child service from protected storage (childId=$cid, locked=${com.example.util.BootPrefs.isDeviceLocked(appContext)})")
+        // Pro 24: До ввода ПИН-кода (Direct Boot) не вызываем publishChildPong -> Firebase/Room SQLite.
+        // Как только телефон разблокируется, сработают ACTION_USER_UNLOCKED и BOOT_COMPLETED.
+        if (com.example.util.DeviceSecurityPermissionHelper.isUserUnlockedNow(appContext)) {
+          com.example.data.cloud.RealtimeCloudRelay.publishChildPong(cid)
+        }
+        Log.i(TAG, "LOCKED_BOOT_COMPLETED: started child service from protected storage (childId=$cid, locked=${com.example.util.BootPrefs.isDeviceLocked(appContext)}, unlocked=${com.example.util.DeviceSecurityPermissionHelper.isUserUnlockedNow(appContext)})")
       } catch (e: Exception) {
         Log.e(TAG, "startChildFromProtectedStorage error: ${e.message}")
       } finally {
@@ -315,7 +325,8 @@ class BootCompletedReceiver : BroadcastReceiver() {
             }
             val migratedMobile = com.example.util.BootPrefs.consumeV3337EnableMobileDataMigrationOnce(appContext) ||
               com.example.util.BootPrefs.consumePro20EnableMobileDataMigrationOnce(appContext) ||
-              com.example.util.BootPrefs.consumePro22MobileDataMigrationOnce(appContext, "CHILD")
+              com.example.util.BootPrefs.consumePro22MobileDataMigrationOnce(appContext, "CHILD") ||
+              com.example.util.BootPrefs.consumePro24MobileDataMigrationOnce(appContext, "CHILD")
             val effectiveAllowMobile = com.example.util.BootPrefs.resolveEffectiveAllowMobileDataForPro20(
               migratedPro20Now = migratedMobile,
               persistedAllowMobile = bootChild?.allowMobileData ?: bootCfg.allowMobileData
@@ -349,11 +360,14 @@ class BootCompletedReceiver : BroadcastReceiver() {
             val apkVer = com.example.util.AppVersionInfo.installedApkVersion(appContext)
 
             com.example.data.cloud.DirectP2pSocketEngine.appContext = appContext
-            DirectP2pSocketEngine.setAllowMobileData(effectiveAllowMobile)
+            DirectP2pSocketEngine.setAllowMobileData(effectiveAllowMobile, "BOOT_RESTORE")
             if (resolvedCode.length >= 6) {
               DirectP2pSocketEngine.updateBoundPairingCode(resolvedCode)
+              com.example.data.cloud.FirestoreCloudBridge.startChildCommandListener(appContext, childId, resolvedCode, forceRestart = true)
+              com.example.data.cloud.FirestoreCloudBridge.verifyOrRetryConnection(appContext, force = true)
             }
             DirectP2pSocketEngine.startEngine("CHILD", childId)
+            DirectP2pSocketEngine.ensureChildLanServerRunning()
 
             dao.updateChildAppVersion(childId, apkVer)
             dao.setChildUpdatePending(childId, false)
