@@ -44,7 +44,7 @@ class KidsGuardWatchdogReceiver : BroadcastReceiver() {
     scheduleWatchdog(appContext, if (screenInteractive) INTERVAL_SCREEN_ON_MS else INTERVAL_SCREEN_OFF_MS)
 
     DirectP2pSocketEngine.appContext = appContext
-    DirectP2pSocketEngine.setAllowMobileData(boot.allowMobileData)
+    DirectP2pSocketEngine.setAllowMobileData(boot.allowMobileData, "WATCHDOG")
     if (boot.pairingCode.length >= 6) {
       DirectP2pSocketEngine.updateBoundPairingCode(boot.pairingCode)
     }
@@ -64,6 +64,12 @@ class KidsGuardWatchdogReceiver : BroadcastReceiver() {
 
     if (!hasNet) {
       // Если интернета сейчас нет — всегда держим взведённым системный триггер ожидания возврата сети.
+      com.example.util.DeviceControlDebugger.logEvent(
+        action = "СТОРОЖ_ПРОБУЖДЕНИЕ",
+        details = "Watchdog: сеть недоступна/запрещена (тип=${DirectP2pSocketEngine.getActiveNetworkTypeLabel()}, allow4G=${boot.allowMobileData}, FGS=$bgServiceRunning, экран=$screenInteractive)",
+        status = "WARNING",
+        source = "CHILD"
+      )
       com.example.service.KidsGuardBootJobService.scheduleWaitForNetworkReturn(
         appContext,
         wifiOnly = !boot.allowMobileData
@@ -107,12 +113,17 @@ class KidsGuardWatchdogReceiver : BroadcastReceiver() {
         }
 
         DirectP2pSocketEngine.appContext = appContext
-        DirectP2pSocketEngine.setAllowMobileData(boot.allowMobileData)
+        DirectP2pSocketEngine.setAllowMobileData(boot.allowMobileData, "WATCHDOG_ASYNC")
         if (boot.pairingCode.length >= 6) {
           DirectP2pSocketEngine.updateBoundPairingCode(boot.pairingCode)
         }
         DirectP2pSocketEngine.startEngine("CHILD", childId)
-        com.example.data.cloud.FirestoreCloudBridge.startChildCommandListener(appContext, childId, boot.pairingCode)
+        com.example.data.cloud.FirestoreCloudBridge.startChildCommandListener(
+          context = appContext,
+          childId = childId,
+          rawPairingCode = boot.pairingCode,
+          forceRestart = !cloudFresh
+        )
 
         // Держим персистентный JobScheduler всегда активным (переживает разряд до 0% и долгий офлайн)
         com.example.service.KidsGuardBootJobService.schedulePeriodic(appContext)
@@ -157,6 +168,13 @@ class KidsGuardWatchdogReceiver : BroadcastReceiver() {
             wifiOnly = !boot.allowMobileData
           )
         }
+
+        com.example.util.DeviceControlDebugger.logEventImmediate(
+          action = "СТОРОЖ_ПРОБУЖДЕНИЕ",
+          details = "Watchdog восстановление: FGSбыл=$bgServiceRunning, FGSстарт=$fgsStarted, Firebase=${if (cloudOk) "OK" else "СБОЙ"}, MQTT=${if (wanReady) "OK" else "СБОЙ"}, сеть=${DirectP2pSocketEngine.getActiveNetworkTypeLabel()}, 4G=${boot.allowMobileData}, экран=$screenInteractive",
+          status = if (cloudOk || wanReady) "SUCCESS" else "WARNING",
+          source = "CHILD"
+        )
 
         if (KidsGuardAccessibilityService.instance == null) {
           com.example.util.DeviceSecurityPermissionHelper.restoreAccessibilityServiceAfterOta(appContext)

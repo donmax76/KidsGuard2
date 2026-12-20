@@ -119,6 +119,32 @@ object FirestoreCloudBridge {
   private val firstA11yOffSeenByChild = ConcurrentHashMap<Long, Long>()
   private val lastCommandWriteTs = ConcurrentHashMap<String, Long>()
   private val lastLoggedXiaomiErrorFingerprintByChild = ConcurrentHashMap<Long, String>()
+  private val lastLoggedParentCmdStatusByChild = ConcurrentHashMap<Long, String>()
+  private val lastLoggedPresenceTsByChild = ConcurrentHashMap<Long, Long>()
+
+  /**
+   * Pro 23: Чистый форматтер сводки облачного пульса ребёнка для журнала диагностики родителя.
+   */
+  internal fun formatParentCloudPresenceLogSummary(
+    childId: Long,
+    snap: XiaomiDiagnosticsHelper.DeviceHealthSnapshot,
+    activeBroker: String,
+    activeLanIp: String,
+    nowMs: Long = System.currentTimeMillis()
+  ): String {
+    val ageSec = if (snap.lastSeenServerMs > 0L) ((nowMs - snap.lastSeenServerMs) / 1000L).coerceAtLeast(0L) else -1L
+    val ageStr = when {
+      ageSec < 0L -> "неизвестно"
+      ageSec >= 120L -> "${ageSec / 60L}м ${ageSec % 60L}с назад"
+      else -> "${ageSec}с назад"
+    }
+    val screenStr = if (snap.screenOn) "ВКЛ" else "ВЫКЛ"
+    val battStr = if (snap.batteryPct in 1..100) "${snap.batteryPct}%" else "?"
+    val brokerStr = activeBroker.ifBlank { "нет" }
+    val lanStr = activeLanIp.ifBlank { "нет" }
+    val srcStr = snap.pulseSource.ifBlank { "FIREBASE" }
+    return "Ребёнок #$childId в Firebase: пульс=$ageStr | сост=${snap.deviceState} (экран=$screenStr) | сеть=${snap.networkType} | батарея=$battStr | брокер=$brokerStr | LAN=$lanStr | источник=$srcStr | exit=${snap.lastExitReasonCode}"
+  }
 
   /**
    * Pro 19: Анти-дребезг предупреждения «Спец. возможности отключены» на стороне родителя.
@@ -560,6 +586,14 @@ object FirestoreCloudBridge {
       }
 
       OfflineStoreAndForwardManager.flushUnsyncedHistoryToParent(appCtx, childId)
+    } else {
+      val allowMob = try { BootPrefs.load(appCtx).allowMobileData } catch (_: Exception) { true }
+      DeviceControlDebugger.logEvent(
+        action = "FIREBASE_ПУЛЬС_ОШИБКА",
+        details = "Пульс Firebase ($pulseSource) не доставлен (сеть=${health.networkType}, 4G=$allowMob, диаг=${_cloudDiagnosticStatusFlow.value})",
+        status = "WARNING",
+        source = "CHILD"
+      )
     }
 
     return writeOk
@@ -729,6 +763,12 @@ object FirestoreCloudBridge {
     childCmdListener = query.addSnapshotListener { snap, err ->
       if (err != null) {
         logStructuredFirestoreError(err, OperationType.LIST, path)
+        DeviceControlDebugger.logEvent(
+          action = "FIREBASE_СЛУШАТЕЛЬ_СБОЙ",
+          details = "Слушатель команд Firebase оборвался (${err.message?.take(100) ?: "unknown"}) — переподключение через 5с",
+          status = "WARNING",
+          source = "CHILD"
+        )
         // Pro 19: При ошибке Firestore SDK навсегда закрывает SnapshotListener —
         // сбрасываем ссылку и автоматически переподписываемся после короткой паузы!
         stopChildCommandListener()
@@ -817,6 +857,12 @@ object FirestoreCloudBridge {
 
     if (!isExpired) {
       Log.i(TAG, "Executing queued Firestore command $cmdId: $command for childId=$targetChildId")
+      DeviceControlDebugger.logEvent(
+        action = "FIREBASE_КОМАНДА_ПРИНЯТА",
+        details = "Облачная команда Firebase [$command] для #$targetChildId (payload=${payload.take(40)})",
+        status = "INFO",
+        source = "CHILD"
+      )
       if (command == "WAKE_P2P_BROKER") {
         // Pro 19: Реальное пробуждение P2P/MQTT (проверка зомби + ожидание CONNACK) + публикация нового брокера и CHILD_PONG!
         bridgeScope.launch {
@@ -948,9 +994,15 @@ object FirestoreCloudBridge {
         db.collection(COLLECTION_DEVICES).document(normCode).get(Source.SERVER).awaitResult()
       }
       if (snap != null && snap.exists()) {
-        applyPresenceSnapshotToParent(appCtx, childId, normCode, snap.data ?: emptyMap())
+        applyPresenceSnapshotToParent(appCtx, childId, normCode, snap.data ?: emptyMap(), forceLogPresence = true)
         true
       } else {
+        DeviceControlDebugger.logEvent(
+          action = "FIREBASE_СТАТУС_РЕБЁНКА",
+          details = "Документ ребёнка #$childId ($normCode) не получен с сервера Firebase (таймаут или нет записи)",
+          status = "WARNING",
+          source = "FIREBASE"
+        )
         false
       }
     } catch (e: Exception) {
@@ -1026,6 +1078,16 @@ object FirestoreCloudBridge {
               labelRu = formatCommandStatusRu(cmd, status, note)
             )
             _queuedCommandByChildFlow.value = updatedMap
+            val cmdFingerprint = "${latest.id}|$status"
+            if (lastLoggedParentCmdStatusByChild[childId] != cmdFingerprint) {
+              lastLoggedParentCmdStatusByChild[childId] = cmdFingerprint
+              DeviceControlDebugger.logEvent(
+                action = "FIREBASE_ОЧЕРЕДЬ_КОМАНД",
+                details = "Очередь Firebase #$childId: [$cmd] → $status${if (note.isNotBlank()) " ($note)" else ""}",
+                status = if (status.equals("ACKED", ignoreCase = true)) "SUCCESS" else "INFO",
+                source = "FIREBASE"
+              )
+            }
           }
         }
       parentCmdListeners[listenerKey] = cmdReg
@@ -1175,7 +1237,8 @@ object FirestoreCloudBridge {
     context: Context,
     childId: Long,
     normCode: String,
-    data: Map<String, Any>
+    data: Map<String, Any>,
+    forceLogPresence: Boolean = false
   ) {
     if (data.isEmpty()) return
     val serverTs = (data["lastSeenServerAt"] as? Timestamp)?.toDate()?.time
@@ -1260,6 +1323,28 @@ object FirestoreCloudBridge {
     updatedHealth[childId] = healthSnap
     _xiaomiHealthByChildFlow.value = updatedHealth
     _cloudConnectedFlow.value = true
+
+    // Pro 23: Фиксируем возраст и состояние последнего облачного пульса ребёнка в журнале родителя
+    try {
+      val prevLoggedTs = lastLoggedPresenceTsByChild[childId] ?: 0L
+      if (forceLogPresence || effectiveLastSeenMs != prevLoggedTs) {
+        lastLoggedPresenceTsByChild[childId] = effectiveLastSeenMs
+        val summary = formatParentCloudPresenceLogSummary(
+          childId = childId,
+          snap = healthSnap,
+          activeBroker = activeBroker,
+          activeLanIp = activeLanIp,
+          nowMs = nowPresenceMs
+        )
+        val ageMs = (nowPresenceMs - effectiveLastSeenMs).coerceAtLeast(0L)
+        DeviceControlDebugger.logEvent(
+          action = "FIREBASE_СТАТУС_РЕБЁНКА",
+          details = summary,
+          status = if (ageMs > 180_000L) "WARNING" else "INFO",
+          source = "FIREBASE"
+        )
+      }
+    } catch (_: Exception) {}
 
     // Pro 21: Автоматически пишем ошибки и сбои из панели «Состояние защиты Xiaomi» в журнал диагностики родителя
     try {

@@ -104,6 +104,13 @@ object BootPrefs {
     } catch (_: Exception) {}
   }
 
+  fun setAllowMobileData(context: Context?, allow: Boolean) {
+    if (context == null) return
+    try {
+      prefs(context).edit().putBoolean(KEY_ALLOW_MOBILE, allow).commit()
+    } catch (_: Exception) {}
+  }
+
   fun getPairingCode(context: Context?): String {
     if (context == null) return ""
     return try {

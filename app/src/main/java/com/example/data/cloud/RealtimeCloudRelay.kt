@@ -538,6 +538,29 @@ object RealtimeCloudRelay {
         if (_childOnlineFlow.value[id] == true && !on) {
           // Ребёнок ушёл оффлайн — стираем старый кадр экрана.
           DirectP2pSocketEngine.clearDirectFrameForChild(id)
+          if (DirectP2pSocketEngine.currentRole == "PARENT") {
+            try {
+              val lastSeen = childLastSeenMs[id] ?: 0L
+              val ageSec = if (lastSeen > 0L) ((now - lastSeen) / 1000L).coerceAtLeast(0L) else -1L
+              val fbHealth = FirestoreCloudBridge.xiaomiHealthByChildFlow.value[id]
+              val fbAgeSec = if (fbHealth != null && fbHealth.lastSeenServerMs > 0L) {
+                ((now - fbHealth.lastSeenServerMs) / 1000L).coerceAtLeast(0L)
+              } else -1L
+              val p2pSt = DirectP2pSocketEngine.status.value
+              val wanSummary = DirectP2pSocketEngine.getConnectedChildWanSummary()
+              val fbDesc = if (fbHealth != null) {
+                "Firebase=${if (fbAgeSec >= 0L) "${fbAgeSec}с назад" else "нет"} (${fbHealth.deviceState}, сеть=${fbHealth.networkType}, exit=${fbHealth.lastExitReasonCode})"
+              } else {
+                "Firebase=нет данных"
+              }
+              com.example.util.DeviceControlDebugger.logEvent(
+                action = "СТАТУС_ОФЛАЙН",
+                details = "Ребёнок #$id перешёл в ОФЛАЙН (последний пакет ${if (ageSec >= 0L) "${ageSec}с" else "?"} назад) | $fbDesc | Каналы=$wanSummary | LAN=${if (p2pSt.isLanSocketConnected) "ДА" else "НЕТ"}",
+                status = "WARNING",
+                source = "PARENT"
+              )
+            } catch (_: Exception) {}
+          }
         }
       }
       _childOnlineFlow.value = snapshot
@@ -1877,6 +1900,21 @@ object RealtimeCloudRelay {
             updated = updated.copy(allowMobileData = v)
             val pt = authoritativeParentToggles[id] ?: ParentAuthoritativeToggles()
             authoritativeParentToggles[id] = pt.copy(allowMobileData = v, updatedAtMs = now)
+            // Pro 23: На телефоне ребёнка сразу сохраняем allowMobileData в BootPrefs, чтобы
+            // Watchdog / JobScheduler / A11y не откатывали режим сети на «Только Wi-Fi»!
+            try {
+              val ctx = DirectP2pSocketEngine.appContext
+              if (ctx != null) {
+                val snap = com.example.util.BootPrefs.load(ctx)
+                val isLocalChild = DirectP2pSocketEngine.currentRole == "CHILD" ||
+                  snap.role == "CHILD" ||
+                  snap.permanentHardwareRole == "CHILD"
+                if (isLocalChild) {
+                  com.example.util.BootPrefs.setAllowMobileData(ctx, v)
+                  DirectP2pSocketEngine.setAllowMobileData(v, "PARENT_STATE_SYNC")
+                }
+              }
+            } catch (_: Exception) {}
           }
           if (msg.has("gpsTrackingEnabled")) {
             val v = msg.optBoolean("gpsTrackingEnabled", updated.gpsTrackingEnabled)

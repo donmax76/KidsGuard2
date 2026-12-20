@@ -396,18 +396,23 @@ object XiaomiDiagnosticsHelper {
     }
   }
 
+  internal const val EXIT_REASON_USER_REQUESTED = 10
+  internal const val EXIT_REASON_PACKAGE_UPDATED = 16
+
   /**
-   * Pro 21: Формирует отпечаток (для дедупликации) и понятное описание всех ошибок/предупреждений
+   * Pro 21 / Pro 23: Формирует отпечаток (для дедупликации) и понятное описание всех ошибок/предупреждений
    * панели «Состояние защиты Xiaomi» для автоматической записи в журнал диагностики родителя.
    * Возвращает null, если ошибок и предупреждений нет.
+   * Важно: Android ApplicationExitInfo.REASON_PACKAGE_UPDATED = 16 (а 10 — это смахивание пользователем!).
    */
   internal fun buildXiaomiProtectionErrorSummary(
     snap: DeviceHealthSnapshot,
     childId: Long
   ): Pair<String, String>? {
     val issues = mutableListOf<String>()
-    val isAbnormalExit = snap.lastExitReasonCode != 0 &&
-      snap.lastExitReasonCode != 10 /* REASON_PACKAGE_UPDATED */
+    val isNormalUpdateExit = snap.lastExitReasonCode == EXIT_REASON_PACKAGE_UPDATED ||
+      snap.lastExitReasonText.contains("Штатный перезапуск после обновления", ignoreCase = true)
+    val isAbnormalExit = snap.lastExitReasonCode != 0 && !isNormalUpdateExit
     if (isAbnormalExit && snap.lastExitReasonText.isNotBlank()) {
       issues.add("Пауза/сбой: ${snap.lastExitReasonText}")
     }

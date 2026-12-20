@@ -221,9 +221,17 @@ fun ParentDashboardScreen(
             val pCode = currentChild?.pairingCode.orEmpty()
             val p2pSt = com.example.data.cloud.DirectP2pSocketEngine.status.value
             val wanSummary = com.example.data.cloud.DirectP2pSocketEngine.getConnectedChildWanSummary()
+            val fbSnap = activeXiaomiHealth
+            val fbPulseInfo = if (fbSnap != null && fbSnap.lastSeenServerMs > 0L) {
+              val ageSec = ((System.currentTimeMillis() - fbSnap.lastSeenServerMs) / 1000L).coerceAtLeast(0L)
+              val ageStr = if (ageSec >= 120L) "${ageSec / 60L}м ${ageSec % 60L}с" else "${ageSec}с"
+              "ПослПульс=${ageStr} назад (${fbSnap.deviceState}, сеть=${fbSnap.networkType}, брокер=${activeChildBroker.ifBlank { "нет" }}, exit=${fbSnap.lastExitReasonCode})"
+            } else {
+              "ПослПульс=нет"
+            }
             com.example.util.DeviceControlDebugger.logEvent(
               action = "БУДИЛЬНИК_РЕБЁНКА",
-              details = "Облачный пинг Firebase + переподключение MQTT для «$cName» (#$cid, код=$pCode). Firebase=${if (cloudConnected) "ДА" else "ОЖИД ($cloudDiagStatus)"}, Каналы=$wanSummary, LAN=${if (p2pSt.isLanSocketConnected) "ДА" else "НЕТ"}",
+              details = "Облачный пинг Firebase + переподключение MQTT для «$cName» (#$cid, код=$pCode). Firebase=${if (cloudConnected) "ДА" else "ОЖИД ($cloudDiagStatus)"}, $fbPulseInfo, Каналы=$wanSummary, LAN=${if (p2pSt.isLanSocketConnected) "ДА" else "НЕТ"}",
               status = "INFO",
               source = "FIREBASE"
             )

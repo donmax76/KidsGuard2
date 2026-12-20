@@ -598,7 +598,7 @@ class XiaomiStabilityPro19Test {
       backgroundRestricted = false,
       a11yEnabled = true,
       networkType = "WIFI",
-      lastExitReasonCode = 10, // REASON_PACKAGE_UPDATED
+      lastExitReasonCode = com.example.util.XiaomiDiagnosticsHelper.EXIT_REASON_PACKAGE_UPDATED, // 16 = REASON_PACKAGE_UPDATED
       lastExitReasonText = "Штатный перезапуск после обновления KidsGuard",
       lastExitAtMs = 1_000_000L
     )
@@ -606,6 +606,14 @@ class XiaomiStabilityPro19Test {
       null,
       com.example.util.XiaomiDiagnosticsHelper.buildXiaomiProtectionErrorSummary(healthy, childId = 2L)
     )
+
+    // Pro 23: Exit code 10 (REASON_USER_REQUESTED / смахнули из недавних) MUST be reported, not ignored!
+    val userSwipedSnap = healthy.copy(
+      lastExitReasonCode = com.example.util.XiaomiDiagnosticsHelper.EXIT_REASON_USER_REQUESTED,
+      lastExitReasonText = "Приложение было закрыто вручную / смахнуто из недавних"
+    )
+    val userSwipedErr = com.example.util.XiaomiDiagnosticsHelper.buildXiaomiProtectionErrorSummary(userSwipedSnap, childId = 2L)
+    assertTrue(userSwipedErr != null && userSwipedErr.second.contains("закрыто вручную"))
 
     val crashSnap = healthy.copy(
       lastExitReasonCode = 4,
@@ -705,5 +713,122 @@ class XiaomiStabilityPro19Test {
     assertTrue(KidsGuardApplication.shouldAggressivelyTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND))
     assertTrue(KidsGuardApplication.shouldAggressivelyTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE))
     assertFalse(KidsGuardApplication.shouldAggressivelyTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN))
+  }
+
+  @Test
+  fun pro23ActiveA11ySelfHealAndParentCloudPresenceSummaryWork() {
+    // Healthy child phone -> no self-heal needed
+    assertFalse(
+      com.example.service.KidsGuardAccessibilityService.shouldTriggerActiveA11ySelfHeal(
+        nowMs = 200_000L,
+        lastCheckMs = 0L,
+        bgServiceRunning = true,
+        cloudPulseFresh = true,
+        wanHealthy = true,
+        hasWifi = true,
+        lanServerActive = true
+      )
+    )
+
+    // Throttled inside 60s window even when unhealthy
+    assertFalse(
+      com.example.service.KidsGuardAccessibilityService.shouldTriggerActiveA11ySelfHeal(
+        nowMs = 230_000L,
+        lastCheckMs = 200_000L,
+        bgServiceRunning = false,
+        cloudPulseFresh = false,
+        wanHealthy = false,
+        hasWifi = true,
+        lanServerActive = false
+      )
+    )
+
+    // Dead FGS -> triggers self-heal
+    assertTrue(
+      com.example.service.KidsGuardAccessibilityService.shouldTriggerActiveA11ySelfHeal(
+        nowMs = 270_000L,
+        lastCheckMs = 200_000L,
+        bgServiceRunning = false,
+        cloudPulseFresh = true,
+        wanHealthy = true,
+        hasWifi = true,
+        lanServerActive = true
+      )
+    )
+
+    // Stale cloud pulse -> triggers self-heal
+    assertTrue(
+      com.example.service.KidsGuardAccessibilityService.shouldTriggerActiveA11ySelfHeal(
+        nowMs = 270_000L,
+        lastCheckMs = 200_000L,
+        bgServiceRunning = true,
+        cloudPulseFresh = false,
+        wanHealthy = true,
+        hasWifi = true,
+        lanServerActive = true
+      )
+    )
+
+    // Wi-Fi present but LAN server down -> triggers self-heal
+    assertTrue(
+      com.example.service.KidsGuardAccessibilityService.shouldTriggerActiveA11ySelfHeal(
+        nowMs = 270_000L,
+        lastCheckMs = 200_000L,
+        bgServiceRunning = true,
+        cloudPulseFresh = true,
+        wanHealthy = true,
+        hasWifi = true,
+        lanServerActive = false
+      )
+    )
+
+    // On 4G (no Wi-Fi), missing LAN server does NOT trigger unnecessary self-heal
+    assertFalse(
+      com.example.service.KidsGuardAccessibilityService.shouldTriggerActiveA11ySelfHeal(
+        nowMs = 270_000L,
+        lastCheckMs = 200_000L,
+        bgServiceRunning = true,
+        cloudPulseFresh = true,
+        wanHealthy = true,
+        hasWifi = false,
+        lanServerActive = false
+      )
+    )
+
+    // Parent Firebase presence diagnostic summary formatter
+    val snap = com.example.util.XiaomiDiagnosticsHelper.DeviceHealthSnapshot(
+      isXiaomi = true,
+      batteryOptIgnored = true,
+      powerSaveMode = false,
+      backgroundRestricted = false,
+      a11yEnabled = true,
+      networkType = "WIFI",
+      lastExitReasonCode = 10,
+      lastExitReasonText = "Закрыто вручную",
+      lastExitAtMs = 1_000_000L,
+      lastSeenServerMs = 1_700_000_000_000L,
+      pulseSource = "A11Y_ACTIVE_HEAL",
+      deviceState = "ACTIVE",
+      screenOn = true,
+      batteryPct = 87,
+      isCharging = false
+    )
+    val summary = FirestoreCloudBridge.formatParentCloudPresenceLogSummary(
+      childId = 2L,
+      snap = snap,
+      activeBroker = "HiveMQ:8884",
+      activeLanIp = "192.168.1.42",
+      nowMs = 1_700_000_185_000L // 185s = 3m 5s ago
+    )
+    assertTrue(summary.contains("Ребёнок #2"))
+    assertTrue(summary.contains("3м 5с назад"))
+    assertTrue(summary.contains("ACTIVE"))
+    assertTrue(summary.contains("экран=ВКЛ"))
+    assertTrue(summary.contains("сеть=WIFI"))
+    assertTrue(summary.contains("87%"))
+    assertTrue(summary.contains("HiveMQ:8884"))
+    assertTrue(summary.contains("192.168.1.42"))
+    assertTrue(summary.contains("A11Y_ACTIVE_HEAL"))
+    assertTrue(summary.contains("exit=10"))
   }
 }

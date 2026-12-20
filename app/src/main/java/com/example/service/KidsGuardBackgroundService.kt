@@ -484,14 +484,28 @@ class KidsGuardBackgroundService : Service() {
           if (wanReady && !hadLiveBefore) {
             com.example.data.cloud.RealtimeCloudRelay.hydrateCacheFromLocalDbIfEmpty()
             com.example.data.cloud.RealtimeCloudRelay.publishChildPong(cid)
-          } else if (!cloudOk && !wanReady) {
-            KidsGuardBootJobService.scheduleWaitForNetworkReturn(
-              applicationContext,
-              wifiOnly = !bootCfg.allowMobileData
+          } else if (!cloudOk || !wanReady) {
+            com.example.util.DeviceControlDebugger.logEvent(
+              action = "СТОРОЖ_ПРОБУЖДЕНИЕ",
+              details = "Пульс FGS: Firebase=${if (cloudOk) "OK" else "СБОЙ"}, MQTT=${if (wanReady) "OK" else "СБОЙ"}, сеть=${com.example.data.cloud.DirectP2pSocketEngine.getActiveNetworkTypeLabel()}, 4G=${bootCfg.allowMobileData}, каналы=${com.example.data.cloud.DirectP2pSocketEngine.getConnectedChildWanSummary()}",
+              status = if (!cloudOk && !wanReady) "WARNING" else "INFO",
+              source = "CHILD"
             )
+            if (!cloudOk && !wanReady) {
+              KidsGuardBootJobService.scheduleWaitForNetworkReturn(
+                applicationContext,
+                wifiOnly = !bootCfg.allowMobileData
+              )
+            }
           }
           Log.d(TAG, "DozeKeepalivePulse Pro15 complete (childId=$cid, cloudOk=$cloudOk, wanReady=$wanReady, brokers=${com.example.data.cloud.DirectP2pSocketEngine.getConnectedChildWanSummary()})")
         } else {
+          com.example.util.DeviceControlDebugger.logEvent(
+            action = "СТОРОЖ_ПРОБУЖДЕНИЕ",
+            details = "Пульс FGS пропущен: сеть недоступна или запрещена (тип=${com.example.data.cloud.DirectP2pSocketEngine.getActiveNetworkTypeLabel()}, allow4G=${bootCfg.allowMobileData})",
+            status = "WARNING",
+            source = "CHILD"
+          )
           KidsGuardBootJobService.scheduleWaitForNetworkReturn(
             applicationContext,
             wifiOnly = !bootCfg.allowMobileData
@@ -617,6 +631,15 @@ class KidsGuardBackgroundService : Service() {
     // Держим только фоновую защиту (без проекции экрана): пользователь свёл приложение
     // из Recents, живой просмотр в этот момент не нужен и не должен жечь батарею.
     try {
+      val cfg = com.example.util.BootPrefs.load(applicationContext)
+      if (cfg.role == "CHILD" || cfg.permanentHardwareRole == "CHILD") {
+        com.example.util.DeviceControlDebugger.logEventImmediate(
+          action = "СЛУЖБА_ОСТАНОВЛЕНА",
+          details = "KidsGuard смахнули из недавних (onTaskRemoved) — запускаем авто-восстановление FGS + Watchdog (сеть=${com.example.data.cloud.DirectP2pSocketEngine.getActiveNetworkTypeLabel()}, 4G=${cfg.allowMobileData})",
+          status = "WARNING",
+          source = "CHILD"
+        )
+      }
       start(applicationContext, activeChildId, enableProjectionFgs = false)
       com.example.receiver.KidsGuardWatchdogReceiver.scheduleWatchdog(applicationContext, 30_000L)
       KidsGuardBootJobService.scheduleImmediateNetworkWake(applicationContext, 5_000L)
@@ -1597,6 +1620,7 @@ class KidsGuardBackgroundService : Service() {
                           activeChildId,
                           allowMobileData = false
                         )
+                        com.example.util.BootPrefs.setAllowMobileData(applicationContext, false)
                         dao.setChildAllowMobileData(activeChildId, false)
                         com.example.util.DeviceControlDebugger.logEvent(
                           "РЕЖИМ_СЕТИ",
@@ -1604,13 +1628,14 @@ class KidsGuardBackgroundService : Service() {
                           "WARNING",
                           "CHILD"
                         )
-                        com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(false)
+                        com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(false, "CMD_NET_WIFI_ONLY")
                       }
                       "NET_ALL" -> {
                         com.example.data.cloud.RealtimeCloudRelay.setAuthoritativeParentToggle(
                           activeChildId,
                           allowMobileData = true
                         )
+                        com.example.util.BootPrefs.setAllowMobileData(applicationContext, true)
                         dao.setChildAllowMobileData(activeChildId, true)
                         com.example.util.DeviceControlDebugger.logEvent(
                           "РЕЖИМ_СЕТИ",
@@ -1618,7 +1643,7 @@ class KidsGuardBackgroundService : Service() {
                           "SUCCESS",
                           "CHILD"
                         )
-                        com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(true)
+                        com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(true, "CMD_NET_ALL")
                       }
                       "PARENT_SESSION_START" -> {
                         // Родитель открыл приложение: выходим из тихого режима и сразу
@@ -2491,11 +2516,17 @@ class KidsGuardBackgroundService : Service() {
       unregisterReceiver(dozeHeartbeatReceiver)
     } catch (_: Exception) {
     }
-    // Pro 20: Если фоновый сервис ребёнка был неожиданно выгружен системой (MIUI/PowerKeeper/LMK),
-    // немедленно взводим быстрый Watchdog (15с) и JobScheduler (5с) для автоматического самовосстановления.
+    // Pro 20 / Pro 23: Если фоновый сервис ребёнка был неожиданно выгружен системой (MIUI/PowerKeeper/LMK),
+    // записываем событие сразу на диск и взводим быстрый Watchdog (15с) + JobScheduler (5с) для самовосстановления.
     try {
       val cfg = com.example.util.BootPrefs.load(applicationContext)
       if (cfg.role == "CHILD" || cfg.permanentHardwareRole == "CHILD") {
+        com.example.util.DeviceControlDebugger.logEventImmediate(
+          action = "СЛУЖБА_ОСТАНОВЛЕНА",
+          details = "Фоновая служба KidsGuardBackgroundService завершена системой (onDestroy | сеть=${com.example.data.cloud.DirectP2pSocketEngine.getActiveNetworkTypeLabel()}, 4G=${cfg.allowMobileData}, A11y=${KidsGuardAccessibilityService.instance != null})",
+          status = "WARNING",
+          source = "CHILD"
+        )
         com.example.receiver.KidsGuardWatchdogReceiver.scheduleWatchdog(applicationContext, 15_000L)
         KidsGuardBootJobService.scheduleImmediateNetworkWake(applicationContext, 5_000L)
       }

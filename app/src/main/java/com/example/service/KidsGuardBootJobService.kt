@@ -58,12 +58,17 @@ class KidsGuardBootJobService : JobService() {
         // 2. Поднимаем облачный мост Firebase Firestore + резервный P2P/MQTT движок напрямую в процессе
         val isNetReturnWake = params?.jobId == JOB_ID_NET_RETURN
         DirectP2pSocketEngine.appContext = appContext
-        DirectP2pSocketEngine.setAllowMobileData(boot.allowMobileData)
+        DirectP2pSocketEngine.setAllowMobileData(boot.allowMobileData, "JOB_SCHEDULER")
         if (boot.pairingCode.length >= 6) {
           DirectP2pSocketEngine.updateBoundPairingCode(boot.pairingCode)
         }
         DirectP2pSocketEngine.startEngine("CHILD", childId)
-        com.example.data.cloud.FirestoreCloudBridge.startChildCommandListener(appContext, childId, boot.pairingCode)
+        com.example.data.cloud.FirestoreCloudBridge.startChildCommandListener(
+          context = appContext,
+          childId = childId,
+          rawPairingCode = boot.pairingCode,
+          forceRestart = true
+        )
 
         // 3. Пытаемся поднять Foreground-службу (если система/MIUI разрешает — она продолжит держать сокеты 24/7)
         val fgsStarted = KidsGuardBackgroundService.start(appContext, childId, enableProjectionFgs = false)
@@ -110,6 +115,14 @@ class KidsGuardBootJobService : JobService() {
           needsReschedule = true
           scheduleWaitForNetworkReturn(appContext, wifiOnly = !boot.allowMobileData)
           Log.w(TAG, "JobScheduler cloud & WAN not ready yet -> requesting OS reschedule (jobId=${params?.jobId}, childId=$childId)")
+        }
+        if (!fgsStarted || !cloudOk || !connectedOk) {
+          com.example.util.DeviceControlDebugger.logEventImmediate(
+            action = "СТОРОЖ_ПРОБУЖДЕНИЕ",
+            details = "JobScheduler #${params?.jobId}: FGS=$fgsStarted, Firebase=${if (cloudOk) "OK" else "СБОЙ"}, MQTT=${if (connectedOk) "OK" else "СБОЙ"}, сеть=${DirectP2pSocketEngine.getActiveNetworkTypeLabel()}, 4G=${boot.allowMobileData}",
+            status = if (cloudOk || connectedOk) "INFO" else "WARNING",
+            source = "CHILD"
+          )
         }
 
         // Если после паузы Accessibility всё ещё не привязана (и окно холодного старта уже прошло) — уведомляем родителя

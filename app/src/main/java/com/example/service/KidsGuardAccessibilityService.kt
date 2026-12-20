@@ -55,6 +55,25 @@ class KidsGuardAccessibilityService : AccessibilityService() {
     @Volatile private var liveSessionStartedMs: Long = 0L
     @Volatile private var lastGuardCheckMs: Long = 0L
     @Volatile private var guardBlocked: Boolean = false
+    @Volatile private var lastActiveSelfHealMs: Long = 0L
+
+    /**
+     * Pro 23: Быстрая O(1)-проверка во время активного использования телефона ребёнком (раз в 60с).
+     * Если MIUI остановила фоновую службу, упал локальный LAN-сервер или устарел пульс Firebase/MQTT —
+     * Служба спецвозможностей немедленно восстанавливает связь, не дожидаясь открытия KidsGuard.
+     */
+    internal fun shouldTriggerActiveA11ySelfHeal(
+      nowMs: Long,
+      lastCheckMs: Long,
+      bgServiceRunning: Boolean,
+      cloudPulseFresh: Boolean,
+      wanHealthy: Boolean,
+      hasWifi: Boolean,
+      lanServerActive: Boolean
+    ): Boolean {
+      if (lastCheckMs > 0L && (nowMs - lastCheckMs) < 60_000L) return false
+      return !bgServiceRunning || !cloudPulseFresh || !wanHealthy || (hasWifi && !lanServerActive)
+    }
 
     @Volatile
     private var liveStreamWakeSignal: kotlinx.coroutines.CompletableDeferred<Unit> =
@@ -1907,27 +1926,49 @@ class KidsGuardAccessibilityService : AccessibilityService() {
           val cid = activeChildId.takeIf { it > 0 } ?: bootCfg.childId.takeIf { it > 0 } ?: 1L
           activeChildId = cid
           if (!com.example.service.KidsGuardBackgroundService.isRunning) {
-            com.example.service.KidsGuardBackgroundService.start(applicationContext, cid, enableProjectionFgs = false)
-            Log.w(TAG, "Watchdog: KidsGuardBackgroundService был остановлен OEM — перезапущен")
+            val restarted = com.example.service.KidsGuardBackgroundService.start(applicationContext, cid, enableProjectionFgs = false)
+            Log.w(TAG, "Watchdog: KidsGuardBackgroundService был остановлен OEM — перезапущен (ok=$restarted)")
+            com.example.util.DeviceControlDebugger.logEventImmediate(
+              action = "A11Y_ВОССТАНОВЛЕНИЕ",
+              details = "Фоновая служба была остановлена — перезапуск из A11y (FGS=$restarted, сеть=${com.example.data.cloud.DirectP2pSocketEngine.getActiveNetworkTypeLabel()}, 4G=${bootCfg.allowMobileData})",
+              status = if (restarted) "SUCCESS" else "WARNING",
+              source = "CHILD"
+            )
           }
           com.example.data.cloud.DirectP2pSocketEngine.appContext = applicationContext
-          com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(bootCfg.allowMobileData)
+          com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(bootCfg.allowMobileData, "A11Y_LOOP")
+          val cloudFresh = com.example.data.cloud.FirestoreCloudBridge.isLastCloudPulseFresh(maxAgeMs = 5L * 60L * 1000L)
           if (bootCfg.pairingCode.length >= 6) {
             com.example.data.cloud.DirectP2pSocketEngine.updateBoundPairingCode(bootCfg.pairingCode)
-            com.example.data.cloud.FirestoreCloudBridge.startChildCommandListener(applicationContext, cid, bootCfg.pairingCode)
+            com.example.data.cloud.FirestoreCloudBridge.startChildCommandListener(
+              context = applicationContext,
+              childId = cid,
+              rawPairingCode = bootCfg.pairingCode,
+              forceRestart = !cloudFresh
+            )
           }
           com.example.data.cloud.DirectP2pSocketEngine.startEngine("CHILD", cid)
+          if (!com.example.data.cloud.DirectP2pSocketEngine.isChildLanServerActive()) {
+            com.example.data.cloud.DirectP2pSocketEngine.ensureChildLanServerRunning()
+          }
           if (com.example.data.cloud.DirectP2pSocketEngine.isChildNetworkAllowedNow()) {
-            // Pro 15: 4-й контур защиты — если основной облачный пульс устарел (>5 мин),
+            // Pro 15 / Pro 23: 4-й контур защиты — если основной облачный пульс устарел (>5 мин),
             // Служба спецвозможностей сама отправляет подтверждённый пульс в Firebase и разбирает команды!
-            val cloudFresh = com.example.data.cloud.FirestoreCloudBridge.isLastCloudPulseFresh(maxAgeMs = 5L * 60L * 1000L)
             if (!cloudFresh && bootCfg.pairingCode.length >= 6) {
-              com.example.data.cloud.FirestoreCloudBridge.publishConfirmedChildPulse(
+              val cloudOk = com.example.data.cloud.FirestoreCloudBridge.publishConfirmedChildPulse(
                 context = applicationContext,
                 childId = cid,
                 rawPairingCode = bootCfg.pairingCode,
                 pulseSource = "A11Y_WATCHDOG"
               )
+              if (!cloudOk) {
+                com.example.util.DeviceControlDebugger.logEvent(
+                  action = "FIREBASE_ПУЛЬС_ОШИБКА",
+                  details = "Пульс Firebase из A11y не подтверждён (сеть=${com.example.data.cloud.DirectP2pSocketEngine.getActiveNetworkTypeLabel()}, 4G=${bootCfg.allowMobileData})",
+                  status = "WARNING",
+                  source = "CHILD"
+                )
+              }
             }
             val wanHealthy = com.example.data.cloud.DirectP2pSocketEngine.hasHealthyLiveWan(maxSilentMs = 240_000L)
             val pongFresh = com.example.data.cloud.DirectP2pSocketEngine.isRecentChildPongFresh(maxAgeMs = 7L * 60L * 1000L)
@@ -3045,6 +3086,75 @@ class KidsGuardAccessibilityService : AccessibilityService() {
         selfPkgLower = selfPkgLower
       )) {
       return
+    }
+
+    // Pro 23: Активное самовосстановление во время работы ребёнка на телефоне (не чаще 1 раза в 60с).
+    if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+      val nowHealMs = System.currentTimeMillis()
+      val bgAlive = com.example.service.KidsGuardBackgroundService.isRunning
+      val cloudFreshNow = com.example.data.cloud.FirestoreCloudBridge.isLastCloudPulseFresh(maxAgeMs = 4L * 60L * 1000L)
+      val wanAliveNow = com.example.data.cloud.DirectP2pSocketEngine.hasHealthyLiveWan(maxSilentMs = 150_000L)
+      val hasWifiNow = com.example.data.cloud.DirectP2pSocketEngine.getActiveNetworkTypeLabel() == "WIFI"
+      val lanAliveNow = com.example.data.cloud.DirectP2pSocketEngine.isChildLanServerActive()
+      if (shouldTriggerActiveA11ySelfHeal(
+          nowMs = nowHealMs,
+          lastCheckMs = lastActiveSelfHealMs,
+          bgServiceRunning = bgAlive,
+          cloudPulseFresh = cloudFreshNow,
+          wanHealthy = wanAliveNow,
+          hasWifi = hasWifiNow,
+          lanServerActive = lanAliveNow
+        )) {
+        lastActiveSelfHealMs = nowHealMs
+        serviceScope.launch(Dispatchers.IO) {
+          try {
+            val bootCfg = com.example.util.BootPrefs.load(applicationContext)
+            val cid = activeChildId.takeIf { it > 0L } ?: bootCfg.childId.takeIf { it > 0L } ?: 1L
+            var fgsRestarted = bgAlive
+            if (!bgAlive) {
+              fgsRestarted = com.example.service.KidsGuardBackgroundService.start(applicationContext, cid, enableProjectionFgs = false)
+            }
+            com.example.data.cloud.DirectP2pSocketEngine.appContext = applicationContext
+            com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(bootCfg.allowMobileData, "A11Y_ACTIVE_HEAL")
+            if (bootCfg.pairingCode.length >= 6) {
+              com.example.data.cloud.DirectP2pSocketEngine.updateBoundPairingCode(bootCfg.pairingCode)
+              com.example.data.cloud.FirestoreCloudBridge.startChildCommandListener(
+                context = applicationContext,
+                childId = cid,
+                rawPairingCode = bootCfg.pairingCode,
+                forceRestart = !cloudFreshNow
+              )
+            }
+            com.example.data.cloud.DirectP2pSocketEngine.startEngine("CHILD", cid)
+            if (hasWifiNow && !lanAliveNow) {
+              com.example.data.cloud.DirectP2pSocketEngine.ensureChildLanServerRunning()
+            }
+            var cloudOk = cloudFreshNow
+            if (!cloudFreshNow && bootCfg.pairingCode.length >= 6 && com.example.data.cloud.DirectP2pSocketEngine.isChildNetworkAllowedNow()) {
+              cloudOk = com.example.data.cloud.FirestoreCloudBridge.publishConfirmedChildPulse(
+                context = applicationContext,
+                childId = cid,
+                rawPairingCode = bootCfg.pairingCode,
+                pulseSource = "A11Y_ACTIVE_HEAL"
+              )
+            }
+            var wanOk = wanAliveNow
+            if (!wanAliveNow && com.example.data.cloud.DirectP2pSocketEngine.isChildNetworkAllowedNow()) {
+              wanOk = com.example.data.cloud.DirectP2pSocketEngine.probeOrReconnectWanForWake(
+                maxProbeWaitMs = 2_000L,
+                maxReconnectWaitMs = 5_000L
+              )
+              if (wanOk) com.example.data.cloud.RealtimeCloudRelay.publishChildPong(cid)
+            }
+            com.example.util.DeviceControlDebugger.logEventImmediate(
+              action = "A11Y_ВОССТАНОВЛЕНИЕ",
+              details = "Авто-лечение при активном экране: FGS=$bgAlive→$fgsRestarted, LAN=$lanAliveNow, Firebase=$cloudFreshNow→$cloudOk, MQTT=$wanAliveNow→$wanOk, сеть=${com.example.data.cloud.DirectP2pSocketEngine.getActiveNetworkTypeLabel()}",
+              status = if (cloudOk || wanOk) "SUCCESS" else "WARNING",
+              source = "CHILD"
+            )
+          } catch (_: Exception) {}
+        }
+      }
     }
 
     // ПРЕДПУСКОВОЙ ПЕРЕХВАТ НАЖАТИЯ НА ИКОНКУ (0 мс ДО СТАРТА ACTIVITY — Pro.95):

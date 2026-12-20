@@ -1651,20 +1651,35 @@ object DirectP2pSocketEngine {
     }
   }
 
-  /** Родитель переключил режим сети ребёнка: применяем мгновенно. */
-  fun setAllowMobileData(allow: Boolean) {
+  /** Родитель переключил режим сети ребёнка: применяем мгновенно и фиксируем источник в журнале. */
+  fun setAllowMobileData(allow: Boolean, sourceTag: String = "SYSTEM") {
     if (allowMobileData == allow) return
+    val prev = allowMobileData
     val cid = thisDeviceBoundChildId.takeIf { it > 0L } ?: 1L
-    if (!allow && currentRole == "CHILD") {
+    if (currentRole == "CHILD") {
       refreshNetworkState()
-      if (!hasWifi) {
+      com.example.util.DeviceControlDebugger.logEventImmediate(
+        action = "РЕЖИМ_СЕТИ_ИЗМЕНЁН",
+        details = "allowMobileData: $prev → $allow (источник=$sourceTag, Wi-Fi=$hasWifi, 4G=$hasCellular)",
+        status = if (allow) "SUCCESS" else "WARNING",
+        source = "CHILD"
+      )
+      if (!allow && !hasWifi) {
         // Если Wi-Fi сейчас нет, перед отключением 4G мгновенно уведомляем родителя, что ребёнок ушёл в Оффлайн
         RealtimeCloudRelay.publishChildOffline(cid)
       }
     }
     allowMobileData = allow
     forceResetAllTransports("allowMobileData=$allow")
-    Log.d(TAG, "Network mode changed: allowMobileData=$allow; reset all transports")
+    Log.d(TAG, "Network mode changed: allowMobileData=$allow (source=$sourceTag); reset all transports")
+  }
+
+  fun ensureChildLanServerRunning() {
+    if (currentRole != "CHILD") return
+    refreshNetworkState()
+    if (!hasWifi) return
+    startChildTcpServerIfNeeded()
+    sendSingleChildLanBeaconNow()
   }
 
   private fun broadcastImmediateChildOnlinePresence() {
@@ -2483,6 +2498,14 @@ object DirectP2pSocketEngine {
         }
       } catch (e: Exception) {
         Log.d(TAG, "ServerSocket bind notice: ${e.message}")
+        if (currentRole == "CHILD" && !isActive.not()) {
+          com.example.util.DeviceControlDebugger.logEvent(
+            action = "LAN_СЕРВЕР_СБОЙ",
+            details = "Локальный TCP-сервер ребёнка :$TCP_PORT остановлен (${e.message?.take(120) ?: "error"})",
+            status = "WARNING",
+            source = "CHILD"
+          )
+        }
       } finally {
         try { childServerSocket?.close() } catch (_: Exception) {}
         childServerSocket = null

@@ -868,13 +868,15 @@ class ParentalControlRepository(private val context: Context) {
                     }
                     "NET_WIFI_ONLY" -> {
                       com.example.data.cloud.RealtimeCloudRelay.setAuthoritativeParentToggle(thisChildId, allowMobileData = false)
+                      com.example.util.BootPrefs.setAllowMobileData(context, false)
                       dao.setChildAllowMobileData(thisChildId, false)
-                      com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(false)
+                      com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(false, "REPO_NET_WIFI_ONLY")
                     }
                     "NET_ALL" -> {
                       com.example.data.cloud.RealtimeCloudRelay.setAuthoritativeParentToggle(thisChildId, allowMobileData = true)
+                      com.example.util.BootPrefs.setAllowMobileData(context, true)
                       dao.setChildAllowMobileData(thisChildId, true)
-                      com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(true)
+                      com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(true, "REPO_NET_ALL")
                     }
                     "GPS_TRACKING_ON" -> {
                       com.example.data.cloud.RealtimeCloudRelay.setAuthoritativeParentToggle(thisChildId, gpsTrackingEnabled = true)
