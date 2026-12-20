@@ -254,6 +254,17 @@ object DeviceControlDebugger {
       val gpsMode = if (cachedChild?.gpsTrackingEnabled != false) "ВКЛ" else "ВЫКЛ"
       val studyMode = if (cachedChild?.studyModeActive == true) "ВКЛ" else "ВЫКЛ"
 
+      val localIp = com.example.data.cloud.DirectP2pSocketEngine.getLocalIpv4Address()
+      val lanSrv = com.example.data.cloud.DirectP2pSocketEngine.isChildLanServerActive()
+      val resSummary = XiaomiDiagnosticsHelper.collectRuntimeResourceSummary()
+      val offlineRulesInfo = if (role == "CHILD") {
+        val blkCnt = BootPrefs.getBlockedPackages(ctx).size
+        val limCnt = BootPrefs.getAppLimitsMap(ctx).size
+        val dayLim = BootPrefs.getDailyScreenLimitMinutes(ctx)
+        val dayUsed = BootPrefs.getDailyScreenUsedMinutesToday(ctx, DeviceUsageTracker.currentDateIso())
+        " | ОфлайнПравила=[блок=$blkCnt, лимиты=$limCnt, экран=$dayUsed/${dayLim}м]"
+      } else ""
+
       val summary = buildString {
         append("Причина=").append(triggerReason)
         append(" | Роль=").append(role)
@@ -262,6 +273,7 @@ object DeviceControlDebugger {
         append(if (charging) " (Зарядка)" else "")
         append(" | Брокер=").append(if (p2pStatus.isGlobalTcpSocketConnected) "ОНЛАЙН" else "ОФЛАЙН")
         append(" | LAN=").append(if (p2pStatus.isLanSocketConnected) "ДА" else "НЕТ")
+        append("(srv=").append(if (lanSrv) "ON" else "OFF").append(",IP=").append(localIp).append(")")
         append(" | БлокЭкрана=").append(if (isLocked) "ЗАБЛОКИРОВАН" else "СНЯТ")
         append(" | Сирена=").append(if (isSiren) "ИГРАЕТ" else "ВЫКЛ")
         append(" | РежимСети=").append(wifi4gMode)
@@ -271,6 +283,8 @@ object DeviceControlDebugger {
         append(", Окно=").append(if (overlayOk) "OK" else "НЕТ")
         append(", Usage=").append(if (usageOk) "OK" else "НЕТ")
         append(", Питание=").append(if (powerOk) "OK" else "ОГРАНИЧЕНО").append("]")
+        append(offlineRulesInfo)
+        append(" | ").append(resSummary)
       }
       forceLogInternal(
         action = "СРЕЗ_ПАРАМЕТРОВ",

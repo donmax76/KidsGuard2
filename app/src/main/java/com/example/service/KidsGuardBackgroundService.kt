@@ -208,7 +208,7 @@ class KidsGuardBackgroundService : Service() {
         activeChildId = cid
 
         com.example.data.cloud.DirectP2pSocketEngine.appContext = applicationContext
-        com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(bootCfg.allowMobileData)
+        com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(bootCfg.allowMobileData, "FGS_SCREEN")
         if (bootCfg.pairingCode.length >= 6) {
           com.example.data.cloud.DirectP2pSocketEngine.updateBoundPairingCode(bootCfg.pairingCode)
           com.example.data.cloud.FirestoreCloudBridge.startChildCommandListener(applicationContext, cid, bootCfg.pairingCode)
@@ -451,7 +451,7 @@ class KidsGuardBackgroundService : Service() {
         activeChildId = cid
 
         com.example.data.cloud.DirectP2pSocketEngine.appContext = applicationContext
-        com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(bootCfg.allowMobileData)
+        com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(bootCfg.allowMobileData, "FGS_DOZE_PULSE")
         if (bootCfg.pairingCode.length >= 6) {
           com.example.data.cloud.DirectP2pSocketEngine.updateBoundPairingCode(bootCfg.pairingCode)
           com.example.data.cloud.FirestoreCloudBridge.startChildCommandListener(applicationContext, cid, bootCfg.pairingCode)
@@ -549,10 +549,16 @@ class KidsGuardBackgroundService : Service() {
         val childRow = dao.getChildByIdOnce(cid) ?: dao.getAllChildrenOnce().firstOrNull()
         val resolvedCode = childRow?.pairingCode?.trim()?.takeIf { it.length >= 6 }
           ?: com.example.util.BootPrefs.getPairingCode(applicationContext)
-        val effectiveAllowMobile = childRow?.allowMobileData ?: bootCfg.allowMobileData
+        val effectiveAllowMobile = com.example.util.BootPrefs.resolveAuthoritativeChildAllowMobileData(
+          bootPrefsAllowMobile = bootCfg.allowMobileData,
+          migratedForceEnableNow = false
+        )
+        if (childRow != null && childRow.allowMobileData != effectiveAllowMobile) {
+          try { dao.setChildAllowMobileData(childRow.id, effectiveAllowMobile) } catch (_: Exception) {}
+        }
 
         com.example.data.cloud.DirectP2pSocketEngine.appContext = applicationContext
-        com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(effectiveAllowMobile)
+        com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(effectiveAllowMobile, "FGS_POST_UPDATE")
         if (resolvedCode.length >= 6) {
           com.example.util.BootPrefs.savePairingCode(applicationContext, resolvedCode)
           com.example.data.cloud.DirectP2pSocketEngine.updateBoundPairingCode(resolvedCode)
@@ -756,6 +762,7 @@ class KidsGuardBackgroundService : Service() {
       try {
         val bootCfg = dao.getFamilyConfigOnce()
         val bootChild = dao.getChildByIdOnce(activeChildId) ?: dao.getAllChildrenOnce().firstOrNull()
+        val bootPrefsSnap = com.example.util.BootPrefs.load(applicationContext)
         val resolvedCode = bootChild?.pairingCode?.trim()?.takeIf { it.length >= 6 }
           ?: com.example.util.BootPrefs.getPairingCode(applicationContext)
         val migratedLegacy = com.example.util.BootPrefs.consumeV3337EnableMobileDataMigrationOnce(applicationContext)
@@ -763,12 +770,19 @@ class KidsGuardBackgroundService : Service() {
         val migratedPro22 = com.example.util.BootPrefs.consumePro22MobileDataMigrationOnce(applicationContext, "CHILD")
         val migratedPro24 = com.example.util.BootPrefs.consumePro24MobileDataMigrationOnce(applicationContext, "CHILD")
         val migratedMobile = migratedLegacy || migratedPro20 || migratedPro22 || migratedPro24
-        val effectiveAllowMobile = com.example.util.BootPrefs.resolveEffectiveAllowMobileDataForPro20(
-          migratedPro20Now = migratedMobile,
-          persistedAllowMobile = bootChild?.allowMobileData ?: true
+        // Pro 26: BootPrefs — единственный авторитетный источник allowMobileData на ребёнке;
+        // старое значение из Room никогда не откатывает режим сети обратно в «Только Wi-Fi»!
+        val effectiveAllowMobile = com.example.util.BootPrefs.resolveAuthoritativeChildAllowMobileData(
+          bootPrefsAllowMobile = bootPrefsSnap.allowMobileData,
+          migratedForceEnableNow = migratedMobile
         )
-        if (migratedMobile && bootChild != null && !bootChild.allowMobileData) {
-          try { dao.updateChild(bootChild.copy(allowMobileData = true)) } catch (_: Exception) {}
+        if (bootChild != null && bootChild.allowMobileData != effectiveAllowMobile) {
+          try { dao.updateChild(bootChild.copy(allowMobileData = effectiveAllowMobile)) } catch (_: Exception) {}
+        }
+        if (bootChild != null && bootChild.dailyScreenLimitMinutes > 0 &&
+          com.example.util.BootPrefs.getDailyScreenLimitMinutes(applicationContext) <= 0
+        ) {
+          com.example.util.BootPrefs.saveDailyScreenLimitMinutes(applicationContext, bootChild.dailyScreenLimitMinutes)
         }
         if (resolvedCode.length >= 6) {
           com.example.util.BootPrefs.savePairingCode(applicationContext, resolvedCode)
@@ -783,7 +797,7 @@ class KidsGuardBackgroundService : Service() {
             )
           )
         }
-        com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(effectiveAllowMobile)
+        com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(effectiveAllowMobile, "FGS_BOOT_LOOP")
         com.example.util.BootPrefs.save(
           context = applicationContext,
           role = "CHILD",
@@ -1236,43 +1250,50 @@ class KidsGuardBackgroundService : Service() {
               )
               LockOverlayService.start(applicationContext)
             } else if (!isLockedNow && activePkgLow.isNotBlank() && !isCoreWhitelisted && !isOtaVerifierOrInstallerPkg) {
-              val dailyLimit = childProfile?.dailyScreenLimitMinutes ?: 0
-              val usedToday = childProfile?.usedScreenTimeMinutes ?: 0
+              val todayIso = DeviceUsageTracker.currentDateIso()
+              val dailyLimit = (childProfile?.dailyScreenLimitMinutes ?: 0).takeIf { it > 0 }
+                ?: com.example.util.BootPrefs.getDailyScreenLimitMinutes(applicationContext)
+              val usedToday = maxOf(
+                childProfile?.usedScreenTimeMinutes ?: 0,
+                com.example.util.BootPrefs.getDailyScreenUsedMinutesToday(applicationContext, todayIso)
+              )
               val appEntity = dao.getAppsForChildOnce(activeChildId).firstOrNull {
                 it.packageName.trim().lowercase() == activePkgLow
               }
-              val isPkgBlocked = if (appEntity != null) {
-                appEntity.isBlocked
-              } else {
+              val isPkgBlocked = (appEntity?.isBlocked == true) ||
                 com.example.util.BootPrefs.isPackageBlocked(applicationContext, activePkgLow)
-              }
               val bootLimitForPkg = com.example.util.BootPrefs.getAppLimitsMap(applicationContext)[activePkgLow] ?: 0
               val effectiveAppLimit = (appEntity?.dailyLimitMinutes ?: 0).takeIf { it > 0 } ?: bootLimitForPkg
-              val isAppLimitExceeded = effectiveAppLimit in 1..(appEntity?.usedMinutesToday ?: 0)
+              val appUsedToday = maxOf(
+                appEntity?.usedMinutesToday ?: 0,
+                com.example.util.BootPrefs.getAppUsedMinutesTodayMap(applicationContext, todayIso)[activePkgLow] ?: 0
+              )
               val isUnlockedByPin = KidsGuardAccessibilityService.isPackageTemporarilyUnlocked(activePkgLow)
 
-              if ((isPkgBlocked || isAppLimitExceeded) && !isUnlockedByPin) {
+              val restriction = com.example.util.BootPrefs.evaluateAutonomousAppRestriction(
+                isAppBlocked = isPkgBlocked,
+                appLimitMinutes = effectiveAppLimit,
+                appUsedMinutesToday = appUsedToday,
+                dailyScreenLimitMinutes = dailyLimit,
+                dailyScreenUsedMinutesToday = usedToday,
+                isTemporarilyUnlockedByPin = isUnlockedByPin
+              )
+              if (restriction != null) {
                 val friendly = appEntity?.appName?.takeIf { it.isNotBlank() }
                   ?: DeviceUsageTracker.getFriendlyAppLabel(applicationContext, activePkg ?: activePkgLow)
-                val blockMsg = if (isPkgBlocked) {
-                  "Программа «$friendly» заблокирована родителем.\nВведите PIN-код родителя, чтобы открыть программу на 15 мин."
-                } else {
-                  "Дневной лимит для «$friendly» ($effectiveAppLimit мин) исчерпан!"
+                val blockMsg = when (restriction) {
+                  com.example.util.BootPrefs.AutonomousRestrictionReason.BLOCKED ->
+                    "Программа «$friendly» заблокирована родителем.\nВведите PIN-код родителя, чтобы открыть программу на 15 мин."
+                  com.example.util.BootPrefs.AutonomousRestrictionReason.APP_LIMIT ->
+                    "Дневной лимит для «$friendly» ($effectiveAppLimit мин) исчерпан!\nВведите PIN-код родителя, чтобы открыть программу на 15 мин."
+                  com.example.util.BootPrefs.AutonomousRestrictionReason.DAILY_SCREEN_LIMIT ->
+                    "Дневной лимит экранного времени ($dailyLimit мин) на сегодня исчерпан!\nВведите PIN-код родителя, чтобы временно открыть программу."
                 }
                 KidsGuardAccessibilityService.killBlockedPackageCompletely(applicationContext, activePkg ?: activePkgLow)
                 LockOverlayService.showBlockedAppFallback(applicationContext, activePkgLow, blockMsg)
                 com.example.ui.screens.ChildLockScreenActivity.launch(
                   context = applicationContext,
                   reason = blockMsg,
-                  isDeviceTotalLock = false,
-                  blockedPackageName = activePkgLow
-                )
-              } else if (dailyLimit in 1..usedToday && !isUnlockedByPin) {
-                val limitMsg = "Дневной лимит экранного времени ($dailyLimit мин) на сегодня исчерпан!"
-                LockOverlayService.showBlockedAppFallback(applicationContext, activePkgLow, limitMsg)
-                com.example.ui.screens.ChildLockScreenActivity.launch(
-                  context = applicationContext,
-                  reason = limitMsg,
                   isDeviceTotalLock = false,
                   blockedPackageName = activePkgLow
                 )
@@ -1392,14 +1413,15 @@ class KidsGuardBackgroundService : Service() {
             }
             if (com.example.data.cloud.DirectP2pSocketEngine.isChildNetworkAllowedNow()) {
               acquireChildWifiLockIfNeeded()
-              if (activeChildId > 0) {
+              com.example.data.cloud.DirectP2pSocketEngine.ensureChildLanServerRunning()
+              val cloudOk = if (activeChildId > 0) {
                 com.example.data.cloud.FirestoreCloudBridge.publishConfirmedChildPulse(
                   context = applicationContext,
                   childId = activeChildId,
                   rawPairingCode = bootCfgNow.pairingCode,
                   pulseSource = if (screenInteractive) "FGS_LOOP_ACTIVE" else "FGS_LOOP_SLEEP"
                 )
-              }
+              } else false
               val wanHealthy = com.example.data.cloud.DirectP2pSocketEngine.hasHealthyLiveWan(maxSilentMs = 95_000L)
               if (!wanHealthy) {
                 com.example.data.cloud.DirectP2pSocketEngine.probeOrReconnectWanForWake(
@@ -1409,6 +1431,11 @@ class KidsGuardBackgroundService : Service() {
               }
               if (activeChildId > 0 && com.example.data.cloud.DirectP2pSocketEngine.hasHealthyLiveWan(maxSilentMs = 95_000L)) {
                 com.example.data.cloud.RealtimeCloudRelay.publishChildPong(activeChildId)
+              } else if (!cloudOk) {
+                KidsGuardBootJobService.scheduleWaitForNetworkReturn(
+                  applicationContext,
+                  wifiOnly = !bootCfgNow.allowMobileData
+                )
               }
             } else {
               KidsGuardBootJobService.scheduleWaitForNetworkReturn(
@@ -1593,10 +1620,12 @@ class KidsGuardBackgroundService : Service() {
                             activeChildId,
                             dailyScreenLimitMinutes = mins
                           )
+                          com.example.util.BootPrefs.saveDailyScreenLimitMinutes(applicationContext, mins)
+                          KidsGuardAccessibilityService.instance?.updateDailyScreenLimitImmediate(mins)
                           dao.setChildDailyLimit(activeChildId, mins)
                           com.example.util.DeviceControlDebugger.logEvent(
                             "ДНЕВНОЙ_ЛИМИТ",
-                            "Изменён дневной лимит экранного времени: $mins мин",
+                            "Изменён дневной лимит экранного времени: $mins мин (сохранено автономно)",
                             "SUCCESS",
                             "CHILD"
                           )
@@ -2634,14 +2663,23 @@ class KidsGuardBackgroundService : Service() {
         }
         true
       } catch (e: Exception) {
-        Log.w(TAG, "Direct FGS start blocked (${e.javaClass.simpleName}: ${e.message}) -> trying AccessibilityService exemption")
+        val errClass = e.javaClass.simpleName
+        val errMsg = e.message?.take(120).orEmpty()
+        Log.w(TAG, "Direct FGS start blocked ($errClass: $errMsg) -> trying AccessibilityService exemption")
         val a11yOk = try {
           KidsGuardAccessibilityService.instance?.startBackgroundServiceFromAccessibility(childId) == true
         } catch (_: Exception) {
           false
         }
+        com.example.util.DeviceControlDebugger.logEventImmediate(
+          action = "FGS_ЗАПУСК_ОТКЛОНЁН",
+          details = "Прямой старт FGS отклонён ($errClass: $errMsg) | A11y-обход=$a11yOk | ${com.example.util.XiaomiDiagnosticsHelper.collectRuntimeResourceSummary()}",
+          status = if (a11yOk) "INFO" else "WARNING",
+          source = "CHILD"
+        )
         if (!a11yOk) {
-          Log.e(TAG, "Failed starting KidsGuardBackgroundService: ${e.message}")
+          KidsGuardBootJobService.scheduleExpeditedNetworkWake(context.applicationContext)
+          Log.e(TAG, "Failed starting KidsGuardBackgroundService: $errMsg")
         }
         a11yOk
       }

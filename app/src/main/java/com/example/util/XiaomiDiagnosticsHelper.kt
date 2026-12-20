@@ -564,10 +564,25 @@ object XiaomiDiagnosticsHelper {
       }
       DeviceControlDebugger.logEvent(
         action = "ПРИЧИНА_ОСТАНОВКИ_ФОНА",
-        details = "$exitText | Питание=$battLabel | Фон=$bgLabel",
+        details = "$exitText | Питание=$battLabel | Фон=$bgLabel | ${collectRuntimeResourceSummary()}",
         status = status,
         source = "CHILD"
       )
     } catch (_: Exception) {}
+  }
+
+  /**
+   * Pro 26: Компактный срез нагрузки процесса (Heap RAM + активные потоки JVM) для диагностики LMK на Xiaomi.
+   */
+  fun collectRuntimeResourceSummary(): String {
+    return try {
+      val rt = Runtime.getRuntime()
+      val usedMb = ((rt.totalMemory() - rt.freeMemory()) / (1024L * 1024L)).coerceAtLeast(0L)
+      val maxMb = (rt.maxMemory() / (1024L * 1024L)).coerceAtLeast(1L)
+      val threads = Thread.activeCount()
+      "RAM=${usedMb}/${maxMb}МБ, потоки=$threads"
+    } catch (_: Exception) {
+      "RAM=?, потоки=?"
+    }
   }
 }

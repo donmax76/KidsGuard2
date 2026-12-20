@@ -213,6 +213,12 @@ object BootPrefs {
   private const val KEY_BLOCKED_PACKAGES_CSV = "blockedPackagesCsv"
   private const val KEY_BLOCKED_DOMAINS_CSV = "blockedDomainsCsv"
   private const val KEY_APP_LIMITS_JSON = "appLimitsJson"
+  private const val KEY_APP_USED_MINUTES_JSON = "appUsedMinutesTodayJson"
+  private const val KEY_APP_USED_DATE_ISO = "appUsedMinutesDateIso"
+  private const val KEY_DAILY_SCREEN_LIMIT_MIN = "dailyScreenLimitMinutes"
+  private const val KEY_DAILY_SCREEN_USED_MIN = "dailyScreenUsedMinutesToday"
+  private const val KEY_DAILY_SCREEN_USED_DATE_ISO = "dailyScreenUsedDateIso"
+  private const val KEY_LAST_OFFLINE_SINCE_MS = "lastOfflineSinceMs"
   private const val KEY_POLICY_UPDATED_AT = "policyUpdatedAtMs"
   private const val KEY_AUTO_UPDATE_GRANTED = "autoUpdateGranted"
   private const val KEY_LIVE_STREAM_GRANTED = "liveStreamGranted"
@@ -591,6 +597,187 @@ object BootPrefs {
     }
   }
 
+  /**
+   * Pro 26: Автономное хранение общего дневного лимита экрана в Device Protected Storage
+   * (переживает отсутствие интернета, перезагрузку и выгрузку процесса LMK).
+   */
+  fun saveDailyScreenLimitMinutes(context: Context?, limitMinutes: Int) {
+    if (context == null) return
+    try {
+      prefs(context).edit()
+        .putInt(KEY_DAILY_SCREEN_LIMIT_MIN, limitMinutes.coerceAtLeast(0))
+        .putLong(KEY_POLICY_UPDATED_AT, System.currentTimeMillis())
+        .commit()
+    } catch (_: Exception) {}
+  }
+
+  fun getDailyScreenLimitMinutes(context: Context?): Int {
+    if (context == null) return 0
+    return try {
+      prefs(context).getInt(KEY_DAILY_SCREEN_LIMIT_MIN, 0).coerceAtLeast(0)
+    } catch (_: Exception) {
+      0
+    }
+  }
+
+  /**
+   * Pro 26: Неснижаемый суточный счётчик использованных минут по каждому приложению (сброс строго в 00:00).
+   * Гарантирует, что при перезапуске процесса, потере сети или сбросе системного кэша UsageStats
+   * накопленные минуты за сегодня НЕ обнуляются!
+   */
+  fun getAppUsedMinutesTodayMap(context: Context?, currentDateIso: String): Map<String, Int> {
+    if (context == null || currentDateIso.isBlank()) return emptyMap()
+    return try {
+      val p = prefs(context)
+      val savedDate = p.getString(KEY_APP_USED_DATE_ISO, "")?.trim().orEmpty()
+      if (savedDate != currentDateIso.trim()) return emptyMap()
+      val raw = p.getString(KEY_APP_USED_MINUTES_JSON, "")?.trim().orEmpty()
+      if (raw.isBlank()) return emptyMap()
+      val json = org.json.JSONObject(raw)
+      val map = mutableMapOf<String, Int>()
+      val keys = json.keys()
+      while (keys.hasNext()) {
+        val k = keys.next().trim().lowercase()
+        val v = json.optInt(k, 0)
+        if (k.isNotBlank() && v > 0) {
+          map[k] = v
+        }
+      }
+      map
+    } catch (_: Exception) {
+      emptyMap()
+    }
+  }
+
+  fun saveAppUsedMinutesTodayMap(context: Context?, currentDateIso: String, usedMap: Map<String, Int>) {
+    if (context == null || currentDateIso.isBlank()) return
+    try {
+      val cleanDate = currentDateIso.trim()
+      val existing = getAppUsedMinutesTodayMap(context, cleanDate).toMutableMap()
+      for ((k, v) in usedMap) {
+        val pkgLow = k.trim().lowercase()
+        if (pkgLow.isNotBlank() && v > 0) {
+          existing[pkgLow] = maxOf(existing[pkgLow] ?: 0, v)
+        }
+      }
+      val json = org.json.JSONObject()
+      for ((k, v) in existing) {
+        if (v > 0) json.put(k, v)
+      }
+      prefs(context).edit()
+        .putString(KEY_APP_USED_DATE_ISO, cleanDate)
+        .putString(KEY_APP_USED_MINUTES_JSON, json.toString())
+        .commit()
+    } catch (_: Exception) {}
+  }
+
+  fun mergeAppUsedMinutesToday(context: Context?, currentDateIso: String, packageName: String, usedMinutes: Int): Int {
+    if (context == null || currentDateIso.isBlank()) return usedMinutes.coerceAtLeast(0)
+    val pkgLow = packageName.trim().lowercase()
+    if (pkgLow.isBlank()) return usedMinutes.coerceAtLeast(0)
+    val cleanDate = currentDateIso.trim()
+    val existing = getAppUsedMinutesTodayMap(context, cleanDate)
+    val merged = maxOf(existing[pkgLow] ?: 0, usedMinutes.coerceAtLeast(0))
+    if (merged > (existing[pkgLow] ?: 0)) {
+      saveAppUsedMinutesTodayMap(context, cleanDate, mapOf(pkgLow to merged))
+    }
+    return merged
+  }
+
+  fun getDailyScreenUsedMinutesToday(context: Context?, currentDateIso: String): Int {
+    if (context == null || currentDateIso.isBlank()) return 0
+    return try {
+      val p = prefs(context)
+      val savedDate = p.getString(KEY_DAILY_SCREEN_USED_DATE_ISO, "")?.trim().orEmpty()
+      if (savedDate != currentDateIso.trim()) 0
+      else p.getInt(KEY_DAILY_SCREEN_USED_MIN, 0).coerceAtLeast(0)
+    } catch (_: Exception) {
+      0
+    }
+  }
+
+  fun saveDailyScreenUsedMinutesToday(context: Context?, currentDateIso: String, usedMinutes: Int): Int {
+    if (context == null || currentDateIso.isBlank()) return usedMinutes.coerceAtLeast(0)
+    val cleanDate = currentDateIso.trim()
+    val prev = getDailyScreenUsedMinutesToday(context, cleanDate)
+    val merged = maxOf(prev, usedMinutes.coerceAtLeast(0))
+    try {
+      prefs(context).edit()
+        .putString(KEY_DAILY_SCREEN_USED_DATE_ISO, cleanDate)
+        .putInt(KEY_DAILY_SCREEN_USED_MIN, merged)
+        .commit()
+    } catch (_: Exception) {}
+    return merged
+  }
+
+  fun clearDailyUsageForNewDay(context: Context?, newDateIso: String) {
+    if (context == null || newDateIso.isBlank()) return
+    try {
+      val cleanDate = newDateIso.trim()
+      prefs(context).edit()
+        .putString(KEY_USAGE_DATE_ISO, cleanDate)
+        .putString(KEY_APP_USED_DATE_ISO, cleanDate)
+        .putString(KEY_APP_USED_MINUTES_JSON, "{}")
+        .putString(KEY_DAILY_SCREEN_USED_DATE_ISO, cleanDate)
+        .putInt(KEY_DAILY_SCREEN_USED_MIN, 0)
+        .commit()
+    } catch (_: Exception) {}
+  }
+
+  fun markOfflineGapStartedIfNeeded(context: Context?, nowMs: Long = System.currentTimeMillis()) {
+    if (context == null) return
+    try {
+      val p = prefs(context)
+      if (p.getLong(KEY_LAST_OFFLINE_SINCE_MS, 0L) <= 0L) {
+        p.edit().putLong(KEY_LAST_OFFLINE_SINCE_MS, nowMs).commit()
+      }
+    } catch (_: Exception) {}
+  }
+
+  fun consumeOfflineGapDurationMs(context: Context?, nowMs: Long = System.currentTimeMillis()): Long {
+    if (context == null) return 0L
+    return try {
+      val p = prefs(context)
+      val since = p.getLong(KEY_LAST_OFFLINE_SINCE_MS, 0L)
+      if (since > 0L) {
+        p.edit().putLong(KEY_LAST_OFFLINE_SINCE_MS, 0L).commit()
+        (nowMs - since).coerceAtLeast(0L)
+      } else 0L
+    } catch (_: Exception) {
+      0L
+    }
+  }
+
+  /**
+   * Pro 26: Авторитетный приоритет флага 4G на телефоне ребёнка — BootPrefs ВСЕГДА главнее
+   * устаревшей записи Room при старте служб (Room меняется только по явной команде родителя).
+   */
+  internal fun resolveAuthoritativeChildAllowMobileData(
+    bootPrefsAllowMobile: Boolean,
+    migratedForceEnableNow: Boolean = false
+  ): Boolean {
+    return if (migratedForceEnableNow) true else bootPrefsAllowMobile
+  }
+
+  /**
+   * Pro 26: Единое автономное решение о блокировке приложения (работает 100% без сети!).
+   * Возвращает: "BLOCKED", "APP_LIMIT", "DAILY_SCREEN_LIMIT" или null (разрешено).
+   */
+  internal fun evaluateAutonomousAppRestriction(
+    isAppBlocked: Boolean,
+    appLimitMinutes: Int,
+    appUsedMinutesToday: Int,
+    dailyScreenLimitMinutes: Int,
+    dailyScreenUsedMinutesToday: Int,
+    isTemporarilyUnlockedByPin: Boolean
+  ): String? {
+    if (isTemporarilyUnlockedByPin) return null
+    if (isAppBlocked) return "BLOCKED"
+    if (appLimitMinutes > 0 && appUsedMinutesToday >= appLimitMinutes) return "APP_LIMIT"
+    if (dailyScreenLimitMinutes > 0 && dailyScreenUsedMinutesToday >= dailyScreenLimitMinutes) return "DAILY_SCREEN_LIMIT"
+    return null
+  }
+
   fun getPolicyUpdatedAtMs(context: Context?): Long {
     if (context == null) return 0L
     return try {
@@ -617,7 +804,8 @@ object BootPrefs {
     a11yTamperShield: Boolean? = null,
     dohBlockEnabled: Boolean? = null,
     shadeGuardEnabled: Boolean? = null,
-    dnsFilterEnabled: Boolean? = null
+    dnsFilterEnabled: Boolean? = null,
+    dailyScreenLimitMinutes: Int? = null
   ) {
     if (context == null) return
     try {
@@ -664,6 +852,9 @@ object BootPrefs {
       }
       if (dnsFilterEnabled != null) {
         editor.putBoolean("dns_filter_enabled", dnsFilterEnabled)
+      }
+      if (dailyScreenLimitMinutes != null && dailyScreenLimitMinutes >= 0) {
+        editor.putInt(KEY_DAILY_SCREEN_LIMIT_MIN, dailyScreenLimitMinutes)
       }
       if (!masterPin.isNullOrBlank()) {
         val existingPin = prefs(context).getString(KEY_MASTER_PIN, DEFAULT_PIN)

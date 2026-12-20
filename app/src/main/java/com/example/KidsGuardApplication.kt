@@ -33,7 +33,7 @@ class KidsGuardApplication : Application() {
       if (!isChild) return
 
       val childId = boot.childId.takeIf { it > 0L } ?: 1L
-      DirectP2pSocketEngine.setAllowMobileData(boot.allowMobileData)
+      DirectP2pSocketEngine.setAllowMobileData(boot.allowMobileData, "APP_BOOT")
       if (boot.pairingCode.length >= 6) {
         DirectP2pSocketEngine.updateBoundPairingCode(boot.pairingCode)
       }
@@ -76,6 +76,10 @@ class KidsGuardApplication : Application() {
       if (aggressive || level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
         com.example.util.ScreenShotManager.trimMemoryCaches(aggressive = aggressive)
         com.example.ui.components.trimHdMapTileMemoryCache(aggressive = aggressive)
+        if (aggressive) {
+          DirectP2pSocketEngine.trimIdleNetworkPools()
+          logMemoryPressureIfNeeded("onTrimMemory(level=$level)")
+        }
       }
     } catch (_: Exception) {}
   }
@@ -85,12 +89,33 @@ class KidsGuardApplication : Application() {
     try {
       com.example.util.ScreenShotManager.trimMemoryCaches(aggressive = true)
       com.example.ui.components.trimHdMapTileMemoryCache(aggressive = true)
+      DirectP2pSocketEngine.trimIdleNetworkPools()
+      logMemoryPressureIfNeeded("onLowMemory")
+    } catch (_: Exception) {}
+  }
+
+  private fun logMemoryPressureIfNeeded(trigger: String) {
+    val now = System.currentTimeMillis()
+    if (now - lastMemoryPressureLogMs < 5L * 60_000L) return
+    lastMemoryPressureLogMs = now
+    try {
+      val role = if (DirectP2pSocketEngine.currentRole == "CHILD") "CHILD" else "PARENT"
+      val summary = com.example.util.XiaomiDiagnosticsHelper.collectRuntimeResourceSummary()
+      com.example.util.DeviceControlDebugger.logEventImmediate(
+        "ПАМЯТЬ_СИСТЕМЫ",
+        "Сигнал нехватки памяти [$trigger]: $summary • кэши и HTTP-пулы очищены",
+        "WARNING",
+        role
+      )
     } catch (_: Exception) {}
   }
 
   companion object {
     @Volatile
     private var crashHandlerInstalled = false
+
+    @Volatile
+    private var lastMemoryPressureLogMs = 0L
 
     internal fun shouldStartForegroundServiceFromApplicationOnCreate(): Boolean = false
 

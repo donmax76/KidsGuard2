@@ -954,6 +954,16 @@ class KidsGuardAccessibilityService : AccessibilityService() {
   private var appLimitsMap = mapOf<String, Pair<Int, Int>>() // pkg -> (limitMinutes, usedMinutes)
 
   @Volatile
+  private var dailyScreenLimitMinutesCached: Int = 0
+
+  @Volatile
+  private var dailyScreenUsedMinutesCached: Int = 0
+
+  fun updateDailyScreenLimitImmediate(limitMinutes: Int) {
+    dailyScreenLimitMinutesCached = limitMinutes.coerceAtLeast(0)
+  }
+
+  @Volatile
   private var blockedDomainsList = listOf<String>()
 
   @Volatile
@@ -1045,7 +1055,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
         activeChildId = cid
 
         com.example.data.cloud.DirectP2pSocketEngine.appContext = applicationContext
-        com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(bootCfg.allowMobileData)
+        com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(bootCfg.allowMobileData, "A11Y_WAKE")
         com.example.data.cloud.DirectP2pSocketEngine.startEngine("CHILD", cid)
         if (!com.example.service.KidsGuardBackgroundService.isRunning) {
           try {
@@ -1118,10 +1128,14 @@ class KidsGuardAccessibilityService : AccessibilityService() {
     if (bootDomains.isNotEmpty()) {
       blockedDomainsList = bootDomains.toList()
     }
+    val todayIsoInit = DeviceUsageTracker.currentDateIso()
     val bootLimits = com.example.util.BootPrefs.getAppLimitsMap(applicationContext)
+    val bootUsedTodayInit = com.example.util.BootPrefs.getAppUsedMinutesTodayMap(applicationContext, todayIsoInit)
     if (bootLimits.isNotEmpty() && appLimitsMap.isEmpty()) {
-      appLimitsMap = bootLimits.mapValues { (_, lim) -> Pair(lim, 0) }
+      appLimitsMap = bootLimits.mapValues { (pkg, lim) -> Pair(lim, bootUsedTodayInit[pkg] ?: 0) }
     }
+    dailyScreenLimitMinutesCached = com.example.util.BootPrefs.getDailyScreenLimitMinutes(applicationContext)
+    dailyScreenUsedMinutesCached = com.example.util.BootPrefs.getDailyScreenUsedMinutesToday(applicationContext, todayIsoInit)
     rebuildBlockedLabelsIndex()
 
     val bootCfg = com.example.util.BootPrefs.load(applicationContext)
@@ -1140,7 +1154,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
       }
       if (!com.example.location.LiveLocationTracker.isEmulator()) {
         try {
-          com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(bootCfg.allowMobileData)
+          com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(bootCfg.allowMobileData, "A11Y_ON_CREATE")
           if (bootCfg.pairingCode.length >= 6) {
             com.example.data.cloud.DirectP2pSocketEngine.updateBoundPairingCode(bootCfg.pairingCode)
           }
@@ -1808,11 +1822,26 @@ class KidsGuardAccessibilityService : AccessibilityService() {
             if (resolvedCode.length >= 6) {
               com.example.util.BootPrefs.savePairingCode(applicationContext, resolvedCode)
             }
+            // Pro 26: BootPrefs — единственный авторитетный источник allowMobileData на ребёнке;
+            // не откатываем режим сети на старое значение Room (причина лога «Только Wi-Fi» в Pro 25)!
+            val effectiveAllowMobile = com.example.util.BootPrefs.resolveAuthoritativeChildAllowMobileData(
+              bootPrefsAllowMobile = bootCfg.allowMobileData,
+              migratedForceEnableNow = false
+            )
+            if (childProfile != null && childProfile.allowMobileData != effectiveAllowMobile) {
+              try { dao.setChildAllowMobileData(childProfile.id, effectiveAllowMobile) } catch (_: Exception) {}
+            }
+            if (childProfile != null && childProfile.dailyScreenLimitMinutes > 0 &&
+              com.example.util.BootPrefs.getDailyScreenLimitMinutes(applicationContext) <= 0
+            ) {
+              com.example.util.BootPrefs.saveDailyScreenLimitMinutes(applicationContext, childProfile.dailyScreenLimitMinutes)
+              dailyScreenLimitMinutesCached = childProfile.dailyScreenLimitMinutes
+            }
             com.example.util.BootPrefs.save(
               context = applicationContext,
               role = "CHILD",
               childId = cid,
-              allowMobileData = childProfile?.allowMobileData ?: bootCfg.allowMobileData,
+              allowMobileData = effectiveAllowMobile,
               familyId = cfg?.familyId ?: "family_default",
               permanentHardwareRole = "CHILD",
               masterPin = cfg?.parentMasterPin,
@@ -1820,16 +1849,16 @@ class KidsGuardAccessibilityService : AccessibilityService() {
             )
             if (childProfile != null) {
               com.example.data.cloud.RealtimeCloudRelay.replaceCachedChildProfile(
-                if (resolvedCode.length >= 6 && childProfile.pairingCode != resolvedCode) {
-                  childProfile.copy(pairingCode = resolvedCode, isPaired = true)
-                } else {
-                  childProfile
-                }
+                childProfile.copy(
+                  pairingCode = if (resolvedCode.length >= 6) resolvedCode else childProfile.pairingCode,
+                  isPaired = if (resolvedCode.length >= 6) true else childProfile.isPaired,
+                  allowMobileData = effectiveAllowMobile
+                )
               )
             }
 
             com.example.data.cloud.DirectP2pSocketEngine.appContext = applicationContext
-            com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(childProfile?.allowMobileData ?: bootCfg.allowMobileData)
+            com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(effectiveAllowMobile, "A11Y_CONNECTED")
             if (resolvedCode.length >= 6) {
               com.example.data.cloud.DirectP2pSocketEngine.updateBoundPairingCode(resolvedCode)
             }
@@ -2054,6 +2083,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
         val didResetMidnight = DeviceUsageTracker.ensureDailyMidnightReset(applicationContext, activeChildId)
         if (didResetMidnight) {
           appLimitsMap = appLimitsMap.mapValues { (_, pair) -> Pair(pair.first, 0) }
+          dailyScreenUsedMinutesCached = 0
         }
 
         val pkg = currentForegroundPackage
@@ -2075,7 +2105,16 @@ class KidsGuardAccessibilityService : AccessibilityService() {
 
           if (secondsInForeground >= 60) {
             secondsInForeground = 0
+            val pkgLow = pkg.trim().lowercase()
+            val todayIso = DeviceUsageTracker.currentDateIso()
             DeviceUsageTracker.recordAppSessionTime(applicationContext, activeChildId, pkg, 1)
+
+            val newDailyScreenUsed = maxOf(
+              dailyScreenUsedMinutesCached + 1,
+              com.example.util.BootPrefs.getDailyScreenUsedMinutesToday(applicationContext, todayIso)
+            )
+            dailyScreenUsedMinutesCached = newDailyScreenUsed
+            com.example.util.BootPrefs.saveDailyScreenUsedMinutesToday(applicationContext, todayIso, newDailyScreenUsed)
 
             if (com.example.data.cloud.DirectP2pSocketEngine.isParentActivelyConnected()) {
               com.example.data.cloud.OfflineStoreAndForwardManager.flushUnsyncedHistoryToParent(
@@ -2084,16 +2123,50 @@ class KidsGuardAccessibilityService : AccessibilityService() {
               )
             }
 
-            val limitInfo = appLimitsMap[pkg]
-            if (limitInfo != null && !DeviceUsageTracker.isWhitelistedCoreMdmPackage(applicationContext, pkg)) {
-              val (dailyLimit, used) = limitInfo
-              val newUsed = used + 1
-              appLimitsMap = appLimitsMap + (pkg to Pair(dailyLimit, newUsed))
-              if (dailyLimit in 1..newUsed && !isPackageTemporarilyUnlockedByPin(pkg)) {
+            if (!DeviceUsageTracker.isWhitelistedCoreMdmPackage(applicationContext, pkgLow)) {
+              val limitInfo = appLimitsMap[pkgLow]
+              var effectiveAppLimit = 0
+              var newAppUsed = 0
+              if (limitInfo != null) {
+                effectiveAppLimit = limitInfo.first
+                newAppUsed = maxOf(
+                  limitInfo.second + 1,
+                  com.example.util.BootPrefs.getAppUsedMinutesTodayMap(applicationContext, todayIso)[pkgLow] ?: 0
+                )
+                appLimitsMap = appLimitsMap + (pkgLow to Pair(effectiveAppLimit, newAppUsed))
+                com.example.util.BootPrefs.mergeAppUsedMinutesToday(applicationContext, todayIso, pkgLow, newAppUsed)
+              }
+              val effectiveDailyLimit = dailyScreenLimitMinutesCached.takeIf { it > 0 }
+                ?: com.example.util.BootPrefs.getDailyScreenLimitMinutes(applicationContext)
+              val restriction = com.example.util.BootPrefs.evaluateAutonomousAppRestriction(
+                isAppBlocked = blockedPackageNames.contains(pkgLow) || com.example.util.BootPrefs.isPackageBlocked(applicationContext, pkgLow),
+                appLimitMinutes = effectiveAppLimit,
+                appUsedMinutesToday = newAppUsed,
+                dailyScreenLimitMinutes = effectiveDailyLimit,
+                dailyScreenUsedMinutesToday = newDailyScreenUsed,
+                isTemporarilyUnlockedByPin = isPackageTemporarilyUnlockedByPin(pkgLow)
+              )
+              if (restriction != null) {
+                val friendly = DeviceUsageTracker.getFriendlyAppLabel(applicationContext, pkg)
+                val reasonMsg = when (restriction) {
+                  com.example.util.BootPrefs.AutonomousRestrictionReason.BLOCKED ->
+                    "Программа «$friendly» заблокирована родителем.\nВведите PIN-код родителя, чтобы открыть программу на 15 мин."
+                  com.example.util.BootPrefs.AutonomousRestrictionReason.APP_LIMIT ->
+                    "Лимит времени для «$friendly» ($effectiveAppLimit мин) на сегодня исчерпан!\nВведите PIN-код родителя, чтобы открыть программу на 15 мин."
+                  com.example.util.BootPrefs.AutonomousRestrictionReason.DAILY_SCREEN_LIMIT ->
+                    "Общий дневной лимит экранного времени ($effectiveDailyLimit мин) исчерпан!\nВведите PIN-код родителя, чтобы временно продолжить."
+                }
+                val isOfflineNow = com.example.util.XiaomiDiagnosticsHelper.detectNetworkType(applicationContext) == "NONE"
+                DeviceControlDebugger.logEventImmediate(
+                  "ЛИМИТ_ВРЕМЕНИ",
+                  "Автономное ограничение ($restriction) для «$friendly»${if (isOfflineNow) " [офлайн]" else ""} (прил=$newAppUsed/$effectiveAppLimit, экран=$newDailyScreenUsed/$effectiveDailyLimit мин)",
+                  "INTERCEPTED",
+                  "CHILD"
+                )
                 launch(Dispatchers.Main) {
                   interceptAndGateBlockedApp(
-                    packageName = pkg,
-                    reasonText = "Лимит времени на сегодня ($dailyLimit мин) исчерпан!\nВведите PIN-код родителя, чтобы продолжить."
+                    packageName = pkgLow,
+                    reasonText = reasonMsg
                   )
                 }
               }
@@ -2226,6 +2299,22 @@ class KidsGuardAccessibilityService : AccessibilityService() {
                   if (isDeviceLocked) {
                     com.example.util.BootPrefs.saveDeviceLockState(applicationContext, true)
                   }
+                  // Pro 26: Синхронизируем общий дневной лимит экрана и накопленные минуты для 100% офлайн-контроля
+                  val todayIso = DeviceUsageTracker.currentDateIso()
+                  val resolvedDailyLim = it.dailyScreenLimitMinutes.takeIf { lim -> lim > 0 }
+                    ?: com.example.util.BootPrefs.getDailyScreenLimitMinutes(applicationContext)
+                  dailyScreenLimitMinutesCached = resolvedDailyLim
+                  if (it.dailyScreenLimitMinutes > 0) {
+                    com.example.util.BootPrefs.saveDailyScreenLimitMinutes(applicationContext, it.dailyScreenLimitMinutes)
+                  }
+                  val resolvedDailyUsed = maxOf(
+                    it.usedScreenTimeMinutes,
+                    com.example.util.BootPrefs.getDailyScreenUsedMinutesToday(applicationContext, todayIso),
+                    dailyScreenUsedMinutesCached
+                  )
+                  dailyScreenUsedMinutesCached = resolvedDailyUsed
+                  com.example.util.BootPrefs.saveDailyScreenUsedMinutesToday(applicationContext, todayIso, resolvedDailyUsed)
+
                   com.example.location.LiveLocationTracker.setGpsTrackingAllowed(it.gpsTrackingEnabled)
                   launch(Dispatchers.Main) {
                     if (isDeviceLocked && isChildDeviceRole) {
@@ -2284,13 +2373,16 @@ class KidsGuardAccessibilityService : AccessibilityService() {
             blockedPackageNames = blocked
             rebuildBlockedLabelsIndex()
 
+            val todayIso = DeviceUsageTracker.currentDateIso()
             val bootLimits = com.example.util.BootPrefs.getAppLimitsMap(applicationContext)
+            val bootUsedToday = com.example.util.BootPrefs.getAppUsedMinutesTodayMap(applicationContext, todayIso)
             val limits = mutableMapOf<String, Pair<Int, Int>>()
             for (a in childApps) {
               val pkgLow = a.packageName.trim().lowercase()
               val effectiveLimit = if (a.dailyLimitMinutes > 0) a.dailyLimitMinutes else (bootLimits[pkgLow] ?: 0)
               if (effectiveLimit > 0 && !DeviceUsageTracker.isWhitelistedCoreMdmPackage(applicationContext, pkgLow)) {
-                limits[pkgLow] = Pair(effectiveLimit, a.usedMinutesToday)
+                val monotonicUsed = maxOf(a.usedMinutesToday, bootUsedToday[pkgLow] ?: 0)
+                limits[pkgLow] = Pair(effectiveLimit, monotonicUsed)
                 if (a.dailyLimitMinutes != effectiveLimit) {
                   dao.setAppLimitByPackageGlobal(a.packageName, effectiveLimit)
                 }
@@ -2299,31 +2391,74 @@ class KidsGuardAccessibilityService : AccessibilityService() {
             // Also enforce any bootLimits that aren't in Room rows yet
             for ((pkgLow, lim) in bootLimits) {
               if (lim > 0 && !limits.containsKey(pkgLow) && !DeviceUsageTracker.isWhitelistedCoreMdmPackage(applicationContext, pkgLow)) {
-                limits[pkgLow] = Pair(lim, 0)
+                limits[pkgLow] = Pair(lim, bootUsedToday[pkgLow] ?: 0)
               }
             }
             appLimitsMap = limits
-            Log.d(TAG, "Loaded rules for child $activeChildId: blocked=${blocked.size}, withLimits=${limits.size}")
+            Log.d(TAG, "Loaded rules for child $activeChildId: blocked=${blocked.size}, withLimits=${limits.size}, dailyScreen=$dailyScreenUsedMinutesCached/$dailyScreenLimitMinutesCached")
 
             val activePkg = currentForegroundPackage?.trim()?.lowercase()
             val rootPkg = try { rootInActiveWindow?.packageName?.toString()?.trim()?.lowercase() } catch (_: Exception) { null }
-            val targetBlockedNow = listOfNotNull(activePkg, rootPkg).firstOrNull {
-              blocked.contains(it) && !isPackageTemporarilyUnlockedByPin(it)
+            val effectiveDailyLimit = dailyScreenLimitMinutesCached.takeIf { it > 0 }
+              ?: com.example.util.BootPrefs.getDailyScreenLimitMinutes(applicationContext)
+            val effectiveDailyUsed = maxOf(
+              dailyScreenUsedMinutesCached,
+              com.example.util.BootPrefs.getDailyScreenUsedMinutesToday(applicationContext, todayIso)
+            )
+            var restrictedTargetPkg: String? = null
+            var restrictedReason: com.example.util.BootPrefs.AutonomousRestrictionReason? = null
+            for (cand in listOfNotNull(activePkg, rootPkg)) {
+              if (DeviceUsageTracker.isWhitelistedCoreMdmPackage(applicationContext, cand) ||
+                DeviceUsageTracker.isSystemShellOrNoiseEntry(cand)) continue
+              val limPair = limits[cand]
+              val res = com.example.util.BootPrefs.evaluateAutonomousAppRestriction(
+                isAppBlocked = blocked.contains(cand),
+                appLimitMinutes = limPair?.first ?: 0,
+                appUsedMinutesToday = limPair?.second ?: 0,
+                dailyScreenLimitMinutes = effectiveDailyLimit,
+                dailyScreenUsedMinutesToday = effectiveDailyUsed,
+                isTemporarilyUnlockedByPin = isPackageTemporarilyUnlockedByPin(cand)
+              )
+              if (res != null) {
+                restrictedTargetPkg = cand
+                restrictedReason = res
+                break
+              }
             }
-            if (isChildDeviceRole && !isDeviceLocked && !targetBlockedNow.isNullOrBlank()) {
-              val friendly = DeviceUsageTracker.getFriendlyAppLabel(applicationContext, targetBlockedNow)
+            if (isChildDeviceRole && !isDeviceLocked && !restrictedTargetPkg.isNullOrBlank() && restrictedReason != null) {
+              val friendly = DeviceUsageTracker.getFriendlyAppLabel(applicationContext, restrictedTargetPkg)
+              val limPair = limits[restrictedTargetPkg]
+              val reasonMsg = when (restrictedReason) {
+                com.example.util.BootPrefs.AutonomousRestrictionReason.BLOCKED ->
+                  "Программа «$friendly» заблокирована родителем.\nВведите PIN-код родителя, чтобы открыть программу на 15 мин."
+                com.example.util.BootPrefs.AutonomousRestrictionReason.APP_LIMIT ->
+                  "Дневной лимит для «$friendly» (${limPair?.first ?: 0} мин) исчерпан!\nВведите PIN-код родителя, чтобы открыть программу на 15 мин."
+                com.example.util.BootPrefs.AutonomousRestrictionReason.DAILY_SCREEN_LIMIT ->
+                  "Общий дневной лимит экранного времени ($effectiveDailyLimit мин) исчерпан!\nВведите PIN-код родителя, чтобы временно продолжить."
+              }
               launch(Dispatchers.Main) {
                 interceptAndGateBlockedApp(
-                  packageName = targetBlockedNow,
-                  reasonText = "Программа «$friendly» заблокирована родителем.\nВведите PIN-код родителя, чтобы открыть программу."
+                  packageName = restrictedTargetPkg,
+                  reasonText = reasonMsg
                 )
               }
             } else if (!isDeviceLocked && !isOverlayForTotalDeviceLock && currentBlockedOverlayPackage != null && currentBlockedOverlayPackage != "__settings_guard__") {
               val overlayPkg = currentBlockedOverlayPackage?.trim()?.lowercase()
-              if (overlayPkg != null && !blocked.contains(overlayPkg) && !com.example.util.BootPrefs.isPackageBlocked(applicationContext, overlayPkg)) {
-                launch(Dispatchers.Main) {
-                  hideLockOverlay()
-                  DeviceTotalLockManager.activeLockActivityCloser?.invoke()
+              if (overlayPkg != null) {
+                val limPair = limits[overlayPkg]
+                val stillRestricted = com.example.util.BootPrefs.evaluateAutonomousAppRestriction(
+                  isAppBlocked = blocked.contains(overlayPkg) || com.example.util.BootPrefs.isPackageBlocked(applicationContext, overlayPkg),
+                  appLimitMinutes = limPair?.first ?: 0,
+                  appUsedMinutesToday = limPair?.second ?: 0,
+                  dailyScreenLimitMinutes = effectiveDailyLimit,
+                  dailyScreenUsedMinutesToday = effectiveDailyUsed,
+                  isTemporarilyUnlockedByPin = isPackageTemporarilyUnlockedByPin(overlayPkg)
+                )
+                if (stillRestricted == null) {
+                  launch(Dispatchers.Main) {
+                    hideLockOverlay()
+                    DeviceTotalLockManager.activeLockActivityCloser?.invoke()
+                  }
                 }
               }
             }
@@ -3505,8 +3640,9 @@ class KidsGuardAccessibilityService : AccessibilityService() {
           val cid = activeChildId.takeIf { it > 0 } ?: bootCfg.childId.takeIf { it > 0 } ?: 1L
           activeChildId = cid
           com.example.data.cloud.DirectP2pSocketEngine.appContext = applicationContext
-          com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(bootCfg.allowMobileData)
+          com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(bootCfg.allowMobileData, "A11Y_WAN_HEAL")
           com.example.data.cloud.DirectP2pSocketEngine.startEngine("CHILD", cid)
+          com.example.data.cloud.DirectP2pSocketEngine.ensureChildLanServerRunning()
           if (!com.example.service.KidsGuardBackgroundService.isRunning) {
             com.example.service.KidsGuardBackgroundService.start(applicationContext, cid, enableProjectionFgs = false)
           }
@@ -3615,42 +3751,52 @@ class KidsGuardAccessibilityService : AccessibilityService() {
       return
     }
 
-    // МГНОВЕННЫЙ ПРЕДПУСКОВОЙ PIN-ШЛЮЗ (0 мс) — регистронезависимая проверка!
+    // МГНОВЕННЫЙ ПРЕДПУСКОВОЙ PIN-ШЛЮЗ (0 мс) — работает 100% АВТОНОМНО даже без сети!
     if (!isSystemOrSelf && !isCoreWhitelisted) {
-      // 2. Мгновенное закрытие запрещенного приложения (0 мс) + PIN-шлюз
       val isBlockedByParent = blockedPackageNames.contains(pkgLower) ||
         com.example.util.BootPrefs.isPackageBlocked(applicationContext, pkgLower)
-      if (isBlockedByParent && !isPackageTemporarilyUnlockedByPin(pkgLower)) {
-        if (!blockedPackageNames.contains(pkgLower)) {
+      val limitInfo = appLimitsMap[pkgLower]
+      val appLim = limitInfo?.first ?: 0
+      val appUsed = limitInfo?.second ?: 0
+      val dailyLim = dailyScreenLimitMinutesCached
+      val dailyUsed = dailyScreenUsedMinutesCached
+      val restriction = com.example.util.BootPrefs.evaluateAutonomousAppRestriction(
+        isAppBlocked = isBlockedByParent,
+        appLimitMinutes = appLim,
+        appUsedMinutesToday = appUsed,
+        dailyScreenLimitMinutes = dailyLim,
+        dailyScreenUsedMinutesToday = dailyUsed,
+        isTemporarilyUnlockedByPin = isPackageTemporarilyUnlockedByPin(pkgLower)
+      )
+      if (restriction != null) {
+        if (restriction == com.example.util.BootPrefs.AutonomousRestrictionReason.BLOCKED && !blockedPackageNames.contains(pkgLower)) {
           blockedPackageNames = blockedPackageNames + pkgLower
           rebuildBlockedLabelsIndex()
         }
         val friendlyName = DeviceUsageTracker.getFriendlyAppLabel(applicationContext, packageName)
         currentForegroundPackage = packageName
         currentForegroundAppLabel = friendlyName
-        DeviceControlDebugger.logEvent("ЗАПРЕТ_ПРИЛОЖЕНИЯ", "Перехвачен запуск заблокированной программы: $friendlyName", "INTERCEPTED")
+        val isOfflineNow = com.example.util.XiaomiDiagnosticsHelper.detectNetworkType(applicationContext) == "NONE"
+        val offlineTag = if (isOfflineNow) " [офлайн]" else ""
+        val reasonText = when (restriction) {
+          com.example.util.BootPrefs.AutonomousRestrictionReason.BLOCKED -> {
+            DeviceControlDebugger.logEvent("ЗАПРЕТ_ПРИЛОЖЕНИЯ", "Перехвачен запуск заблокированной программы: $friendlyName$offlineTag", "INTERCEPTED")
+            "Программа «$friendlyName» заблокирована родителем.\nВведите PIN-код родителя, чтобы открыть программу на 15 мин."
+          }
+          com.example.util.BootPrefs.AutonomousRestrictionReason.APP_LIMIT -> {
+            DeviceControlDebugger.logEvent("ЛИМИТ_ВРЕМЕНИ", "Исчерпан лимит для $friendlyName ($appUsed/$appLim мин)$offlineTag", "INTERCEPTED")
+            "Дневной лимит времени для «$friendlyName» исчерпан ($appLim мин).\nВведите PIN-код родителя, чтобы открыть программу на 15 мин."
+          }
+          com.example.util.BootPrefs.AutonomousRestrictionReason.DAILY_SCREEN_LIMIT -> {
+            DeviceControlDebugger.logEvent("ЛИМИТ_ВРЕМЕНИ", "Исчерпан общий дневной лимит экрана ($dailyUsed/$dailyLim мин) при запуске $friendlyName$offlineTag", "INTERCEPTED")
+            "Общий дневной лимит экранного времени ($dailyLim мин) на сегодня исчерпан.\nВведите PIN-код родителя, чтобы временно открыть программу."
+          }
+        }
         interceptAndGateBlockedApp(
           packageName = pkgLower,
-          reasonText = "Программа «$friendlyName» заблокирована родителем.\nВведите PIN-код родителя, чтобы открыть программу на 15 мин."
+          reasonText = reasonText
         )
         return
-      }
-
-      // 3. Проверка дневного лимита времени для приложения (регистронезависимо!)
-      val limitInfo = appLimitsMap[pkgLower]
-      if (limitInfo != null && !isPackageTemporarilyUnlockedByPin(pkgLower)) {
-        val (limit, used) = limitInfo
-        if (limit in 1..used) {
-          val friendlyName = DeviceUsageTracker.getFriendlyAppLabel(applicationContext, packageName)
-          currentForegroundPackage = packageName
-          currentForegroundAppLabel = friendlyName
-          DeviceControlDebugger.logEvent("ЛИМИТ_ВРЕМЕНИ", "Исчерпан лимит для $friendlyName ($used/$limit мин)", "INTERCEPTED")
-          interceptAndGateBlockedApp(
-            packageName = pkgLower,
-            reasonText = "Дневной лимит времени для «$friendlyName» исчерпан ($limit мин).\nВведите PIN-код родителя, чтобы открыть программу на 15 мин."
-          )
-          return
-        }
       }
     }
 

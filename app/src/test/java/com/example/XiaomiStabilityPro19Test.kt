@@ -1046,4 +1046,179 @@ class XiaomiStabilityPro19Test {
       )
     )
   }
+
+  @Test
+  fun pro26WifiSwitchLmkAndFirebaseRecoveryHelpersWork() {
+    // 1. Dynamic UDP beacon rebind detects Wi-Fi subnet/IP changes and ignores invalid IPs
+    assertTrue(
+      com.example.data.cloud.DirectP2pSocketEngine.shouldRebindUdpBeaconSocket(
+        boundIp = "192.168.1.79",
+        currentWifiIp = "192.168.0.104"
+      )
+    )
+    assertTrue(
+      com.example.data.cloud.DirectP2pSocketEngine.shouldRebindUdpBeaconSocket(
+        boundIp = null,
+        currentWifiIp = "192.168.0.104"
+      )
+    )
+    assertFalse(
+      com.example.data.cloud.DirectP2pSocketEngine.shouldRebindUdpBeaconSocket(
+        boundIp = "192.168.0.104",
+        currentWifiIp = "192.168.0.104"
+      )
+    )
+    assertFalse(
+      com.example.data.cloud.DirectP2pSocketEngine.shouldRebindUdpBeaconSocket(
+        boundIp = "192.168.1.79",
+        currentWifiIp = "0.0.0.0"
+      )
+    )
+
+    // 2. Role-aware OkHttp dispatcher limits keep Child memory/threads lean against Xiaomi LMK
+    val (childMax, childPerHost) = com.example.data.cloud.DirectP2pSocketEngine.computeOkHttpMaxRequestsForRole("CHILD")
+    val (parentMax, parentPerHost) = com.example.data.cloud.DirectP2pSocketEngine.computeOkHttpMaxRequestsForRole("PARENT")
+    assertTrue(childMax <= 24 && childPerHost <= 8)
+    assertTrue(parentMax <= 48 && parentPerHost <= 12)
+    assertTrue(childMax < parentMax)
+
+    // 3. Firestore gRPC channel reset triggers on Wi-Fi switch or >=2 consecutive failures, respecting cooldown
+    val t0 = 5_000_000L
+    assertTrue(
+      FirestoreCloudBridge.shouldResetFirestoreNetworkChannel(
+        networkSwitched = true,
+        consecutiveFailures = 0,
+        nowMs = t0,
+        lastResetMs = 0L
+      )
+    )
+    assertFalse(
+      FirestoreCloudBridge.shouldResetFirestoreNetworkChannel(
+        networkSwitched = true,
+        consecutiveFailures = 0,
+        nowMs = t0 + 10_000L,
+        lastResetMs = t0
+      )
+    )
+    assertTrue(
+      FirestoreCloudBridge.shouldResetFirestoreNetworkChannel(
+        networkSwitched = false,
+        consecutiveFailures = 2,
+        nowMs = t0 + 30_000L,
+        lastResetMs = t0
+      )
+    )
+    assertFalse(
+      FirestoreCloudBridge.shouldResetFirestoreNetworkChannel(
+        networkSwitched = false,
+        consecutiveFailures = 1,
+        nowMs = t0 + 60_000L,
+        lastResetMs = t0
+      )
+    )
+
+    // 4. Watchdog fast-mode Firebase pulse fits strictly inside 8.5s WakeLock budget
+    val (fastDrain, fastWrite) = FirestoreCloudBridge.computePulseTimeoutBudgetMs(fastWatchdogMode = true)
+    assertTrue(fastDrain + fastWrite <= 7_500L)
+    val (normDrain, normWrite) = FirestoreCloudBridge.computePulseTimeoutBudgetMs(fastWatchdogMode = false)
+    assertTrue(normWrite >= fastWrite && normDrain >= fastDrain)
+
+    // 5. Network-return JobScheduler always uses NETWORK_TYPE_ANY (never misses metered Wi-Fi/hotspot)
+    assertEquals(
+      android.app.job.JobInfo.NETWORK_TYPE_ANY,
+      com.example.service.KidsGuardBootJobService.resolveNetworkReturnJobType(wifiOnly = true)
+    )
+    assertEquals(
+      android.app.job.JobInfo.NETWORK_TYPE_ANY,
+      com.example.service.KidsGuardBootJobService.resolveNetworkReturnJobType(wifiOnly = false)
+    )
+
+    // 6. BootPrefs allowMobileData is authoritative on Child (no silent rollback from stale Room)
+    assertTrue(com.example.util.BootPrefs.resolveAuthoritativeChildAllowMobileData(bootPrefsAllowMobile = true, migratedForceEnableNow = false))
+    assertFalse(com.example.util.BootPrefs.resolveAuthoritativeChildAllowMobileData(bootPrefsAllowMobile = false, migratedForceEnableNow = false))
+    assertTrue(com.example.util.BootPrefs.resolveAuthoritativeChildAllowMobileData(bootPrefsAllowMobile = false, migratedForceEnableNow = true))
+  }
+
+  @Test
+  fun pro26AutonomousOfflineRestrictionsAndMonotonicUsageWork() {
+    // 1. Blocked app enforced offline
+    assertEquals(
+      com.example.util.BootPrefs.AutonomousRestrictionReason.BLOCKED,
+      com.example.util.BootPrefs.evaluateAutonomousAppRestriction(
+        isAppBlocked = true,
+        appLimitMinutes = 0,
+        appUsedMinutesToday = 0,
+        dailyScreenLimitMinutes = 120,
+        dailyScreenUsedMinutesToday = 10,
+        isTemporarilyUnlockedByPin = false
+      )
+    )
+    // 2. Per-app daily time limit enforced offline even when isAppBlocked == false
+    assertEquals(
+      com.example.util.BootPrefs.AutonomousRestrictionReason.APP_LIMIT,
+      com.example.util.BootPrefs.evaluateAutonomousAppRestriction(
+        isAppBlocked = false,
+        appLimitMinutes = 30,
+        appUsedMinutesToday = 30,
+        dailyScreenLimitMinutes = 120,
+        dailyScreenUsedMinutesToday = 30,
+        isTemporarilyUnlockedByPin = false
+      )
+    )
+    // 3. Total daily screen time limit enforced offline even when app itself has no limit/block
+    assertEquals(
+      com.example.util.BootPrefs.AutonomousRestrictionReason.DAILY_SCREEN_LIMIT,
+      com.example.util.BootPrefs.evaluateAutonomousAppRestriction(
+        isAppBlocked = false,
+        appLimitMinutes = 0,
+        appUsedMinutesToday = 5,
+        dailyScreenLimitMinutes = 90,
+        dailyScreenUsedMinutesToday = 95,
+        isTemporarilyUnlockedByPin = false
+      )
+    )
+    // 4. Local offline PIN temporary pass unlocks ALL 3 restriction types for emergency access
+    assertEquals(
+      null,
+      com.example.util.BootPrefs.evaluateAutonomousAppRestriction(
+        isAppBlocked = true,
+        appLimitMinutes = 30,
+        appUsedMinutesToday = 45,
+        dailyScreenLimitMinutes = 90,
+        dailyScreenUsedMinutesToday = 120,
+        isTemporarilyUnlockedByPin = true
+      )
+    )
+    // 5. Below limits & not blocked -> allowed
+    assertEquals(
+      null,
+      com.example.util.BootPrefs.evaluateAutonomousAppRestriction(
+        isAppBlocked = false,
+        appLimitMinutes = 45,
+        appUsedMinutesToday = 20,
+        dailyScreenLimitMinutes = 120,
+        dailyScreenUsedMinutesToday = 60,
+        isTemporarilyUnlockedByPin = false
+      )
+    )
+    // 6. Monotonic today usage never drops back to 0 when UsageEvents returns 0 after reboot/glitch
+    assertEquals(
+      42,
+      com.example.util.DeviceUsageTracker.computeMonotonicTodayMinutes(
+        usageEventsMinutes = 0,
+        roomMinutes = 15,
+        bootPrefsMinutes = 42
+      )
+    )
+    assertEquals(
+      55,
+      com.example.util.DeviceUsageTracker.computeMonotonicTodayMinutes(
+        usageEventsMinutes = 55,
+        roomMinutes = 40,
+        bootPrefsMinutes = 42
+      )
+    )
+    // 7. Continuous open session cap allows > 30-min sessions (e.g. 60-min YouTube/game limit) to trigger
+    assertTrue(com.example.util.DeviceUsageTracker.MAX_OPEN_SESSION_CAP_MS >= 2L * 3600_000L)
+  }
 }

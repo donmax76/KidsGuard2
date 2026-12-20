@@ -96,7 +96,10 @@ class KidsGuardWatchdogReceiver : BroadcastReceiver() {
       keepalivePulse = true,
       lockNeedsRepair = lockNeedsRepair
     )
-    if (fgsStarted && !lockNeedsRepair && cloudFresh) {
+    if (!fgsStarted) {
+      com.example.service.KidsGuardBootJobService.scheduleExpeditedNetworkWake(appContext)
+    }
+    if (fgsStarted && bgServiceRunning && !lockNeedsRepair && cloudFresh) {
       com.example.service.KidsGuardBootJobService.schedulePeriodic(appContext)
       return
     }
@@ -142,17 +145,20 @@ class KidsGuardWatchdogReceiver : BroadcastReceiver() {
         var cloudOk = false
         var wanReady = false
         if (DirectP2pSocketEngine.isChildNetworkAllowedNow()) {
-          // Pro 15: 1) Подтверждённый облачный пульс Firebase + разбор очереди команд (работает даже при заблокированных MQTT-портах!)
+          // Pro 26: Поднимаем LAN TCP-сервер + UDP-маяк прямо из Watchdog (даже если FGS был отклонён Android 12+)
+          DirectP2pSocketEngine.ensureChildLanServerRunning()
+          // Pro 26: fastWatchdogMode=true пишет пульс ПЕРВЫМ (4.5с) и разбирает команды следом (2.5с) — строго внутри 8.5с WakeLock!
           cloudOk = com.example.data.cloud.FirestoreCloudBridge.publishConfirmedChildPulse(
             context = appContext,
             childId = childId,
             rawPairingCode = boot.pairingCode,
-            pulseSource = "WATCHDOG_DOZE"
+            pulseSource = "WATCHDOG_DOZE",
+            fastWatchdogMode = true
           )
           // 2) Резервный быстрый канал MQTT
           wanReady = DirectP2pSocketEngine.performDozeKeepalivePulse(
-            maxProbeWaitMs = 1_800L,
-            maxReconnectWaitMs = 3_500L
+            maxProbeWaitMs = 1_500L,
+            maxReconnectWaitMs = 2_500L
           )
           if (wanReady) {
             RealtimeCloudRelay.publishChildPong(childId)
@@ -169,9 +175,11 @@ class KidsGuardWatchdogReceiver : BroadcastReceiver() {
           )
         }
 
+        val lanUp = DirectP2pSocketEngine.isChildLanServerActive()
+        val resSummary = com.example.util.XiaomiDiagnosticsHelper.collectRuntimeResourceSummary()
         com.example.util.DeviceControlDebugger.logEventImmediate(
           action = "СТОРОЖ_ПРОБУЖДЕНИЕ",
-          details = "Watchdog восстановление: FGSбыл=$bgServiceRunning, FGSстарт=$fgsStarted, Firebase=${if (cloudOk) "OK" else "СБОЙ"}, MQTT=${if (wanReady) "OK" else "СБОЙ"}, сеть=${DirectP2pSocketEngine.getActiveNetworkTypeLabel()}, 4G=${boot.allowMobileData}, экран=$screenInteractive",
+          details = "Watchdog восстановление: FGSбыл=$bgServiceRunning, FGSстарт=$fgsStarted, Firebase=${if (cloudOk) "OK" else "СБОЙ"}, MQTT=${if (wanReady) "OK" else "СБОЙ"}, LAN=$lanUp, сеть=${DirectP2pSocketEngine.getActiveNetworkTypeLabel()}, 4G=${boot.allowMobileData}, экран=$screenInteractive, $resSummary",
           status = if (cloudOk || wanReady) "SUCCESS" else "WARNING",
           source = "CHILD"
         )

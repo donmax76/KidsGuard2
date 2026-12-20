@@ -225,11 +225,25 @@ object DeviceUsageTracker {
       dao.resetAllChildrenUsedScreenTimeToday()
       dao.resetAllAppsUsedMinutesTodayGlobal()
       prefs.edit().putString(KEY_LAST_RESET_DATE_ISO, todayIso).apply()
-      BootPrefs.setUsageDateIso(context.applicationContext, todayIso)
+      BootPrefs.clearDailyUsageForNewDay(context.applicationContext, todayIso)
       Log.d(TAG, "Midnight 00:00 reset executed for date $todayIso (childId=$childId)")
       return true
     }
     return false
+  }
+
+  internal const val MAX_OPEN_SESSION_CAP_MS = 4L * 3600_000L
+
+  internal fun computeMonotonicTodayMinutes(
+    usageEventsMinutes: Int,
+    roomMinutes: Int,
+    bootPrefsMinutes: Int
+  ): Int {
+    return maxOf(
+      usageEventsMinutes.coerceAtLeast(0),
+      roomMinutes.coerceAtLeast(0),
+      bootPrefsMinutes.coerceAtLeast(0)
+    )
   }
 
   fun setForegroundApp(name: String, packageName: String? = null) {
@@ -425,12 +439,28 @@ object DeviceUsageTracker {
           dao.insertApp(newApp)
         }
 
-        // 2. Increment child's screen time strictly for today
+        // 2. Increment child's screen time strictly for today and mirror to BootPrefs for offline resilience
+        val todayIso = currentDateIso()
+        val persistedAppMins = BootPrefs.getAppUsedMinutesTodayMap(context, todayIso)[packageName.trim().lowercase()] ?: 0
+        val appRowNow = dao.getAppByPackageOnce(childId, packageName)
+        val mergedAppMins = computeMonotonicTodayMinutes(
+          usageEventsMinutes = 0,
+          roomMinutes = appRowNow?.usedMinutesToday ?: minutesToAdd,
+          bootPrefsMinutes = persistedAppMins + minutesToAdd
+        )
+        BootPrefs.mergeAppUsedMinutesToday(context, todayIso, packageName, mergedAppMins)
+
         val child = dao.getChildByIdOnce(childId)
         if (child != null) {
-          val updatedMinutes = child.usedScreenTimeMinutes + minutesToAdd
+          val persistedScreenMins = BootPrefs.getDailyScreenUsedMinutesToday(context, todayIso)
+          val updatedMinutes = computeMonotonicTodayMinutes(
+            usageEventsMinutes = 0,
+            roomMinutes = child.usedScreenTimeMinutes + minutesToAdd,
+            bootPrefsMinutes = persistedScreenMins + minutesToAdd
+          )
           val updatedChild = child.copy(usedScreenTimeMinutes = updatedMinutes)
           dao.updateChild(updatedChild)
+          BootPrefs.saveDailyScreenUsedMinutesToday(context, todayIso, updatedMinutes)
           // Battery-saving gate: only push real-time packets when Parent is actively connected
           if (DirectP2pSocketEngine.isParentActivelyConnected()) {
             cloudSync.upsertChildProfile(updatedChild)
@@ -457,11 +487,19 @@ object DeviceUsageTracker {
         val cfg = dao.getFamilyConfigOnce()
         if (cfg?.selectedRole != "CHILD") return@withContext
         val cloudSync = CloudSyncManager(context)
+        val todayIso = currentDateIso()
 
         val child = dao.getChildByIdOnce(childId)
         if (child != null) {
-          val updated = child.copy(usedScreenTimeMinutes = child.usedScreenTimeMinutes + minutesToAdd)
+          val persistedScreenMins = BootPrefs.getDailyScreenUsedMinutesToday(context, todayIso)
+          val updatedMinutes = computeMonotonicTodayMinutes(
+            usageEventsMinutes = 0,
+            roomMinutes = child.usedScreenTimeMinutes + minutesToAdd,
+            bootPrefsMinutes = persistedScreenMins + minutesToAdd
+          )
+          val updated = child.copy(usedScreenTimeMinutes = updatedMinutes)
           dao.updateChild(updated)
+          BootPrefs.saveDailyScreenUsedMinutesToday(context, todayIso, updatedMinutes)
           if (DirectP2pSocketEngine.isParentActivelyConnected()) {
             cloudSync.upsertChildProfile(updated)
           }
@@ -555,14 +593,14 @@ object DeviceUsageTracker {
           }
         }
         // Если приложение открыто прямо сейчас на экране — учитываем текущую незавершённую сессию до текущего момента
-        // (даже если Accessibility выключен и lastKnownPackage пуст — берём самое свежее открытое приложение из UsageEvents!)
+        // (Pro 26: порог увеличен с 30 мин до 4 часов, чтобы непрерывная игра/видео на 45–120 мин честно достигала лимита!)
         if (isInteractive(context)) {
           val curFgPkg = lastKnownPackage?.takeIf { it.isNotBlank() && activeStartByPkg.containsKey(it) }
             ?: activeStartByPkg.maxByOrNull { it.value }?.key
           if (!curFgPkg.isNullOrBlank()) {
             val openResumeTs = activeStartByPkg.remove(curFgPkg)
             if (openResumeTs != null && endTime > openResumeTs) {
-              val delta = (endTime - openResumeTs).coerceAtMost(30 * 60_000L)
+              val delta = (endTime - openResumeTs).coerceAtMost(MAX_OPEN_SESSION_CAP_MS)
               fgDurationMsByPkg[curFgPkg] = (fgDurationMsByPkg[curFgPkg] ?: 0L) + delta
               val sec = (delta / 1000L).toInt()
               if (sec >= 20) {
@@ -596,10 +634,13 @@ object DeviceUsageTracker {
           lastLoggedUsageSessionEndMs = maxSessionEndSeen
         }
 
+        val todayIso = currentDateIso()
         val cloudSync = CloudSyncManager(context)
         val existingApps = dao.getAppsForChildOnce(childId)
         val bootBlocked = BootPrefs.getBlockedPackages(context)
         val bootLimits = BootPrefs.getAppLimitsMap(context)
+        val bootUsedToday = BootPrefs.getAppUsedMinutesTodayMap(context, todayIso)
+        val updatedBootUsedMap = bootUsedToday.toMutableMap()
         var totalScreenMinutes = 0
         var anyAppChanged = false
 
@@ -607,13 +648,19 @@ object DeviceUsageTracker {
         for (app in existingApps) {
           visitedPackages.add(app.packageName)
           val pkgKey = app.packageName.trim().lowercase()
-          val ms = if (isSystemOrLauncherPackage(app.packageName, currentPkg, homePkg) ||
-              isWhitelistedCoreMdmPackage(context, app.packageName)) {
-            0L
-          } else {
-            fgDurationMsByPkg[app.packageName] ?: 0L
+          val isIgnoredPkg = isSystemOrLauncherPackage(app.packageName, currentPkg, homePkg) ||
+            isWhitelistedCoreMdmPackage(context, app.packageName)
+          val ms = if (isIgnoredPkg) 0L else (fgDurationMsByPkg[app.packageName] ?: 0L)
+          val usageMinutes = (ms / 60_000L).toInt()
+          // Pro 26: Монотонная защита за сегодня — никогда не сбрасываем накопленные минуты в 0 при сбое UsageEvents или рестарте!
+          val minutes = if (isIgnoredPkg) 0 else computeMonotonicTodayMinutes(
+            usageEventsMinutes = usageMinutes,
+            roomMinutes = app.usedMinutesToday,
+            bootPrefsMinutes = bootUsedToday[pkgKey] ?: 0
+          )
+          if (minutes > 0) {
+            updatedBootUsedMap[pkgKey] = minutes
           }
-          val minutes = (ms / 60_000L).toInt()
           totalScreenMinutes += minutes
           val preservedBlocked = app.isBlocked || bootBlocked.contains(pkgKey)
           val preservedLimit = if (app.dailyLimitMinutes > 0) app.dailyLimitMinutes else (bootLimits[pkgKey] ?: 0)
@@ -631,12 +678,18 @@ object DeviceUsageTracker {
 
         for ((pkg, ms) in fgDurationMsByPkg) {
           if (pkg in visitedPackages) continue
-          val minutes = (ms / 60_000L).toInt()
+          val pkgKey = pkg.trim().lowercase()
+          val usageMinutes = (ms / 60_000L).toInt()
+          val minutes = computeMonotonicTodayMinutes(
+            usageEventsMinutes = usageMinutes,
+            roomMinutes = 0,
+            bootPrefsMinutes = bootUsedToday[pkgKey] ?: 0
+          )
           if (minutes > 0 || ms >= 20_000L) {
+            if (minutes > 0) updatedBootUsedMap[pkgKey] = minutes
             totalScreenMinutes += minutes
             anyAppChanged = true
             val friendlyName = getFriendlyAppLabel(context, pkg, homePkg)
-            val pkgKey = pkg.trim().lowercase()
             dao.insertApp(
               AppControlEntity(
                 childId = childId,
@@ -652,10 +705,19 @@ object DeviceUsageTracker {
           }
         }
 
+        BootPrefs.saveAppUsedMinutesTodayMap(context, todayIso, updatedBootUsedMap)
+
         val child = dao.getChildByIdOnce(childId)
+        val persistedScreenUsed = BootPrefs.getDailyScreenUsedMinutesToday(context, todayIso)
+        val mergedScreenTotal = computeMonotonicTodayMinutes(
+          usageEventsMinutes = totalScreenMinutes,
+          roomMinutes = child?.usedScreenTimeMinutes ?: 0,
+          bootPrefsMinutes = persistedScreenUsed
+        )
+        BootPrefs.saveDailyScreenUsedMinutesToday(context, todayIso, mergedScreenTotal)
         var profileChanged = false
-        if (child != null && child.usedScreenTimeMinutes != totalScreenMinutes) {
-          val updated = child.copy(usedScreenTimeMinutes = totalScreenMinutes)
+        if (child != null && child.usedScreenTimeMinutes != mergedScreenTotal) {
+          val updated = child.copy(usedScreenTimeMinutes = mergedScreenTotal)
           dao.updateChild(updated)
           cloudSync.upsertChildProfile(updated)
           profileChanged = true

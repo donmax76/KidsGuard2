@@ -272,13 +272,35 @@ object FirestoreCloudBridge {
   )
 
   private val POLICY_24H_TTL_COMMANDS = setOf(
-    "APP_UPDATE", "LOCK", "UNLOCK", "BLOCK_APP", "UNBLOCK_APP", "LIMIT_APP", "SET_LIMIT",
+    "APP_UPDATE", "LOCK", "UNLOCK", "BLOCK_APP", "UNBLOCK_APP", "LIMIT_APP", "SET_APP_LIMIT", "SET_LIMIT",
+    "SET_MASTER_PIN",
     "STUDY_ON", "STUDY_OFF", "NET_ALL", "NET_WIFI_ONLY", "GPS_TRACKING_ON", "GPS_TRACKING_OFF",
     "NETWORK_LOC_ON", "NETWORK_LOC_OFF",
     "TOGGLE_SYSTEM_LOCATION", "PROTECT_SETTINGS_ON", "PROTECT_SETTINGS_OFF",
     "ALLOW_PIN_UNLOCK_ON", "ALLOW_PIN_UNLOCK_OFF",
     "A11Y_TAMPER_SHIELD_ON", "A11Y_TAMPER_SHIELD_OFF"
   )
+
+  @Volatile private var consecutivePulseFailures: Int = 0
+  @Volatile private var lastNetworkChannelResetMs: Long = 0L
+  private val networkResetInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+
+  internal fun shouldResetFirestoreNetworkChannel(
+    networkSwitched: Boolean,
+    consecutiveFailures: Int,
+    nowMs: Long,
+    lastResetMs: Long,
+    cooldownMs: Long = 25_000L
+  ): Boolean {
+    if (!networkSwitched && consecutiveFailures < 2) return false
+    if (lastResetMs > 0L && (nowMs - lastResetMs) < cooldownMs) return false
+    return true
+  }
+
+  internal fun computePulseTimeoutBudgetMs(fastWatchdogMode: Boolean): Pair<Long, Long> {
+    // Pair(drainTimeoutMs, writeTimeoutMs)
+    return if (fastWatchdogMode) 2_500L to 4_500L else 4_000L to 6_000L
+  }
 
   private val VALID_LOCATION_SOURCES = setOf("GPS", "NETWORK", "CELL", "PASSIVE", "FUSED")
 
@@ -437,6 +459,93 @@ object FirestoreCloudBridge {
     }
   }
 
+  /**
+   * Pro 26: Принудительно пересоздаёт gRPC-канал Firestore SDK (disableNetwork -> enableNetwork),
+   * если смартфон сменил Wi-Fi роутер или подряд не прошли пульсы из-за зависшего сокета.
+   */
+  suspend fun resetNetworkChannelIfNeeded(
+    context: Context,
+    reason: String,
+    force: Boolean = false
+  ): Boolean {
+    val appCtx = context.applicationContext
+    val now = System.currentTimeMillis()
+    if (!force && !shouldResetFirestoreNetworkChannel(
+        networkSwitched = false,
+        consecutiveFailures = consecutivePulseFailures,
+        nowMs = now,
+        lastResetMs = lastNetworkChannelResetMs
+      )
+    ) {
+      return false
+    }
+    if (!networkResetInFlight.compareAndSet(false, true)) return false
+    return try {
+      val db = firestoreInstance ?: getDb(appCtx) ?: return false
+      lastNetworkChannelResetMs = System.currentTimeMillis()
+      connectionVerified = false
+      _cloudDiagnosticStatusFlow.value = "сброс gRPC ($reason)..."
+      withTimeoutOrNull(2_000L) { db.disableNetwork().awaitResult() }
+      kotlinx.coroutines.delay(150L)
+      withTimeoutOrNull(2_000L) { db.enableNetwork().awaitResult() }
+      val role = if (DirectP2pSocketEngine.currentRole == "CHILD") "CHILD" else "PARENT"
+      DeviceControlDebugger.logEventImmediate(
+        action = "FIREBASE_СБРОС_КАНАЛА",
+        details = "Пересоздан gRPC-канал Firebase Firestore [$reason] (сбоев подряд=$consecutivePulseFailures)",
+        status = "INFO",
+        source = role
+      )
+      true
+    } catch (e: Exception) {
+      Log.w(TAG, "resetNetworkChannelIfNeeded($reason) error: ${e.message}")
+      false
+    } finally {
+      networkResetInFlight.set(false)
+    }
+  }
+
+  /**
+   * Pro 26: Единая точка восстановления Firebase при смене Wi-Fi/сети или возврате из офлайна.
+   */
+  fun onNetworkChangedForRecovery(
+    context: Context,
+    networkSwitched: Boolean,
+    childId: Long,
+    rawPairingCode: String,
+    reason: String
+  ) {
+    val appCtx = context.applicationContext
+    bridgeScope.launch {
+      try {
+        val now = System.currentTimeMillis()
+        if (shouldResetFirestoreNetworkChannel(
+            networkSwitched = networkSwitched,
+            consecutiveFailures = consecutivePulseFailures,
+            nowMs = now,
+            lastResetMs = lastNetworkChannelResetMs
+          )
+        ) {
+          resetNetworkChannelIfNeeded(appCtx, reason, force = true)
+        }
+        verifyOrRetryConnection(appCtx, force = networkSwitched)
+        val normCode = normalizePairingCode(rawPairingCode.ifBlank { BootPrefs.getPairingCode(appCtx) })
+        if (childId > 0L && normCode.isNotBlank() && DirectP2pSocketEngine.currentRole == "CHILD") {
+          startChildCommandListener(appCtx, childId, normCode, forceRestart = true)
+          if (DirectP2pSocketEngine.isChildNetworkAllowedNow()) {
+            publishConfirmedChildPulse(
+              context = appCtx,
+              childId = childId,
+              rawPairingCode = normCode,
+              pulseSource = reason
+            )
+          }
+        }
+      } catch (e: Exception) {
+        Log.w(TAG, "onNetworkChangedForRecovery($reason) error: ${e.message}")
+      }
+    }
+  }
+
   private suspend fun testConnection(context: Context, db: FirebaseFirestore) {
     try {
       val result = withTimeoutOrNull(6_000L) {
@@ -544,17 +653,21 @@ object FirestoreCloudBridge {
     pulseSource: String = "WATCHDOG",
     activeAppOverride: String = "",
     standbyTextOverride: String = "",
-    skipCommandDrain: Boolean = false
+    skipCommandDrain: Boolean = false,
+    fastWatchdogMode: Boolean = false
   ): Boolean {
     val appCtx = context.applicationContext
     val normCode = normalizePairingCode(rawPairingCode.ifBlank { BootPrefs.getPairingCode(appCtx) })
     if (normCode.isBlank()) return false
     val db = getDb(appCtx) ?: return false
 
-    // Pro 19: Сначала разбираем накопившиеся команды родителя (например, LOCK / UNLOCK),
-    // чтобы не перезаписать в Firebase свежую блокировку устаревшим локальным isDeviceLocked=false!
-    if (!skipCommandDrain) {
-      drainPendingCommandsOnce(appCtx, childId, normCode)
+    val (drainTimeoutMs, writeTimeoutMs) = computePulseTimeoutBudgetMs(fastWatchdogMode)
+
+    // Pro 19 / Pro 26: В обычном режиме разбираем очередь команд ДО записи пульса (чтобы не перетереть LOCK).
+    // В fastWatchdogMode (8.5с WakeLock) пишем пульс ПЕРВЫМ, чтобы Watchdog гарантированно успел обновить онлайн-статус,
+    // а очередь команд разбираем сразу следом в оставшемся бюджете!
+    if (!skipCommandDrain && !fastWatchdogMode) {
+      drainPendingCommandsOnce(appCtx, childId, normCode, timeoutMs = drainTimeoutMs)
     }
 
     val health = XiaomiDiagnosticsHelper.collect(appCtx)
@@ -649,26 +762,48 @@ object FirestoreCloudBridge {
     }
 
     val path = "$COLLECTION_DEVICES/$normCode"
+    var writeFailReason = ""
     val writeOk = try {
-      val res = withTimeoutOrNull(8_000L) {
+      val res = withTimeoutOrNull(writeTimeoutMs) {
         db.collection(COLLECTION_DEVICES)
           .document(normCode)
           .set(payload)
           .awaitResult()
         true
       }
+      if (res != true) {
+        writeFailReason = "таймаут ${writeTimeoutMs}мс"
+      }
       res == true
     } catch (e: Exception) {
+      writeFailReason = "${e.javaClass.simpleName}: ${e.message?.take(80) ?: "error"}"
       logStructuredFirestoreError(e, OperationType.WRITE, path)
       false
     }
 
     if (writeOk) {
+      consecutivePulseFailures = 0
       lastConfirmedCloudPulseMs = System.currentTimeMillis()
       connectionVerified = true
       _cloudConnectedFlow.value = true
       _cloudDiagnosticStatusFlow.value = "OK"
       DirectP2pSocketEngine.markChildPongPublishedNow(lastConfirmedCloudPulseMs)
+
+      val offlineGapMs = BootPrefs.consumeOfflineGapDurationMs(appCtx)
+      if (offlineGapMs >= 120_000L) {
+        val gapMin = (offlineGapMs / 60_000L).coerceAtLeast(1L)
+        val resSummary = XiaomiDiagnosticsHelper.collectRuntimeResourceSummary()
+        DeviceControlDebugger.logEventImmediate(
+          action = "СВЯЗЬ_ВОССТАНОВЛЕНА_СВОДКА",
+          details = "Выход из офлайна (~${gapMin} мин) [$pulseSource] | IP=$activeLanIp | LAN=${activeLanPort > 0} | Брокер=$activeBroker | $resSummary | Посл.выход=${health.lastExitReasonCode}",
+          status = "SUCCESS",
+          source = "CHILD"
+        )
+      }
+
+      if (!skipCommandDrain && fastWatchdogMode) {
+        drainPendingCommandsOnce(appCtx, childId, normCode, timeoutMs = drainTimeoutMs)
+      }
 
       if (health.lastExitAtMs > 0L && XiaomiDiagnosticsHelper.shouldUploadDiagnosticEvent(appCtx, health.lastExitAtMs)) {
         uploadDiagnosticEventOnce(appCtx, db, normCode, health, appVer)
@@ -676,13 +811,28 @@ object FirestoreCloudBridge {
 
       OfflineStoreAndForwardManager.flushUnsyncedHistoryToParent(appCtx, childId)
     } else {
+      consecutivePulseFailures += 1
       val allowMob = try { BootPrefs.load(appCtx).allowMobileData } catch (_: Exception) { true }
-      DeviceControlDebugger.logEvent(
+      val resSummary = XiaomiDiagnosticsHelper.collectRuntimeResourceSummary()
+      DeviceControlDebugger.logEventImmediate(
         action = "FIREBASE_ПУЛЬС_ОШИБКА",
-        details = "Пульс Firebase ($pulseSource) не доставлен (сеть=${health.networkType}, 4G=$allowMob, диаг=${_cloudDiagnosticStatusFlow.value})",
+        details = "Пульс Firebase ($pulseSource) не доставлен [$writeFailReason, сбоев=$consecutivePulseFailures] (сеть=${health.networkType}, 4G=$allowMob, диаг=${_cloudDiagnosticStatusFlow.value}, $resSummary)",
         status = "WARNING",
         source = "CHILD"
       )
+      if (shouldResetFirestoreNetworkChannel(
+          networkSwitched = false,
+          consecutiveFailures = consecutivePulseFailures,
+          nowMs = System.currentTimeMillis(),
+          lastResetMs = lastNetworkChannelResetMs
+        )
+      ) {
+        bridgeScope.launch {
+          if (resetNetworkChannelIfNeeded(appCtx, "PULSE_FAIL_$consecutivePulseFailures", force = true)) {
+            startChildCommandListener(appCtx, childId, normCode, forceRestart = true)
+          }
+        }
+      }
     }
 
     return writeOk
@@ -905,7 +1055,12 @@ object FirestoreCloudBridge {
     activeChildCode = ""
   }
 
-  suspend fun drainPendingCommandsOnce(context: Context, childId: Long, rawPairingCode: String): Int {
+  suspend fun drainPendingCommandsOnce(
+    context: Context,
+    childId: Long,
+    rawPairingCode: String,
+    timeoutMs: Long = 6_000L
+  ): Int {
     val appCtx = context.applicationContext
     val normCode = normalizePairingCode(rawPairingCode.ifBlank { BootPrefs.getPairingCode(appCtx) })
     if (normCode.isBlank()) return 0
@@ -913,7 +1068,7 @@ object FirestoreCloudBridge {
 
     val path = "$COLLECTION_DEVICES/$normCode/$SUBCOL_COMMANDS"
     return try {
-      val snap = withTimeoutOrNull(6_000L) {
+      val snap = withTimeoutOrNull(timeoutMs.coerceIn(1_500L, 10_000L)) {
         db.collection(COLLECTION_DEVICES)
           .document(normCode)
           .collection(SUBCOL_COMMANDS)

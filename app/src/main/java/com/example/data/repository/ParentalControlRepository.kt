@@ -365,19 +365,25 @@ class ParentalControlRepository(private val context: Context) {
         com.example.service.KidsGuardBootJobService.schedulePeriodic(context)
         val realApps = com.example.util.DeviceAppsProvider.getInstalledLaunchableApps(context, boundId)
         if (realApps.isNotEmpty()) {
+          val todayIso = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date())
           val prevApps = dao.getAppsForChildOnce(boundId).associateBy { it.packageName.trim().lowercase() }
           val bootBlocked = com.example.util.BootPrefs.getBlockedPackages(context)
           val bootLimits = com.example.util.BootPrefs.getAppLimitsMap(context)
+          val bootUsedToday = com.example.util.BootPrefs.getAppUsedMinutesTodayMap(context, todayIso)
           val merged = realApps.map { app ->
             val cleanPkg = app.packageName.trim().lowercase()
             val prev = prevApps[cleanPkg]
             val mergedBlocked = if (prev != null) prev.isBlocked else bootBlocked.contains(cleanPkg)
             com.example.util.BootPrefs.saveBlockedPackage(context, app.packageName, mergedBlocked)
             val mergedLimit = (prev?.dailyLimitMinutes ?: 0).takeIf { it > 0 } ?: (bootLimits[cleanPkg] ?: 0)
+            if (mergedLimit > 0) {
+              com.example.util.BootPrefs.saveAppLimit(context, app.packageName, mergedLimit)
+            }
+            val mergedUsed = maxOf(prev?.usedMinutesToday ?: 0, bootUsedToday[cleanPkg] ?: 0, app.usedMinutesToday)
             app.copy(
               isBlocked = mergedBlocked,
               dailyLimitMinutes = mergedLimit,
-              usedMinutesToday = prev?.usedMinutesToday ?: 0
+              usedMinutesToday = mergedUsed
             )
           }
           dao.replaceChildAppsStrictlyFromRemote(boundId, merged)
@@ -804,6 +810,8 @@ class ParentalControlRepository(private val context: Context) {
                     "BLOCK_APP" -> {
                       val pkg = payload.trim()
                       if (pkg.isNotBlank()) {
+                        com.example.util.BootPrefs.saveBlockedPackage(context, pkg, true)
+                        com.example.service.KidsGuardAccessibilityService.instance?.setPackageBlockedImmediate(pkg, true)
                         val existing = dao.getAppByPackageOnce(thisChildId, pkg)
                         if (existing != null) {
                           dao.setAppBlocked(existing.id, true)
@@ -814,6 +822,8 @@ class ParentalControlRepository(private val context: Context) {
                     "UNBLOCK_APP" -> {
                       val pkg = payload.trim()
                       if (pkg.isNotBlank()) {
+                        com.example.util.BootPrefs.saveBlockedPackage(context, pkg, false)
+                        com.example.service.KidsGuardAccessibilityService.instance?.setPackageBlockedImmediate(pkg, false)
                         val existing = dao.getAppByPackageOnce(thisChildId, pkg)
                         if (existing != null) {
                           dao.setAppBlocked(existing.id, false)
@@ -826,6 +836,7 @@ class ParentalControlRepository(private val context: Context) {
                       val pkg = parts.getOrNull(0)?.trim().orEmpty()
                       val limitMin = parts.getOrNull(1)?.trim()?.toIntOrNull() ?: 0
                       if (pkg.isNotBlank()) {
+                        com.example.util.BootPrefs.saveAppLimit(context, pkg, limitMin)
                         val existing = dao.getAppByPackageOnce(thisChildId, pkg)
                         if (existing != null) {
                           dao.setAppLimit(existing.id, limitMin)
@@ -837,16 +848,22 @@ class ParentalControlRepository(private val context: Context) {
                       com.example.util.DeviceUsageTracker.ensureDailyMidnightReset(context, thisChildId)
                       val realApps = com.example.util.DeviceAppsProvider.getInstalledLaunchableApps(context, thisChildId)
                       if (realApps.isNotEmpty()) {
-                        val prevApps = dao.getAppsForChildOnce(thisChildId).associateBy { it.packageName }
+                        val todayIso = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date())
+                        val prevApps = dao.getAppsForChildOnce(thisChildId).associateBy { it.packageName.trim().lowercase() }
+                        val bootBlocked = com.example.util.BootPrefs.getBlockedPackages(context)
+                        val bootLimits = com.example.util.BootPrefs.getAppLimitsMap(context)
+                        val bootUsedToday = com.example.util.BootPrefs.getAppUsedMinutesTodayMap(context, todayIso)
                         val merged = realApps.map { app ->
-                          val prev = prevApps[app.packageName]
-                          if (prev != null) {
-                            app.copy(
-                              isBlocked = prev.isBlocked,
-                              dailyLimitMinutes = prev.dailyLimitMinutes,
-                              usedMinutesToday = app.usedMinutesToday
-                            )
-                          } else app
+                          val cleanPkg = app.packageName.trim().lowercase()
+                          val prev = prevApps[cleanPkg]
+                          val mergedBlocked = prev?.isBlocked ?: bootBlocked.contains(cleanPkg)
+                          val mergedLimit = (prev?.dailyLimitMinutes ?: 0).takeIf { it > 0 } ?: (bootLimits[cleanPkg] ?: 0)
+                          val mergedUsed = maxOf(app.usedMinutesToday, prev?.usedMinutesToday ?: 0, bootUsedToday[cleanPkg] ?: 0)
+                          app.copy(
+                            isBlocked = mergedBlocked,
+                            dailyLimitMinutes = mergedLimit,
+                            usedMinutesToday = mergedUsed
+                          )
                         }
                         dao.deleteAppsForChild(thisChildId)
                         dao.insertApps(merged)
@@ -856,6 +873,7 @@ class ParentalControlRepository(private val context: Context) {
                     }
                     "SET_LIMIT" -> payload.toIntOrNull()?.let {
                       com.example.data.cloud.RealtimeCloudRelay.setAuthoritativeParentToggle(thisChildId, dailyScreenLimitMinutes = it)
+                      com.example.util.BootPrefs.saveDailyScreenLimitMinutes(context, it)
                       dao.setChildDailyLimit(thisChildId, it)
                     }
                     "STUDY_ON" -> {

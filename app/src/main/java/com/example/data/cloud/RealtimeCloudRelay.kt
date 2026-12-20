@@ -1933,6 +1933,12 @@ object RealtimeCloudRelay {
             updated = updated.copy(dailyScreenLimitMinutes = v)
             val pt = authoritativeParentToggles[id] ?: ParentAuthoritativeToggles()
             authoritativeParentToggles[id] = pt.copy(dailyScreenLimitMinutes = v, updatedAtMs = now)
+            try {
+              val ctx = DirectP2pSocketEngine.appContext
+              if (ctx != null && DirectP2pSocketEngine.currentRole == "CHILD") {
+                com.example.util.BootPrefs.saveDailyScreenLimitMinutes(ctx, v)
+              }
+            } catch (_: Exception) {}
           }
         } else {
           authoritativeParentToggles[id]?.let { pt ->
@@ -2215,6 +2221,9 @@ object RealtimeCloudRelay {
         val policyShadeGuard = if (m.has("shadeGuardEnabled")) m.optBoolean("shadeGuardEnabled", true) else null
         val policyDnsFilter = if (m.has("dnsFilterEnabled")) m.optBoolean("dnsFilterEnabled", true) else null
         val policyMasterPin = m.optString("masterPin", "").trim().takeIf { it.length >= 4 }
+        val policyDailyScreenLimit = if (m.has("dailyScreenLimitMinutes")) {
+          m.optInt("dailyScreenLimitMinutes", -1).takeIf { it >= 0 }
+        } else null
 
         if (ctx != null) {
           if (DirectP2pSocketEngine.currentRole == "CHILD") {
@@ -2240,8 +2249,15 @@ object RealtimeCloudRelay {
               a11yTamperShield = policyA11yShield,
               dohBlockEnabled = policyDohBlock,
               shadeGuardEnabled = policyShadeGuard,
-              dnsFilterEnabled = policyDnsFilter
+              dnsFilterEnabled = policyDnsFilter,
+              dailyScreenLimitMinutes = policyDailyScreenLimit
             )
+            if (policyDailyScreenLimit != null) {
+              try {
+                val dao = com.example.data.local.KidsGuardDatabase.getDatabase(ctx).kidsGuardDao()
+                dao.setChildDailyLimit(cid, policyDailyScreenLimit)
+              } catch (_: Exception) {}
+            }
             if (policyA11yShield == false) {
               com.example.service.LockOverlayService.hideA11yTamperShield(ctx)
             }
@@ -3692,6 +3708,11 @@ object RealtimeCloudRelay {
       }
       put("blockedPackages", blockedArr)
       put("appLimits", limitsObj)
+      val authDailyLimit = authoritativeParentToggles[targetId]?.dailyScreenLimitMinutes
+        ?: cachedProfile?.dailyScreenLimitMinutes
+      if (authDailyLimit != null && authDailyLimit >= 0) {
+        put("dailyScreenLimitMinutes", authDailyLimit)
+      }
       if (includeLockInPolicy && authLock != null) {
         put("isDeviceLocked", authLock.first)
         put("lockUpdatedAtMs", authLock.second)

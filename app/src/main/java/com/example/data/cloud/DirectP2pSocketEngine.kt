@@ -224,10 +224,28 @@ object DirectP2pSocketEngine {
   @Volatile private var vpsPingJob: kotlinx.coroutines.Job? = null
   @Volatile private var vpsConnAckTimeoutJob: kotlinx.coroutines.Job? = null
 
+  internal fun computeOkHttpMaxRequestsForRole(role: String): Pair<Int, Int> {
+    return if (role == "CHILD") 24 to 8 else 48 to 12
+  }
+
+  internal fun shouldRebindUdpBeaconSocket(boundIp: String?, currentWifiIp: String?): Boolean {
+    val cleanCurrent = currentWifiIp?.trim().orEmpty()
+    if (cleanCurrent.isBlank() || cleanCurrent == "0.0.0.0" || cleanCurrent == "127.0.0.1") return false
+    return boundIp?.trim() != cleanCurrent
+  }
+
+  private fun shutdownOkHttpClientSafely(client: OkHttpClient?) {
+    if (client == null) return
+    try { client.connectionPool.evictAll() } catch (_: Exception) {}
+    try { client.dispatcher.cancelAll() } catch (_: Exception) {}
+    try { client.dispatcher.executorService.shutdown() } catch (_: Exception) {}
+  }
+
   private fun buildResilientOkHttpClient(wifiBoundNetwork: Network? = null): OkHttpClient {
+    val (maxReq, maxPerHost) = computeOkHttpMaxRequestsForRole(currentRole)
     val dispatcher = okhttp3.Dispatcher().apply {
-      maxRequests = 128
-      maxRequestsPerHost = 16
+      maxRequests = maxReq
+      maxRequestsPerHost = maxPerHost
     }
     val builder = OkHttpClient.Builder()
       .dispatcher(dispatcher)
@@ -264,27 +282,40 @@ object DirectP2pSocketEngine {
   private val publicWssDefaultClient: OkHttpClient by lazy { buildResilientOkHttpClient(null) }
   @Volatile private var cachedNetworkBoundClientHandle: Long = -1L
   @Volatile private var cachedNetworkBoundClient: OkHttpClient? = null
+  private val networkBoundClientLock = Any()
 
   private fun getPublicWssClient(targetNetwork: Network?): OkHttpClient {
     if (targetNetwork == null) return publicWssDefaultClient
     val handle = try { targetNetwork.networkHandle } catch (_: Exception) { -1L }
-    val existing = cachedNetworkBoundClient
-    if (existing != null && handle != -1L && cachedNetworkBoundClientHandle == handle) {
-      return existing
+    synchronized(networkBoundClientLock) {
+      val existing = cachedNetworkBoundClient
+      if (existing != null && handle != -1L && cachedNetworkBoundClientHandle == handle) {
+        return existing
+      }
+      shutdownOkHttpClientSafely(existing)
+      val fresh = buildResilientOkHttpClient(targetNetwork)
+      cachedNetworkBoundClientHandle = handle
+      cachedNetworkBoundClient = fresh
+      return fresh
     }
-    try { existing?.connectionPool?.evictAll() } catch (_: Exception) {}
-    val fresh = buildResilientOkHttpClient(targetNetwork)
-    cachedNetworkBoundClientHandle = handle
-    cachedNetworkBoundClient = fresh
-    return fresh
   }
 
   private fun evictAllHttpConnectionPools() {
     try { publicWssDefaultClient.connectionPool.evictAll() } catch (_: Exception) {}
     try { vpsHttpClient.connectionPool.evictAll() } catch (_: Exception) {}
-    try { cachedNetworkBoundClient?.connectionPool?.evictAll() } catch (_: Exception) {}
-    cachedNetworkBoundClientHandle = -1L
-    cachedNetworkBoundClient = null
+    synchronized(networkBoundClientLock) {
+      shutdownOkHttpClientSafely(cachedNetworkBoundClient)
+      cachedNetworkBoundClientHandle = -1L
+      cachedNetworkBoundClient = null
+    }
+  }
+
+  fun trimIdleNetworkPools() {
+    try { publicWssDefaultClient.connectionPool.evictAll() } catch (_: Exception) {}
+    try { vpsHttpClient.connectionPool.evictAll() } catch (_: Exception) {}
+    synchronized(networkBoundClientLock) {
+      try { cachedNetworkBoundClient?.connectionPool?.evictAll() } catch (_: Exception) {}
+    }
   }
 
   fun getConnectedWanSummary(): String {
@@ -1740,19 +1771,29 @@ object DirectP2pSocketEngine {
     }
   }
 
-  private fun triggerChildNetworkRecoveryActions(ctx: android.content.Context) {
+  private fun triggerChildNetworkRecoveryActions(
+    ctx: android.content.Context,
+    networkSwitched: Boolean = false
+  ) {
     if (currentRole != "CHILD" || !childNetworkAllowed()) return
     val bootCfg = com.example.util.BootPrefs.load(ctx)
     val cid = thisDeviceBoundChildId.takeIf { it > 0L }
       ?: bootCfg.childId.takeIf { it > 0L }
       ?: 1L
     val pairingCode = bootCfg.pairingCode.ifBlank { thisDeviceBoundPairingCode }
-    // Pro 19: При возврате сети всегда гарантируем живой слушатель очереди команд Firebase
+    // Pro 26: При смене Wi-Fi/сети пересоздаём gRPC-канал Firestore и сразу отправляем пульс
+    // (не ждём 11.5с таймаута MQTT!), чтобы родитель увидел ребёнка на новом Wi-Fi за 1-2с.
     if (pairingCode.length >= 6) {
-      FirestoreCloudBridge.startChildCommandListener(ctx, cid, pairingCode)
+      FirestoreCloudBridge.onNetworkChangedForRecovery(
+        context = ctx,
+        networkSwitched = networkSwitched,
+        childId = cid,
+        rawPairingCode = pairingCode,
+        reason = if (networkSwitched) "WIFI_SWITCH" else "NET_RESTORED"
+      )
     }
-    // v3.3.37 Pro 7: На домашнем Wi-Fi гарантируем, что TCP-сервер ребёнка 49152 активен,
-    // и шлём мгновенный UDP-маяк, чтобы оба телефона родителей нашли ребёнка за <1 с!
+    // v3.3.37 Pro 7 / Pro 26: На домашнем и новом Wi-Fi гарантируем, что TCP-сервер 49152 активен,
+    // и шлём мгновенный UDP-маяк по новому интерфейсу Wi-Fi!
     startChildTcpServerIfNeeded()
     sendSingleChildLanBeaconNow()
     if (!com.example.service.KidsGuardBackgroundService.isRunning) {
@@ -1760,7 +1801,7 @@ object DirectP2pSocketEngine {
     }
     com.example.service.KidsGuardBootJobService.schedulePeriodic(ctx)
     broadcastImmediateChildOnlinePresence()
-    // Контрольная проверка через 2 с и 6 с: дожидаемся реального CONNACK (не просто открытого сокета) и шлём CHILD_PONG
+    // Контрольная проверка через 1.5 с и 3 с: дожидаемся реального CONNACK и шлём CHILD_PONG
     scope.launch {
       delay(1_500L)
       if (childNetworkAllowed() && hasWifi) {
@@ -1776,7 +1817,7 @@ object DirectP2pSocketEngine {
         if (ok) {
           broadcastImmediateChildOnlinePresence()
         } else {
-          // Pro 19: Даже если MQTT-порты заблокированы сетью/оператором — всё равно отправляем
+          // Pro 19 / Pro 26: Если MQTT-порты заблокированы сетью/роутером — отправляем
           // подтверждённый пульс в Firebase и забираем накопившиеся команды (LOCK / PING / WAKE)!
           val cloudOk = if (pairingCode.length >= 6) {
             FirestoreCloudBridge.publishConfirmedChildPulse(
@@ -1805,23 +1846,31 @@ object DirectP2pSocketEngine {
   ) {
     val wasAny = hasAnyNetwork
     val wasWifi = hasWifi
+    val prevWifiIp = lastKnownWifiIp
     refreshNetworkState()
     val handle = try { network.networkHandle } catch (_: Exception) { -1L }
     val caps = try { cm.getNetworkCapabilities(network) } catch (_: Exception) { null }
     val isWifiNet = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+    val isMetered = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == false
     val newWifiIp = wifiIpv4().orEmpty()
     val networkSwitched = (handle != -1L && lastActiveNetworkHandle != -1L && handle != lastActiveNetworkHandle) ||
       (isWifiNet && handle != -1L && lastWifiNetworkHandle != -1L && handle != lastWifiNetworkHandle) ||
-      (newWifiIp.isNotBlank() && lastKnownWifiIp.isNotBlank() && newWifiIp != lastKnownWifiIp)
+      (newWifiIp.isNotBlank() && prevWifiIp.isNotBlank() && newWifiIp != prevWifiIp)
     if (handle != -1L) lastActiveNetworkHandle = handle
     if (isWifiNet && handle != -1L) lastWifiNetworkHandle = handle
     if (newWifiIp.isNotBlank()) lastKnownWifiIp = newWifiIp
 
     val wanUnhealthy = !hasHealthyLiveWan(maxSilentMs = 120_000L)
     if ((!wasAny && hasAnyNetwork) || (!wasWifi && hasWifi) || networkSwitched || wanUnhealthy) {
-      com.example.util.DeviceControlDebugger.logEvent(
+      val ipTransition = if (prevWifiIp.isNotBlank() && newWifiIp.isNotBlank() && prevWifiIp != newWifiIp) {
+        "$prevWifiIp->$newWifiIp"
+      } else {
+        newWifiIp.ifBlank { "нет" }
+      }
+      val resSummary = com.example.util.XiaomiDiagnosticsHelper.collectRuntimeResourceSummary()
+      com.example.util.DeviceControlDebugger.logEventImmediate(
         if (networkSwitched) "СМЕНА_СЕТИ" else "СЕТЬ_ВОССТАНОВЛЕНА",
-        "Сеть активна [$source] (Wi-Fi=$hasWifi, ValidWifi=$hasValidatedWifi, 4G=$hasCellular, IP=$newWifiIp, unhealthy=$wanUnhealthy, роль=$currentRole)",
+        "Сеть активна [$source] (Wi-Fi=$hasWifi, ValidWifi=$hasValidatedWifi, metered=$isMetered, 4G=$hasCellular, IP=$ipTransition, unhealthy=$wanUnhealthy, роль=$currentRole, $resSummary)",
         "SUCCESS",
         if (currentRole == "CHILD") "CHILD" else "PARENT"
       )
@@ -1835,9 +1884,22 @@ object DirectP2pSocketEngine {
     } else {
       ensureConnectedAndWake()
     }
-    // Pro 20: При любом возврате/смене сети (и на родителе, и на ребёнке) повторяем проверку Firebase
-    FirestoreCloudBridge.verifyOrRetryConnection(ctx, force = false)
-    triggerChildNetworkRecoveryActions(ctx)
+    // Pro 26: При смене сети переподнимаем Firestore и на родителе, и на ребёнке!
+    if (currentRole != "CHILD") {
+      if (networkSwitched) {
+        FirestoreCloudBridge.onNetworkChangedForRecovery(
+          context = ctx,
+          networkSwitched = true,
+          childId = 0L,
+          rawPairingCode = "",
+          reason = "PARENT_NET_SWITCH"
+        )
+      } else {
+        FirestoreCloudBridge.verifyOrRetryConnection(ctx, force = false)
+      }
+    } else {
+      triggerChildNetworkRecoveryActions(ctx, networkSwitched = networkSwitched)
+    }
   }
 
   private fun startNetworkMonitor() {
@@ -1854,14 +1916,16 @@ object DirectP2pSocketEngine {
         refreshNetworkState()
         val allowedNow = childNetworkAllowed()
         if (!allowedNow || !hasAnyNetwork) {
-          com.example.util.DeviceControlDebugger.logEvent(
+          val resSummary = com.example.util.XiaomiDiagnosticsHelper.collectRuntimeResourceSummary()
+          com.example.util.DeviceControlDebugger.logEventImmediate(
             "СЕТЬ_ПОТЕРЯНА",
-            "Потерян доступный канал сети (Wi-Fi=$hasWifi, 4G=$hasCellular, allow4G=$allowMobileData, роль=$currentRole)",
+            "Потерян доступный канал сети (Wi-Fi=$hasWifi, 4G=$hasCellular, allow4G=$allowMobileData, роль=$currentRole, $resSummary)",
             "WARNING",
             if (currentRole == "CHILD") "CHILD" else "PARENT"
           )
           forceResetAllTransports("network_lost")
           if (currentRole == "CHILD") {
+            com.example.util.BootPrefs.markOfflineGapStartedIfNeeded(ctx)
             // Планируем персистентную задачу ядра Android без 90с дедлайна + Doze-сторож:
             // как только ребёнок поймает домашний Wi-Fi или 4G (даже через 2-12 часов), ОС сама разбудит KidsGuard!
             com.example.service.KidsGuardBootJobService.scheduleWaitForNetworkReturn(
@@ -2649,14 +2713,8 @@ object DirectP2pSocketEngine {
   private fun startChildUdpBeaconLoop() {
     scope.launch {
       var udpSocket: DatagramSocket? = null
+      var boundSocketIp: String? = null
       try {
-        val localIp = wifiIpv4()
-        udpSocket = if (localIp != null) {
-          DatagramSocket(0, InetAddress.getByName(localIp))
-        } else {
-          DatagramSocket()
-        }
-        udpSocket.broadcast = true
         while (isActive) {
           // Экономия батареи: при выключенном экране на телефоне ребёнка НЕ шлём широковещательные
           // UDP-маяки по Wi-Fi каждые 30 секунд (экономим пробуждения Wi-Fi радиомодуля).
@@ -2674,13 +2732,38 @@ object DirectP2pSocketEngine {
           val wifiIp = wifiIpv4()
           _status.value = _status.value.copy(localDeviceIp = getLocalIpv4Address())
           if (!wifiIp.isNullOrBlank() && wifiIp != "0.0.0.0" && wifiIp != "127.0.0.1") {
-            if (currentRole == "CHILD" && !LiveLocationTracker.isEmulator()) {
+            // Pro 26: При смене Wi-Fi сети и IP-адреса пересоздаём DatagramSocket,
+            // иначе сокет остаётся привязан к старому локальному IP и молча падает с ENETUNREACH!
+            if (udpSocket == null || udpSocket.isClosed || shouldRebindUdpBeaconSocket(boundSocketIp, wifiIp)) {
+              val prevIp = boundSocketIp
+              try { udpSocket?.close() } catch (_: Exception) {}
+              udpSocket = try {
+                DatagramSocket(0, InetAddress.getByName(wifiIp))
+              } catch (_: Exception) {
+                DatagramSocket()
+              }.apply {
+                broadcast = true
+              }
+              boundSocketIp = wifiIp
+              if (prevIp != null && prevIp != wifiIp) {
+                com.example.util.DeviceControlDebugger.logEvent(
+                  "LAN_МАЯК_СМЕНА_IP",
+                  "Перепривязка UDP-маяка LAN на новый Wi-Fi IP: $prevIp -> $wifiIp (порт TCP:$TCP_PORT)",
+                  "INFO",
+                  if (currentRole == "CHILD") "CHILD" else "PARENT"
+                )
+              }
+            }
+            val activeSocket = udpSocket
+            if (activeSocket != null && currentRole == "CHILD" && !LiveLocationTracker.isEmulator()) {
               val cachedChild = RealtimeCloudRelay.getCachedChild(thisDeviceBoundChildId)
+              val codeNow = cachedChild?.pairingCode?.takeIf { it.isNotBlank() } ?: thisDeviceBoundPairingCode
               val beacon = JSONObject().apply {
                 put("type", "P2P_BEACON")
-                put("childId", thisDeviceBoundChildId)
-                if (cachedChild != null && cachedChild.pairingCode.isNotBlank()) {
-                  put("pairingCode", cachedChild.pairingCode)
+                put("role", "CHILD")
+                put("childId", thisDeviceBoundChildId.takeIf { it > 0L } ?: 1L)
+                if (codeNow.isNotBlank()) put("pairingCode", codeNow)
+                if (cachedChild != null && cachedChild.name.isNotBlank()) {
                   put("name", cachedChild.name)
                 }
                 put("lanIp", wifiIp)
@@ -2689,17 +2772,28 @@ object DirectP2pSocketEngine {
                 put("ts", System.currentTimeMillis())
               }.toString().toByteArray(Charsets.UTF_8)
 
+              var sendFailed = false
               try {
                 val broadcastAddr = InetAddress.getByName("255.255.255.255")
-                udpSocket.send(DatagramPacket(beacon, beacon.size, broadcastAddr, UDP_DISCOVERY_PORT))
-              } catch (_: Exception) {}
+                activeSocket.send(DatagramPacket(beacon, beacon.size, broadcastAddr, UDP_DISCOVERY_PORT))
+              } catch (_: Exception) {
+                sendFailed = true
+              }
 
               val parts = wifiIp.split(".")
               if (parts.size == 4) {
                 try {
                   val subnetBroadcast = InetAddress.getByName("${parts[0]}.${parts[1]}.${parts[2]}.255")
-                  udpSocket.send(DatagramPacket(beacon, beacon.size, subnetBroadcast, UDP_DISCOVERY_PORT))
-                } catch (_: Exception) {}
+                  activeSocket.send(DatagramPacket(beacon, beacon.size, subnetBroadcast, UDP_DISCOVERY_PORT))
+                } catch (_: Exception) {
+                  sendFailed = true
+                }
+              }
+              if (sendFailed) {
+                // При сетевой ошибке сбрасываем привязку сокета, чтобы на следующей итерации открыть чистый
+                try { activeSocket.close() } catch (_: Exception) {}
+                udpSocket = null
+                boundSocketIp = null
               }
             } else if (currentRole != "CHILD") {
               // Parent role: broadcast known child profiles over LAN UDP so Child phones on same Wi-Fi can pair immediately!

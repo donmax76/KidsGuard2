@@ -204,7 +204,7 @@ class BootCompletedReceiver : BroadcastReceiver() {
         if (boot.role != "CHILD" && boot.permanentHardwareRole != "CHILD") return@launch
         val cid = boot.childId.takeIf { it > 0L } ?: 1L
         com.example.data.cloud.DirectP2pSocketEngine.appContext = appContext
-        com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(boot.allowMobileData)
+        com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(boot.allowMobileData, "DIRECT_BOOT")
         DirectP2pSocketEngine.startEngine("CHILD", cid)
         DirectP2pSocketEngine.ensureConnectedAndWake()
         KidsGuardBackgroundService.start(appContext, cid, enableProjectionFgs = false)
@@ -296,7 +296,7 @@ class BootCompletedReceiver : BroadcastReceiver() {
     if (fastBoot.permanentHardwareRole == "CHILD" || fastBoot.role == "CHILD") {
       val fastChildId = fastBoot.childId.takeIf { it > 0L } ?: 1L
       com.example.data.cloud.DirectP2pSocketEngine.appContext = appContext
-      com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(fastBoot.allowMobileData)
+      com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(fastBoot.allowMobileData, "BOOT_FAST")
       if (fastBoot.pairingCode.length >= 6) {
         com.example.data.cloud.DirectP2pSocketEngine.updateBoundPairingCode(fastBoot.pairingCode)
       }

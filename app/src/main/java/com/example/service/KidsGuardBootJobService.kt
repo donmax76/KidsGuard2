@@ -63,6 +63,7 @@ class KidsGuardBootJobService : JobService() {
           DirectP2pSocketEngine.updateBoundPairingCode(boot.pairingCode)
         }
         DirectP2pSocketEngine.startEngine("CHILD", childId)
+        DirectP2pSocketEngine.ensureChildLanServerRunning()
         com.example.data.cloud.FirestoreCloudBridge.startChildCommandListener(
           context = appContext,
           childId = childId,
@@ -92,13 +93,30 @@ class KidsGuardBootJobService : JobService() {
         // 5. Пытаемся восстановить Accessibility
         DeviceSecurityPermissionHelper.restoreAccessibilityServiceAfterOta(appContext)
 
-        // 6. Pro 15: ОСНОВНОЙ канал — подтверждённый облачный пульс Firebase Firestore + разбор очереди команд
-        val cloudOk = com.example.data.cloud.FirestoreCloudBridge.publishConfirmedChildPulse(
+        // 6. Pro 15 / Pro 26: ОСНОВНОЙ канал — подтверждённый облачный пульс Firebase Firestore + разбор очереди команд
+        val pulseSrc = if (isNetReturnWake) "JOB_NET_RETURN" else "JOB_PERIODIC"
+        var cloudOk = com.example.data.cloud.FirestoreCloudBridge.publishConfirmedChildPulse(
           context = appContext,
           childId = childId,
           rawPairingCode = boot.pairingCode,
-          pulseSource = if (isNetReturnWake) "JOB_NET_RETURN" else "JOB_PERIODIC"
+          pulseSource = pulseSrc
         )
+        if (!cloudOk && DirectP2pSocketEngine.isChildNetworkAllowedNow()) {
+          if (com.example.data.cloud.FirestoreCloudBridge.resetNetworkChannelIfNeeded(appContext, "JOB_RETRY", force = false)) {
+            com.example.data.cloud.FirestoreCloudBridge.startChildCommandListener(
+              context = appContext,
+              childId = childId,
+              rawPairingCode = boot.pairingCode,
+              forceRestart = true
+            )
+            cloudOk = com.example.data.cloud.FirestoreCloudBridge.publishConfirmedChildPulse(
+              context = appContext,
+              childId = childId,
+              rawPairingCode = boot.pairingCode,
+              pulseSource = "${pulseSrc}_RETRY"
+            )
+          }
+        }
 
         // 7. Резервный канал MQTT (если брокер доступен — дополнительно обновляем быстрый сокет)
         val connectedOk = DirectP2pSocketEngine.probeOrReconnectWanForWake(
@@ -117,9 +135,11 @@ class KidsGuardBootJobService : JobService() {
           Log.w(TAG, "JobScheduler cloud & WAN not ready yet -> requesting OS reschedule (jobId=${params?.jobId}, childId=$childId)")
         }
         if (!fgsStarted || !cloudOk || !connectedOk) {
+          val lanUp = DirectP2pSocketEngine.isChildLanServerActive()
+          val resSummary = com.example.util.XiaomiDiagnosticsHelper.collectRuntimeResourceSummary()
           com.example.util.DeviceControlDebugger.logEventImmediate(
             action = "СТОРОЖ_ПРОБУЖДЕНИЕ",
-            details = "JobScheduler #${params?.jobId}: FGS=$fgsStarted, Firebase=${if (cloudOk) "OK" else "СБОЙ"}, MQTT=${if (connectedOk) "OK" else "СБОЙ"}, сеть=${DirectP2pSocketEngine.getActiveNetworkTypeLabel()}, 4G=${boot.allowMobileData}",
+            details = "JobScheduler #${params?.jobId}: FGS=$fgsStarted, Firebase=${if (cloudOk) "OK" else "СБОЙ"}, MQTT=${if (connectedOk) "OK" else "СБОЙ"}, LAN=$lanUp, сеть=${DirectP2pSocketEngine.getActiveNetworkTypeLabel()}, 4G=${boot.allowMobileData}, $resSummary",
             status = if (cloudOk || connectedOk) "INFO" else "WARNING",
             source = "CHILD"
           )
@@ -258,6 +278,15 @@ class KidsGuardBootJobService : JobService() {
     }
 
     /**
+     * Pro 26: Всегда используем NETWORK_TYPE_ANY для пробуждения по возврату сети!
+     * На Android многие Wi-Fi роутеры и точки доступа помечаются ОС как «лимитные» (metered),
+     * из-за чего NETWORK_TYPE_UNMETERED никогда не срабатывает. Разрешение 4G проверяется внутри onStartJob.
+     */
+    internal fun resolveNetworkReturnJobType(wifiOnly: Boolean): Int {
+      return JobInfo.NETWORK_TYPE_ANY
+    }
+
+    /**
      * Персистентная задача ожидания возврата интернета БЕЗ короткого дедлайна (overrideDeadline отсутствует).
      * Если ребёнок ушёл в офлайн на 40 минут или 8 часов, а затем автоматом подключился к другой Wi-Fi сети,
      * само ядро Android гарантированно разбудит KidsGuard и выполнит полный сброс и переподключение сокетов!
@@ -267,14 +296,14 @@ class KidsGuardBootJobService : JobService() {
         val appContext = context.applicationContext
         val js = appContext.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler ?: return
         val comp = ComponentName(appContext, KidsGuardBootJobService::class.java)
-        val reqNet = if (wifiOnly) JobInfo.NETWORK_TYPE_UNMETERED else JobInfo.NETWORK_TYPE_ANY
+        val reqNet = resolveNetworkReturnJobType(wifiOnly)
         val info = JobInfo.Builder(JOB_ID_NET_RETURN, comp)
           .setRequiredNetworkType(reqNet)
           .setMinimumLatency(3_000L)
           .setPersisted(true)
           .build()
         js.schedule(info)
-        Log.d(TAG, "Scheduled indefinite wait-for-network-return JobScheduler (#$JOB_ID_NET_RETURN, wifiOnly=$wifiOnly)")
+        Log.d(TAG, "Scheduled indefinite wait-for-network-return JobScheduler (#$JOB_ID_NET_RETURN, wifiOnly=$wifiOnly, reqNet=$reqNet)")
       } catch (e: Exception) {
         Log.w(TAG, "scheduleWaitForNetworkReturn failed: ${e.message}")
       }

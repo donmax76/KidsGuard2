@@ -294,10 +294,21 @@ class LockOverlayService : Service() {
         onUnlocked = {
           if (isA11yShield) {
             a11yPinBypassUntilMs = System.currentTimeMillis() + 15L * 60_000L
+          } else if (!isTotalLock && !blockedPkg.isNullOrBlank()) {
+            KidsGuardAccessibilityService.grantTemporaryPinUnlock(blockedPkg, 15L * 60_000L)
           }
           hideLockOverlay()
           if (isTotalLock) {
             DeviceTotalLockManager.releaseTotalLock(applicationContext)
+          } else if (!isA11yShield && !blockedPkg.isNullOrBlank() && blockedPkg != packageName) {
+            try {
+              val launchIntent = packageManager.getLaunchIntentForPackage(blockedPkg)?.apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+              }
+              if (launchIntent != null) {
+                startActivity(launchIntent)
+              }
+            } catch (_: Exception) {}
           }
           stopSelf()
         }
