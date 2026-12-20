@@ -759,9 +759,15 @@ object BootPrefs {
     return if (migratedForceEnableNow) true else bootPrefsAllowMobile
   }
 
+  enum class AutonomousRestrictionReason {
+    BLOCKED,
+    APP_LIMIT,
+    DAILY_SCREEN_LIMIT
+  }
+
   /**
    * Pro 26: Единое автономное решение о блокировке приложения (работает 100% без сети!).
-   * Возвращает: "BLOCKED", "APP_LIMIT", "DAILY_SCREEN_LIMIT" или null (разрешено).
+   * Возвращает: AutonomousRestrictionReason (BLOCKED / APP_LIMIT / DAILY_SCREEN_LIMIT) или null (разрешено).
    */
   internal fun evaluateAutonomousAppRestriction(
     isAppBlocked: Boolean,
@@ -770,11 +776,11 @@ object BootPrefs {
     dailyScreenLimitMinutes: Int,
     dailyScreenUsedMinutesToday: Int,
     isTemporarilyUnlockedByPin: Boolean
-  ): String? {
+  ): AutonomousRestrictionReason? {
     if (isTemporarilyUnlockedByPin) return null
-    if (isAppBlocked) return "BLOCKED"
-    if (appLimitMinutes > 0 && appUsedMinutesToday >= appLimitMinutes) return "APP_LIMIT"
-    if (dailyScreenLimitMinutes > 0 && dailyScreenUsedMinutesToday >= dailyScreenLimitMinutes) return "DAILY_SCREEN_LIMIT"
+    if (isAppBlocked) return AutonomousRestrictionReason.BLOCKED
+    if (appLimitMinutes > 0 && appUsedMinutesToday >= appLimitMinutes) return AutonomousRestrictionReason.APP_LIMIT
+    if (dailyScreenLimitMinutes > 0 && dailyScreenUsedMinutesToday >= dailyScreenLimitMinutes) return AutonomousRestrictionReason.DAILY_SCREEN_LIMIT
     return null
   }
 
