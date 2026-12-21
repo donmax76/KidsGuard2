@@ -1,22 +1,32 @@
 /**
  * KidsGuard Parent Plugin for Lampa TV (Universal: Android TV, Samsung Tizen, LG WebOS, Web)
- * Version: 1.1.0 (Full-screen 100%, All Phone & PC Apps + Time Limits, Interactive Map,
- *                 Fullscreen Screen Viewer, Built-in Settings, Masked Passwords, Session PIN)
+ * Version: 1.2.0 (Firebase Firestore REST Cloud Sync + MQTT WSS Hybrid, GPS & Network/Cell Toggles,
+ *                 4G/Wi-Fi Mode, Remote Offline Master PIN, Xiaomi Diagnostics, 50m Stay Clustering,
+ *                 Full-screen 100%, All Phone & PC Apps + Time Limits, Interactive Map, Session PIN)
  *
  * Permanent Auto-Updating URLs (add ONCE in Lampa):
  *   jsDelivr CDN:  https://cdn.jsdelivr.net/gh/donmax76/KidsGuard2@main/lampa.js
  *   GitHub Pages:  https://donmax76.github.io/KidsGuard2/lampa.js
  *
- * Self-contained strict ES5 script with zero external dependencies and built-in MQTT 3.1.1 over WSS.
+ * Self-contained strict ES5 script with zero external dependencies, built-in MQTT 3.1.1 over WSS,
+ * and native Firestore REST v1 client for resilient cloud control.
  */
 (function (root) {
     'use strict';
 
-    var PLUGIN_VERSION = '1.1.2';
+    var PLUGIN_VERSION = '1.2.0';
     var PLUGIN_ID = 'kidsguard_lampa_parent';
 
     var TOPIC_V34 = 'kidsguard/eb6ecfcf/v34_p2p';
     var TOPIC_V33 = 'kidsguard/eb6ecfcf/v33_p2p';
+
+    var FIREBASE_CFG = {
+        projectId: 'gen-lang-client-0664045019',
+        databaseId: 'ai-studio-android-kidsguar-eb6ecfcf-afa9-4665-bff2-f057402e5c1f',
+        apiKey: 'AIzaSyB0gCjqyVEyzGR3l_RkbV2S_imOoo8oVYs'
+    };
+    FIREBASE_CFG.docPathPrefix = 'projects/' + FIREBASE_CFG.projectId + '/databases/' + FIREBASE_CFG.databaseId + '/documents';
+    FIREBASE_CFG.baseUrl = 'https://firestore.googleapis.com/v1/' + FIREBASE_CFG.docPathPrefix;
 
     var BROKER_LIST = [
         { id: 'emqx', label: 'EMQX', url: 'wss://broker.emqx.io:8084/mqtt' },
@@ -669,24 +679,59 @@
 
         return {
             brokers: { emqx: false, hivemq: false },
+            firebase: {
+                connected: false,
+                syncing: false,
+                lastSyncMs: 0,
+                lastHeavySyncMs: 0,
+                lastError: ''
+            },
             child: {
                 id: cachedId,
                 name: trimStr(getStorage(STORAGE_KEYS.CHILD_NAME_CACHE, '')) || 'Ребёнок',
-                pairingCode: formatPairingCode(getStorage(STORAGE_KEYS.CHILD_CODE, '')),
+                pairingCode: formatPairingCode(getConfiguredChildCode ? getConfiguredChildCode() : getStorage(STORAGE_KEYS.CHILD_CODE, '')),
                 online: false,
+                cloudOnline: false,
+                cloudState: '', // 'ACTIVE' | 'SLEEPING' | 'DOZE' | 'OFFLINE'
+                cloudLastSeenMs: 0,
                 screenOn: false,
                 battery: -1,
+                isCharging: false,
+                networkType: '', // 'WIFI' | 'CELLULAR' | 'NONE'
+                deviceModel: '',
+                appVersion: '',
                 activeApp: '—',
+                standbyText: '',
                 isLocked: false,
                 lockUpdatedAtMs: 0,
                 dailyScreenLimitMinutes: 0,
                 usedMinutesToday: 0,
+                gpsTrackingEnabled: false,
+                networkLocationEnabled: true,
+                geoConfigUpdatedAtMs: 0,
+                allowMobileData: true,
+                studyMode: false,
+                gpsDiagCode: '',
+                gpsDiagLabel: '',
+                lastLocationSource: '',
+                a11yEnabled: null,
+                batteryOptIgnored: null,
+                powerSaveMode: null,
+                backgroundRestricted: null,
+                isXiaomi: false,
+                lastExitReasonCode: 0,
+                lastExitReasonText: '',
+                lastExitAtMs: 0,
+                activeBroker: '',
+                activeLanIp: '',
+                recentCommands: [],
+                diagnosticsHistory: [],
                 lastContactMs: 0,
                 lat: 0,
                 lng: 0,
                 address: '',
                 locationUpdatedAtMs: 0,
-                locationHistory: [], // { lat, lng, address, ts, speedKmh }
+                locationHistory: [], // { lat, lng, address, ts, speedKmh, source }
                 apps: [], // { packageName, appName, isBlocked, dailyLimitMinutes, usedMinutesToday }
                 appsFilter: 'all', // 'all' | 'blocked' | 'open' | 'limited'
                 appsSearch: '',
@@ -758,6 +803,7 @@
     var liveStreamKeepAliveTimer = null;
     var pcLiveStreamKeepAliveTimer = null;
     var statusWatchdogTimer = null;
+    var firebasePollTimer = null;
     var lastNotyTs = 0;
 
     var PC_SCREEN_PRESETS = {
@@ -1039,17 +1085,114 @@
         return true;
     }
 
-    function recordLocationPoint(lat, lng, address, ts, speedKmh) {
+    function haversineDistanceMeters(lat1, lon1, lat2, lon2) {
+        var r = 6371000.0;
+        var toRad = Math.PI / 180.0;
+        var dLat = (lat2 - lat1) * toRad;
+        var dLon = (lon2 - lon1) * toRad;
+        var a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+            Math.cos(lat1 * toRad) * Math.cos(lat2 * toRad) *
+            Math.sin(dLon / 2) * Math.sin(dLon / 2);
+        var c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(Math.max(0, 1 - a)));
+        return r * c;
+    }
+
+    function formatStayDurationRu(durationMs) {
+        var mins = Math.floor(Math.max(0, durationMs) / 60000);
+        if (mins < 1) return '< 1 мин';
+        if (mins < 60) return mins + ' мин';
+        var h = Math.floor(mins / 60);
+        var m = mins % 60;
+        return m === 0 ? (h + ' ч') : (h + ' ч ' + m + ' мин');
+    }
+
+    function formatHmClock(ts) {
+        if (!ts) return '--:--';
+        var d = new Date(ts);
+        var hh = d.getHours();
+        var mm = d.getMinutes();
+        return (hh < 10 ? '0' : '') + hh + ':' + (mm < 10 ? '0' : '') + mm;
+    }
+
+    // Pro 27: Groups consecutive stationary points within 50m into a single stay row (no duplicates!)
+    function clusterLocationHistoryToStays(points, stayRadiusMeters) {
+        var radius = (typeof stayRadiusMeters === 'number' && stayRadiusMeters > 0) ? stayRadiusMeters : 50;
+        var valid = [];
+        var i;
+        for (i = 0; i < (points ? points.length : 0); i++) {
+            var p = points[i];
+            if (p && isValidGpsCoord(p.lat, p.lng) && p.ts > 0) {
+                valid.push(p);
+            }
+        }
+        if (valid.length === 0) return [];
+        valid.sort(function (a, b) { return a.ts - b.ts; });
+
+        var clusters = [];
+        for (i = 0; i < valid.length; i++) {
+            var pt = valid[i];
+            var cur = clusters.length > 0 ? clusters[clusters.length - 1] : null;
+            if (!cur) {
+                clusters.push([pt]);
+            } else {
+                var anchor = cur[0];
+                var dist = haversineDistanceMeters(anchor.lat, anchor.lng, pt.lat, pt.lng);
+                if (dist <= radius) {
+                    cur.push(pt);
+                } else {
+                    clusters.push([pt]);
+                }
+            }
+        }
+
+        var result = [];
+        var ci, cl, first, last, bestAddr, maxSpd, j, spanMs, isLast, kind;
+        for (ci = 0; ci < clusters.length; ci++) {
+            cl = clusters[ci];
+            first = cl[0];
+            last = cl[cl.length - 1];
+            bestAddr = '';
+            maxSpd = 0;
+            for (j = 0; j < cl.length; j++) {
+                if (cl[j].speedKmh > maxSpd) maxSpd = cl[j].speedKmh;
+                if (cl[j].address && cl[j].address.indexOf('GPS:') !== 0 && cl[j].address.indexOf('Точка маршрута') !== 0) {
+                    bestAddr = cl[j].address;
+                }
+            }
+            if (!bestAddr) bestAddr = last.address || first.address || ('GPS: ' + last.lat.toFixed(5) + ', ' + last.lng.toFixed(5));
+            spanMs = Math.max(0, last.ts - first.ts);
+            isLast = (ci === clusters.length - 1);
+            kind = (cl.length > 1 || spanMs >= 120000 || (isLast && maxSpd <= 2.5) || clusters.length === 1) ? 'STAY' : 'MOVE';
+            result.push({
+                kind: kind,
+                lat: last.lat,
+                lng: last.lng,
+                address: bestAddr,
+                startTs: first.ts,
+                endTs: last.ts,
+                durationMs: spanMs,
+                maxSpeedKmh: maxSpd,
+                pointCount: cl.length,
+                source: last.source || first.source || ''
+            });
+        }
+        result.reverse(); // newest first for UI
+        return result;
+    }
+
+    function recordLocationPoint(lat, lng, address, ts, speedKmh, source) {
         if (!isValidGpsCoord(lat, lng)) return;
         var la = Number(lat);
         var ln = Number(lng);
         var cleanAddr = trimStr(address || '');
         var t = ts || nowMs();
+        var src = trimStr(source || '').toUpperCase();
         var hist = state.child.locationHistory;
         var i;
         for (i = 0; i < hist.length; i++) {
             if (Math.abs(hist[i].ts - t) < 2500) {
-                if (cleanAddr && !hist[i].address) hist[i].address = cleanAddr;
+                if (cleanAddr && (!hist[i].address || hist[i].address.indexOf('GPS:') === 0)) hist[i].address = cleanAddr;
+                if (src && !hist[i].source) hist[i].source = src;
                 return;
             }
         }
@@ -1058,22 +1201,446 @@
             lng: ln,
             address: cleanAddr || ('GPS: ' + la.toFixed(5) + ', ' + ln.toFixed(5)),
             ts: t,
-            speedKmh: Number(speedKmh || 0) || 0
+            speedKmh: Number(speedKmh || 0) || 0,
+            source: src
         });
         hist.sort(function (a, b) { return b.ts - a.ts; });
-        if (hist.length > 50) {
-            state.child.locationHistory = hist.slice(0, 50);
+        var cutoff24 = nowMs() - 24 * 3600 * 1000;
+        var trimmed = [];
+        for (i = 0; i < hist.length && trimmed.length < 180; i++) {
+            if (hist[i].ts >= cutoff24) trimmed.push(hist[i]);
         }
+        state.child.locationHistory = trimmed;
         if (t >= state.child.locationUpdatedAtMs || !isValidGpsCoord(state.child.lat, state.child.lng)) {
             state.child.lat = la;
             state.child.lng = ln;
             if (cleanAddr) state.child.address = cleanAddr;
+            if (src) state.child.lastLocationSource = src;
             state.child.locationUpdatedAtMs = t;
             if (!isValidGpsCoord(state.map.centerLat, state.map.centerLng) || state.map.selectedIdx === -1) {
                 state.map.centerLat = la;
                 state.map.centerLng = ln;
             }
         }
+    }
+
+    // =========================================================================
+    // 4B. FIREBASE FIRESTORE REST BRIDGE (Strict ES5 XHR — Tizen/WebOS/TV Safe)
+    // =========================================================================
+
+    function fsNormalizeCode(raw) {
+        var clean = trimStr(raw || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+        if (clean.length < 6 || clean.length > 32) return '';
+        return clean;
+    }
+
+    function fsDecodeValue(val) {
+        if (!val || typeof val !== 'object') return null;
+        if (val.stringValue !== undefined) return String(val.stringValue);
+        if (val.booleanValue !== undefined) return !!val.booleanValue;
+        if (val.integerValue !== undefined) return Number(val.integerValue);
+        if (val.doubleValue !== undefined) return Number(val.doubleValue);
+        if (val.timestampValue !== undefined) {
+            var parsed = Date.parse(val.timestampValue);
+            return isNaN(parsed) ? 0 : parsed;
+        }
+        if (val.nullValue !== undefined) return null;
+        if (val.arrayValue && val.arrayValue.values) {
+            var out = [];
+            var ai;
+            for (ai = 0; ai < val.arrayValue.values.length; ai++) {
+                out.push(fsDecodeValue(val.arrayValue.values[ai]));
+            }
+            return out;
+        }
+        if (val.mapValue && val.mapValue.fields) {
+            var obj = {};
+            var k;
+            for (k in val.mapValue.fields) {
+                if (val.mapValue.fields.hasOwnProperty(k)) {
+                    obj[k] = fsDecodeValue(val.mapValue.fields[k]);
+                }
+            }
+            return obj;
+        }
+        return null;
+    }
+
+    function fsDecodeDoc(doc) {
+        if (!doc || !doc.fields) return null;
+        var out = {};
+        var k;
+        for (k in doc.fields) {
+            if (doc.fields.hasOwnProperty(k)) {
+                out[k] = fsDecodeValue(doc.fields[k]);
+            }
+        }
+        if (doc.name) {
+            var parts = String(doc.name).split('/');
+            out._id = parts[parts.length - 1] || '';
+        }
+        return out;
+    }
+
+    function fsXhr(method, url, bodyObj, timeoutMs, cb) {
+        if (typeof XMLHttpRequest === 'undefined') {
+            if (cb) cb('NO_XHR', 0, null);
+            return;
+        }
+        var done = false;
+        function finish(err, status, data) {
+            if (done) return;
+            done = true;
+            if (cb) cb(err, status, data);
+        }
+        try {
+            var xhr = new XMLHttpRequest();
+            xhr.open(method, url, true);
+            xhr.timeout = timeoutMs || 9000;
+            if (bodyObj !== null && bodyObj !== undefined) {
+                xhr.setRequestHeader('Content-Type', 'application/json');
+            }
+            xhr.onreadystatechange = function () {
+                if (xhr.readyState !== 4) return;
+                var parsed = xhr.responseText ? safeJsonParse(xhr.responseText) : null;
+                if (xhr.status >= 200 && xhr.status < 300) {
+                    finish(null, xhr.status, parsed);
+                } else {
+                    finish('HTTP_' + xhr.status, xhr.status, parsed);
+                }
+            };
+            xhr.onerror = function () { finish('NET_ERR', 0, null); };
+            xhr.ontimeout = function () { finish('TIMEOUT', 0, null); };
+            xhr.send(bodyObj !== null && bodyObj !== undefined ? JSON.stringify(bodyObj) : null);
+        } catch (e) {
+            finish(String(e && e.message ? e.message : e), 0, null);
+        }
+    }
+
+    function fsBuildCommandCommitBody(code, childId, command, payload, cmdId, clientMs) {
+        var normCode = fsNormalizeCode(code);
+        var cleanCmd = trimStr(command || '').toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 64);
+        var cleanPayload = String(payload === undefined || payload === null ? '' : payload).slice(0, 2048);
+        var safeCid = Math.max(0, parseInt(childId, 10) || 1);
+        var ts = clientMs || nowMs();
+        var docId = trimStr(cmdId || ('lampa_' + ts + '_' + Math.floor(1000 + Math.random() * 8999)))
+            .replace(/[^a-zA-Z0-9_\-]/g, '').slice(0, 64);
+        return {
+            cmdId: docId,
+            body: {
+                writes: [
+                    {
+                        update: {
+                            name: FIREBASE_CFG.docPathPrefix + '/kg_devices/' + normCode + '/commands/' + docId,
+                            fields: {
+                                pairingCode: { stringValue: normCode },
+                                childId: { integerValue: String(safeCid) },
+                                command: { stringValue: cleanCmd },
+                                payload: { stringValue: cleanPayload },
+                                status: { stringValue: 'PENDING' },
+                                createdClientMs: { integerValue: String(ts) }
+                            }
+                        },
+                        updateTransforms: [
+                            {
+                                fieldPath: 'createdAt',
+                                setToServerValue: 'REQUEST_TIME'
+                            }
+                        ],
+                        currentDocument: {
+                            exists: false
+                        }
+                    }
+                ]
+            }
+        };
+    }
+
+    function fsTestConnection(cb) {
+        var url = FIREBASE_CFG.baseUrl + '/test/connection?key=' + encodeURIComponent(FIREBASE_CFG.apiKey);
+        fsXhr('GET', url, null, 7000, function (err, status) {
+            // 200 or 404 both confirm Firestore endpoint is reachable and rules allow probe
+            var ok = !err || status === 404;
+            state.firebase.connected = ok;
+            state.firebase.lastError = ok ? '' : String(err || ('HTTP_' + status));
+            if (cb) cb(ok, state.firebase.lastError);
+            notifyUI('firebase_probe');
+        });
+    }
+
+    function fsEnqueueCommand(command, payload, cb) {
+        var normCode = fsNormalizeCode(getConfiguredChildCode());
+        if (!normCode) {
+            if (cb) cb(false, 'NO_CODE');
+            return false;
+        }
+        var primaryId = state.child.id > 0 ? state.child.id : 1;
+        var built = fsBuildCommandCommitBody(normCode, primaryId, command, payload, null, nowMs());
+        var url = FIREBASE_CFG.baseUrl + ':commit?key=' + encodeURIComponent(FIREBASE_CFG.apiKey);
+        fsXhr('POST', url, built.body, 9000, function (err, status) {
+            var ok = !err;
+            if (ok) {
+                state.firebase.connected = true;
+                state.firebase.lastError = '';
+                state.child.recentCommands.unshift({
+                    id: built.cmdId,
+                    command: trimStr(command).toUpperCase(),
+                    status: 'PENDING',
+                    ts: nowMs(),
+                    resultNote: ''
+                });
+                if (state.child.recentCommands.length > 10) {
+                    state.child.recentCommands = state.child.recentCommands.slice(0, 10);
+                }
+                setTimeout(function () { fsFetchCommands(); }, 3500);
+            } else {
+                state.firebase.lastError = String(err || ('HTTP_' + status));
+            }
+            if (cb) cb(ok, state.firebase.lastError);
+            notifyUI('firebase_cmd');
+        });
+        return true;
+    }
+
+    function fsPatchLockState(isLocked, lockTs) {
+        var normCode = fsNormalizeCode(getConfiguredChildCode());
+        if (!normCode) return;
+        var ts = lockTs || nowMs();
+        var url = FIREBASE_CFG.baseUrl + '/kg_devices/' + encodeURIComponent(normCode) +
+            '?updateMask.fieldPaths=isDeviceLocked&updateMask.fieldPaths=lockUpdatedAtMs&updateMask.fieldPaths=lockUpdatedByRole' +
+            '&currentDocument.exists=true&key=' + encodeURIComponent(FIREBASE_CFG.apiKey);
+        var body = {
+            fields: {
+                isDeviceLocked: { booleanValue: !!isLocked },
+                lockUpdatedAtMs: { integerValue: String(ts) },
+                lockUpdatedByRole: { stringValue: 'PARENT' }
+            }
+        };
+        fsXhr('PATCH', url, body, 8000, function (err) {
+            if (!err) {
+                state.firebase.connected = true;
+                state.firebase.lastError = '';
+            }
+        });
+    }
+
+    function fsPatchGeoToggles(gpsOn, netOn, updatedAtMs) {
+        var normCode = fsNormalizeCode(getConfiguredChildCode());
+        if (!normCode) return;
+        var ts = updatedAtMs || nowMs();
+        var url = FIREBASE_CFG.baseUrl + '/kg_devices/' + encodeURIComponent(normCode) +
+            '?updateMask.fieldPaths=gpsTrackingEnabled&updateMask.fieldPaths=networkLocationEnabled&updateMask.fieldPaths=geoConfigUpdatedAtMs' +
+            '&currentDocument.exists=true&key=' + encodeURIComponent(FIREBASE_CFG.apiKey);
+        var body = {
+            fields: {
+                gpsTrackingEnabled: { booleanValue: !!gpsOn },
+                networkLocationEnabled: { booleanValue: !!netOn },
+                geoConfigUpdatedAtMs: { integerValue: String(ts) }
+            }
+        };
+        fsXhr('PATCH', url, body, 8000, function (err) {
+            if (!err) {
+                state.firebase.connected = true;
+                state.firebase.lastError = '';
+            }
+        });
+    }
+
+    function applyCloudPresenceDoc(d) {
+        if (!d) return;
+        var now = nowMs();
+        if (typeof d.childId === 'number' && d.childId > 0) {
+            state.child.id = Math.round(d.childId);
+            setStorage(STORAGE_KEYS.CHILD_ID_CACHE, String(state.child.id));
+        }
+        if (typeof d.batteryPct === 'number' && d.batteryPct >= 0 && d.batteryPct <= 100) {
+            state.child.battery = Math.round(d.batteryPct);
+        }
+        if (typeof d.isCharging === 'boolean') state.child.isCharging = d.isCharging;
+        if (typeof d.screenOn === 'boolean') state.child.screenOn = d.screenOn;
+        if (typeof d.networkType === 'string') state.child.networkType = d.networkType;
+        if (typeof d.deviceModel === 'string' && d.deviceModel) state.child.deviceModel = d.deviceModel;
+        if (typeof d.appVersion === 'string' && d.appVersion) state.child.appVersion = d.appVersion;
+        if (typeof d.activeAppName === 'string' && d.activeAppName) state.child.activeApp = d.activeAppName;
+        if (typeof d.standbyText === 'string') state.child.standbyText = d.standbyText;
+        if (typeof d.activeBroker === 'string') state.child.activeBroker = d.activeBroker;
+        if (typeof d.activeLanIp === 'string') state.child.activeLanIp = d.activeLanIp;
+        if (typeof d.a11yEnabled === 'boolean') state.child.a11yEnabled = d.a11yEnabled;
+        if (typeof d.batteryOptIgnored === 'boolean') state.child.batteryOptIgnored = d.batteryOptIgnored;
+        if (typeof d.powerSaveMode === 'boolean') state.child.powerSaveMode = d.powerSaveMode;
+        if (typeof d.backgroundRestricted === 'boolean') state.child.backgroundRestricted = d.backgroundRestricted;
+        if (typeof d.isXiaomi === 'boolean') state.child.isXiaomi = d.isXiaomi;
+        if (typeof d.lastExitReasonCode === 'number') state.child.lastExitReasonCode = d.lastExitReasonCode;
+        if (typeof d.lastExitReasonText === 'string') state.child.lastExitReasonText = d.lastExitReasonText;
+        if (typeof d.lastExitAtMs === 'number' && d.lastExitAtMs > 0) state.child.lastExitAtMs = d.lastExitAtMs;
+        if (typeof d.gpsDiagCode === 'string') state.child.gpsDiagCode = d.gpsDiagCode;
+        if (typeof d.gpsDiagLabel === 'string') state.child.gpsDiagLabel = d.gpsDiagLabel;
+
+        if (typeof d.isDeviceLocked === 'boolean') {
+            var cLockTs = Number(d.lockUpdatedAtMs || 0);
+            if (cLockTs >= state.child.lockUpdatedAtMs) {
+                state.child.isLocked = d.isDeviceLocked;
+                state.child.lockUpdatedAtMs = cLockTs || now;
+            }
+        }
+        var geoTs = Number(d.geoConfigUpdatedAtMs || 0);
+        if (geoTs >= state.child.geoConfigUpdatedAtMs) {
+            if (typeof d.gpsTrackingEnabled === 'boolean') state.child.gpsTrackingEnabled = d.gpsTrackingEnabled;
+            if (typeof d.networkLocationEnabled === 'boolean') state.child.networkLocationEnabled = d.networkLocationEnabled;
+            if (geoTs > 0) state.child.geoConfigUpdatedAtMs = geoTs;
+        }
+        if (isValidGpsCoord(d.lastLat, d.lastLng)) {
+            var locTs = Number(d.lastLocationAtMs || d.lastSeenServerAt || now);
+            recordLocationPoint(d.lastLat, d.lastLng, d.lastAddress || '', locTs, 0, d.lastLocationSource || '');
+        }
+        var seenMs = Number(d.lastSeenServerAt || d.lastSeenClientMs || 0);
+        if (seenMs > 0) {
+            state.child.cloudLastSeenMs = seenMs;
+            if (seenMs > state.child.lastContactMs) state.child.lastContactMs = seenMs;
+            var ageMs = Math.max(0, now - seenMs);
+            if (ageMs <= 180000) {
+                state.child.cloudOnline = true;
+                state.child.online = true;
+                state.child.cloudState = d.deviceState || (d.screenOn ? 'ACTIVE' : 'SLEEPING');
+            } else if (ageMs <= 20 * 60000) {
+                state.child.cloudOnline = true;
+                state.child.online = true;
+                state.child.cloudState = 'DOZE';
+            } else {
+                state.child.cloudOnline = false;
+                state.child.cloudState = 'OFFLINE';
+            }
+        }
+    }
+
+    function fsPollDevicePresence(cb) {
+        var normCode = fsNormalizeCode(getConfiguredChildCode());
+        if (!normCode) {
+            if (cb) cb(false);
+            return;
+        }
+        var url = FIREBASE_CFG.baseUrl + '/kg_devices/' + encodeURIComponent(normCode) + '?key=' + encodeURIComponent(FIREBASE_CFG.apiKey);
+        fsXhr('GET', url, null, 8500, function (err, status, data) {
+            if (!err && data) {
+                state.firebase.connected = true;
+                state.firebase.lastSyncMs = nowMs();
+                state.firebase.lastError = '';
+                applyCloudPresenceDoc(fsDecodeDoc(data));
+                notifyUI('firebase_presence');
+                if (cb) cb(true);
+            } else if (status === 404) {
+                state.firebase.connected = true;
+                state.firebase.lastError = 'Устройство ещё не публиковало статус в Firebase';
+                notifyUI('firebase_presence');
+                if (cb) cb(false);
+            } else {
+                state.firebase.lastError = String(err || ('HTTP_' + status));
+                notifyUI('firebase_error');
+                if (cb) cb(false);
+            }
+        });
+    }
+
+    function fsFetchLocations24h() {
+        var normCode = fsNormalizeCode(getConfiguredChildCode());
+        if (!normCode) return;
+        var url = FIREBASE_CFG.baseUrl + '/kg_devices/' + encodeURIComponent(normCode) + '/locations?pageSize=120&key=' + encodeURIComponent(FIREBASE_CFG.apiKey);
+        fsXhr('GET', url, null, 9500, function (err, status, data) {
+            if (err || !data || !data.documents) return;
+            var i, doc, ts;
+            var cutoff24 = nowMs() - 24 * 3600 * 1000;
+            for (i = 0; i < data.documents.length; i++) {
+                doc = fsDecodeDoc(data.documents[i]);
+                if (!doc) continue;
+                ts = Number(doc.recordedAtMs || doc.createdAt || 0);
+                if (ts < cutoff24) continue;
+                if (isValidGpsCoord(doc.lat, doc.lng)) {
+                    recordLocationPoint(doc.lat, doc.lng, doc.address || '', ts, doc.speedKmh || 0, doc.source || '');
+                }
+            }
+            notifyUI('firebase_locations');
+        });
+    }
+
+    function fsFetchDiagnostics() {
+        var normCode = fsNormalizeCode(getConfiguredChildCode());
+        if (!normCode) return;
+        var url = FIREBASE_CFG.baseUrl + '/kg_devices/' + encodeURIComponent(normCode) + '/diagnostics?pageSize=10&key=' + encodeURIComponent(FIREBASE_CFG.apiKey);
+        fsXhr('GET', url, null, 8500, function (err, status, data) {
+            if (err || !data || !data.documents) return;
+            var list = [];
+            var i, doc;
+            for (i = 0; i < data.documents.length; i++) {
+                doc = fsDecodeDoc(data.documents[i]);
+                if (!doc) continue;
+                list.push({
+                    reasonCode: Number(doc.reasonCode || 0),
+                    reasonHumanRu: trimStr(doc.reasonHumanRu || ''),
+                    appVersion: trimStr(doc.appVersion || ''),
+                    a11yEnabled: !!doc.a11yEnabled,
+                    batteryOptIgnored: !!doc.batteryOptIgnored,
+                    exitTimestampMs: Number(doc.exitTimestampMs || doc.createdAt || 0)
+                });
+            }
+            list.sort(function (a, b) { return b.exitTimestampMs - a.exitTimestampMs; });
+            state.child.diagnosticsHistory = list.slice(0, 8);
+            notifyUI('firebase_diagnostics');
+        });
+    }
+
+    function fsFetchCommands() {
+        var normCode = fsNormalizeCode(getConfiguredChildCode());
+        if (!normCode) return;
+        var url = FIREBASE_CFG.baseUrl + '/kg_devices/' + encodeURIComponent(normCode) + '/commands?pageSize=15&key=' + encodeURIComponent(FIREBASE_CFG.apiKey);
+        fsXhr('GET', url, null, 8500, function (err, status, data) {
+            if (err || !data || !data.documents) return;
+            var list = [];
+            var i, doc;
+            for (i = 0; i < data.documents.length; i++) {
+                doc = fsDecodeDoc(data.documents[i]);
+                if (!doc) continue;
+                list.push({
+                    id: doc._id || '',
+                    command: trimStr(doc.command || ''),
+                    status: trimStr(doc.status || ''),
+                    ts: Number(doc.createdClientMs || doc.createdAt || 0),
+                    resultNote: trimStr(doc.resultNote || '')
+                });
+            }
+            list.sort(function (a, b) { return b.ts - a.ts; });
+            state.child.recentCommands = list.slice(0, 8);
+            notifyUI('firebase_commands');
+        });
+    }
+
+    function fsSyncNow(includeHeavy) {
+        if (!fsNormalizeCode(getConfiguredChildCode())) return;
+        state.firebase.syncing = true;
+        fsPollDevicePresence(function () {
+            state.firebase.syncing = false;
+        });
+        var now = nowMs();
+        if (includeHeavy || (now - state.firebase.lastHeavySyncMs) >= 45000) {
+            state.firebase.lastHeavySyncMs = now;
+            fsFetchLocations24h();
+            fsFetchDiagnostics();
+            fsFetchCommands();
+        }
+    }
+
+    function startFirebaseSyncLoop() {
+        if (firebasePollTimer) return;
+        fsTestConnection(function (ok) {
+            if (ok && fsNormalizeCode(getConfiguredChildCode())) {
+                fsSyncNow(true);
+            }
+        });
+        // Quota-efficient: polls ONLY while the user has the KidsGuard TV panel open!
+        firebasePollTimer = setInterval(function () {
+            if (activeModalMode !== 'panel') return;
+            if (!fsNormalizeCode(getConfiguredChildCode())) return;
+            fsSyncNow(currentTab === 'map');
+        }, 15000);
     }
 
     function ingestAppsArray(arr) {
@@ -1183,12 +1750,17 @@
             if (typeof msg.usedMinutesToday === 'number' && msg.usedMinutesToday >= 0) {
                 state.child.usedMinutesToday = Math.round(msg.usedMinutesToday);
             }
+            if (typeof msg.gpsTrackingEnabled === 'boolean') state.child.gpsTrackingEnabled = msg.gpsTrackingEnabled;
+            if (typeof msg.networkLocationEnabled === 'boolean') state.child.networkLocationEnabled = msg.networkLocationEnabled;
+            if (typeof msg.allowMobileData === 'boolean') state.child.allowMobileData = msg.allowMobileData;
+            if (typeof msg.studyModeActive === 'boolean') state.child.studyMode = msg.studyModeActive;
+            if (typeof msg.studyMode === 'boolean') state.child.studyMode = msg.studyMode;
             // Ingest GPS location from CHILD_STATE / CHILD_PATCH / CHILD_PONG
             var sLat = msg.lastLocationLat !== undefined ? msg.lastLocationLat : (msg.lat !== undefined ? msg.lat : msg.latitude);
             var sLng = msg.lastLocationLng !== undefined ? msg.lastLocationLng : (msg.lng !== undefined ? msg.lng : msg.longitude);
             var sAddr = trimStr(msg.lastLocationAddress || msg.address || '');
             if (isValidGpsCoord(sLat, sLng)) {
-                recordLocationPoint(sLat, sLng, sAddr, pktTs, 0);
+                recordLocationPoint(sLat, sLng, sAddr, pktTs, 0, msg.source || '');
             } else if (sAddr && !state.child.address) {
                 state.child.address = sAddr;
             }
@@ -1537,7 +2109,7 @@
         return ids;
     }
 
-    function sendChildCommand(command, payload) {
+    function sendChildCommand(command, payload, skipFirebase) {
         var cfgCode = formatPairingCode(getConfiguredChildCode());
         var cleanCode = normalizeCode(cfgCode);
         if (!cleanCode) {
@@ -1571,6 +2143,10 @@
         if (cleanCode.length >= 6) {
             if (publishAllBrokers(TOPIC_V34 + '/cmd/code_' + cleanCode, basePkt, false)) ok = true;
         }
+        // Pro 27 / Lampa v1.2: Dual-channel durable delivery via Firebase Firestore REST queue!
+        if (!skipFirebase && command !== 'START_LIVE_STREAM' && command !== 'MAP_VIEWING') {
+            if (fsEnqueueCommand(command, basePkt.payload)) ok = true;
+        }
         return ok;
     }
 
@@ -1593,6 +2169,7 @@
             pairingCode: cfgCode,
             blockedPackages: blocked,
             appLimits: appLimits,
+            dailyScreenLimitMinutes: state.child.dailyScreenLimitMinutes || 0,
             isDeviceLocked: !!isLocked,
             lockUpdatedAtMs: lockTs || state.child.lockUpdatedAtMs || nowMs(),
             timestamp: nowMs()
@@ -1633,6 +2210,7 @@
         notifyUI('child_lock_optimistic');
 
         sendChildCommand(lock ? 'LOCK' : 'UNLOCK', '');
+        fsPatchLockState(!!lock, now);
 
         var i, lockPkt;
         for (i = 0; i < targets.length; i++) {
@@ -1660,7 +2238,60 @@
         }
 
         publishPolicySync(primaryId, cfgCode, cleanCode, !!lock, now);
-        showLampaToast(lock ? 'KidsGuard: Экран ребёнка заблокирован' : 'KidsGuard: Экран ребёнка разблокирован');
+        showLampaToast(lock ? 'KidsGuard: Экран ребёнка заблокирован (MQTT + Firebase)' : 'KidsGuard: Экран ребёнка разблокирован');
+        return true;
+    }
+
+    function setChildGpsTracking(enabled) {
+        if (!normalizeCode(getConfiguredChildCode())) return false;
+        var now = nowMs();
+        state.child.gpsTrackingEnabled = !!enabled;
+        state.child.geoConfigUpdatedAtMs = now;
+        sendChildCommand(enabled ? 'GPS_TRACKING_ON' : 'GPS_TRACKING_OFF', enabled ? '1' : '0');
+        fsPatchGeoToggles(state.child.gpsTrackingEnabled, state.child.networkLocationEnabled, now);
+        showLampaToast(enabled ? 'GPS (спутники) включён (умный режим по движению 50 м)' : 'GPS (спутники) выключен для экономии заряда');
+        notifyUI('child_gps_toggle');
+        return true;
+    }
+
+    function setChildNetworkLocation(enabled) {
+        if (!normalizeCode(getConfiguredChildCode())) return false;
+        var now = nowMs();
+        state.child.networkLocationEnabled = !!enabled;
+        state.child.geoConfigUpdatedAtMs = now;
+        sendChildCommand(enabled ? 'NETWORK_LOC_ON' : 'NETWORK_LOC_OFF', enabled ? '1' : '0');
+        fsPatchGeoToggles(state.child.gpsTrackingEnabled, state.child.networkLocationEnabled, now);
+        showLampaToast(enabled ? 'Геолокация по сети и вышкам включена' : 'Геолокация по сети и вышкам выключена');
+        notifyUI('child_netloc_toggle');
+        return true;
+    }
+
+    function setChildAllowMobileData(allow) {
+        if (!normalizeCode(getConfiguredChildCode())) return false;
+        state.child.allowMobileData = !!allow;
+        sendChildCommand(allow ? 'NET_ALL' : 'NET_WIFI_ONLY', allow ? '1' : '0');
+        showLampaToast(allow ? 'Режим сети ребёнка: Wi-Fi + 4G (все сети)' : 'Режим сети ребёнка: Только Wi-Fi');
+        notifyUI('child_mobile_toggle');
+        return true;
+    }
+
+    function setChildStudyMode(enabled) {
+        if (!normalizeCode(getConfiguredChildCode())) return false;
+        state.child.studyMode = !!enabled;
+        sendChildCommand(enabled ? 'STUDY_ON' : 'STUDY_OFF', enabled ? '1' : '0');
+        showLampaToast(enabled ? 'Режим «Время учёбы» включён' : 'Режим «Время учёбы» выключен');
+        notifyUI('child_study_toggle');
+        return true;
+    }
+
+    function setChildMasterPin(pin) {
+        var clean = trimStr(pin || '').replace(/[^0-9]/g, '');
+        if (clean.length < 4 || clean.length > 8) {
+            showLampaToast('Мастер-PIN должен содержать от 4 до 8 цифр');
+            return false;
+        }
+        if (!sendChildCommand('SET_MASTER_PIN', clean)) return false;
+        showLampaToast('Новый мастер-PIN отправлен на телефон ребёнка (работает и без сети)');
         return true;
     }
 
@@ -1679,6 +2310,7 @@
             dailyScreenLimitMinutes: safeMin,
             ts: nowMs()
         }, false);
+        publishPolicySync(primaryId, cfgCode, cleanCode, state.child.isLocked, state.child.lockUpdatedAtMs);
         showLampaToast(safeMin > 0 ? ('Дневной лимит телефона: ' + formatMinutesRu(safeMin)) : 'Дневной лимит телефона снят');
         notifyUI('child_daily_limit');
         return true;
@@ -1747,23 +2379,31 @@
     }
 
     function requestChildGpsNow() {
-        sendChildCommand('REQUEST_GPS_NOW', '1');
-        sendChildCommand('MAP_VIEWING', '1');
-        showLampaToast('Запрошены свежие координаты GPS…');
+        if (!state.child.gpsTrackingEnabled && !state.child.networkLocationEnabled) {
+            showLampaToast('Включите GPS или Сеть/Вышки для получения координат');
+            return;
+        }
+        var cmd = state.child.gpsTrackingEnabled ? 'REQUEST_GPS_NOW' : 'REQUEST_NETWORK_LOC_NOW';
+        sendChildCommand(cmd, '1');
+        fsSyncNow(true);
+        showLampaToast('Запрошено разовое обновление координат…');
     }
 
     function wakeAndRefreshChild() {
-        state.child.pendingCmd = 'Запрос статуса…';
+        state.child.pendingCmd = 'Синхронизация (MQTT + Firebase)…';
         notifyUI('child_refresh');
-        sendChildCommand('PING', '1');
-        sendChildCommand('QUERY_ACTIVE_APP', '');
-        sendChildCommand('REFRESH_APPS', '');
+        sendChildCommand('PING', 'WAKE');
+        sendChildCommand('WAKE_P2P_BROKER', '1');
+        sendChildCommand('REQUEST_POWER_STATS', '1');
+        sendChildCommand('QUERY_ACTIVE_APP', '', true);
+        sendChildCommand('REFRESH_APPS', '', true);
+        fsSyncNow(true);
         setTimeout(function () {
-            if (state.child.pendingCmd === 'Запрос статуса…') {
+            if (state.child.pendingCmd === 'Синхронизация (MQTT + Firebase)…') {
                 state.child.pendingCmd = '';
                 notifyUI('child_refresh_done');
             }
-        }, 4000);
+        }, 4500);
     }
 
     function requestChildScreenshot() {
@@ -2154,7 +2794,8 @@
             statusWatchdogTimer = setInterval(function () {
                 var now = nowMs();
                 var changed = false;
-                if (state.child.online && state.child.lastContactMs > 0 && (now - state.child.lastContactMs) > 95000) {
+                var cloudFresh = state.child.cloudLastSeenMs > 0 && (now - state.child.cloudLastSeenMs) <= 20 * 60000;
+                if (state.child.online && !cloudFresh && state.child.lastContactMs > 0 && (now - state.child.lastContactMs) > 95000) {
                     state.child.online = false;
                     changed = true;
                 }
@@ -2165,6 +2806,7 @@
                 if (changed) notifyUI('watchdog');
             }, 10000);
         }
+        startFirebaseSyncLoop();
     }
 
     function resubscribeAll() {
@@ -2176,6 +2818,7 @@
             sockets[i].setTopics(topics);
         }
         if (normalizeCode(getConfiguredChildCode())) {
+            fsSyncNow(true);
             wakeAndRefreshChild();
         }
         requestPcSync();
@@ -2711,6 +3354,7 @@
         state.unreadAlerts = 0;
         hydrateStateFromStorage();
         updateHeadBadge();
+        fsSyncNow(true);
 
         if (!activeOverlay) {
             activeOverlay = document.createElement('div');
@@ -2844,12 +3488,12 @@
         fullscreenView = '';
         if (tabId === 'pc') {
             requestPcSync();
+        } else if (tabId === 'map') {
+            fsSyncNow(true);
         } else if (tabId === 'apps') {
             if (state.child.apps.length === 0) {
                 sendChildCommand('REFRESH_APPS', '');
             }
-        } else if (tabId === 'map') {
-            requestChildGpsNow();
         } else if (tabId === 'chat') {
             state.unreadAlerts = 0;
             updateHeadBadge();
@@ -2901,14 +3545,20 @@
         var savedKey = activeEl ? activeEl.getAttribute('data-focus-key') : '';
 
         var connectedCount = getConnectedBrokerCount();
-        var brokerLabel = connectedCount > 0
-            ? ('Канал: ' + (state.brokers.emqx ? 'EMQX' : '') + (state.brokers.emqx && state.brokers.hivemq ? ' + ' : '') + (state.brokers.hivemq ? 'HiveMQ' : ''))
+        var transportParts = [];
+        if (state.brokers.emqx) transportParts.push('EMQX');
+        if (state.brokers.hivemq) transportParts.push('HiveMQ');
+        if (state.firebase.connected) transportParts.push('Firebase');
+        var brokerLabel = transportParts.length > 0
+            ? ('Канал: ' + transportParts.join(' + '))
             : 'Подключение к облаку…';
 
         var childChipClass = state.child.isLocked ? 'is-red' : (state.child.online ? 'is-green' : 'is-amber');
         var childChipText = state.child.isLocked
             ? 'Экран заблокирован'
-            : (state.child.online ? (state.child.screenOn ? 'Ребёнок активен' : 'Режим ожидания') : 'Нет связи с телефоном');
+            : (state.child.online
+                ? (state.child.cloudState === 'DOZE' ? 'Спящий режим (облако)' : (state.child.screenOn ? 'Ребёнок активен' : 'Режим ожидания'))
+                : 'Нет связи с телефоном');
 
         var html = '' +
             '<div class="kg-panel" id="kg-panel-root">' +
@@ -3020,26 +3670,53 @@
             return;
         }
         var ch = state.child;
-        var batText = ch.battery >= 0 ? (ch.battery + '%') : '—';
+        var batText = ch.battery >= 0 ? (ch.battery + '%' + (ch.isCharging ? ' ⚡' : '')) : '—';
         var batClass = ch.battery >= 0 && ch.battery <= 20 ? 'is-red' : (ch.battery >= 50 ? 'is-green' : '');
         var lockText = ch.isLocked ? 'ЗАБЛОКИРОВАН' : 'ОТКРЫТ';
         var lockClass = ch.isLocked ? 'is-red' : 'is-green';
         var limitText = ch.dailyScreenLimitMinutes > 0 ? formatMinutesRu(ch.dailyScreenLimitMinutes) : 'Без лимита';
+        var statusText = ch.online
+            ? (ch.cloudState === 'DOZE' ? 'Онлайн (сон / облако)' : (ch.screenOn ? 'Онлайн (активен)' : 'Онлайн (ожидание)'))
+            : 'Оффлайн';
+
+        var a11yText = ch.a11yEnabled === true ? 'Спец. возм: OK' : (ch.a11yEnabled === false ? 'Спец. возм: ВЫКЛ!' : '');
+        var batOptText = ch.batteryOptIgnored === true ? 'Питание: без огранич.' : (ch.batteryOptIgnored === false ? 'Питание: ОГРАНИЧЕНО!' : '');
+        var netLabel = ch.networkType === 'WIFI' ? 'Wi-Fi' : (ch.networkType === 'CELLULAR' ? '4G/Мобильная' : (ch.networkType === 'NONE' ? 'Нет сети' : ''));
+        var diagLineParts = [];
+        if (ch.appVersion) diagLineParts.push('Версия: ' + ch.appVersion);
+        if (ch.deviceModel) diagLineParts.push(ch.deviceModel);
+        if (netLabel) diagLineParts.push('Сеть: ' + netLabel);
+        if (a11yText) diagLineParts.push(a11yText);
+        if (batOptText) diagLineParts.push(batOptText);
+        if (ch.activeLanIp) diagLineParts.push('LAN: ' + ch.activeLanIp);
+
+        var lastCmdText = '';
+        if (ch.recentCommands && ch.recentCommands.length > 0) {
+            var lc = ch.recentCommands[0];
+            lastCmdText = 'Последняя команда: ' + lc.command + ' → ' + (lc.status === 'ACKED' ? 'Выполнено' : lc.status);
+        }
 
         container.innerHTML = '' +
             '<div class="kg-metrics-row">' +
-                '<div class="kg-metric"><div class="kg-metric-label">Статус телефона</div><div class="kg-metric-val ' + (ch.online ? 'is-green' : 'is-amber') + '">' + (ch.online ? (ch.screenOn ? 'Онлайн (активен)' : 'Онлайн (сон)') : 'Оффлайн') + '</div></div>' +
+                '<div class="kg-metric"><div class="kg-metric-label">Статус телефона</div><div class="kg-metric-val ' + (ch.online ? 'is-green' : 'is-amber') + '">' + escapeHtml(statusText) + '</div></div>' +
                 '<div class="kg-metric"><div class="kg-metric-label">Батарея</div><div class="kg-metric-val ' + batClass + '">' + escapeHtml(batText) + '</div></div>' +
                 '<div class="kg-metric"><div class="kg-metric-label">Блокировка</div><div class="kg-metric-val ' + lockClass + '">' + lockText + '</div></div>' +
                 '<div class="kg-metric"><div class="kg-metric-label">Дневной лимит</div><div class="kg-metric-val ' + (ch.dailyScreenLimitMinutes > 0 ? 'is-amber' : '') + '">' + escapeHtml(limitText) + '</div></div>' +
                 '<div class="kg-metric"><div class="kg-metric-label">Активное окно</div><div class="kg-metric-val">' + escapeHtml(ch.activeApp || '—') + '</div></div>' +
             '</div>' +
             '<div class="kg-actions-grid" id="kg-phone-actions"></div>' +
-            '<div style="font-size:14px; color:#94A3B8; font-variant-numeric:tabular-nums;">' +
+            '<div style="font-size:14px; color:#94A3B8; font-variant-numeric:tabular-nums; margin-bottom:12px;">' +
                 'Последний контакт: ' + escapeHtml(formatAgo(ch.lastContactMs)) +
                 (ch.usedMinutesToday > 0 ? ' • Экран сегодня: ' + escapeHtml(formatMinutesRu(ch.usedMinutesToday)) : '') +
-                (ch.address ? ' • GPS: ' + escapeHtml(ch.address) : '') +
+                (ch.address ? ' • Место: ' + escapeHtml(ch.address) : '') +
                 (ch.pendingCmd ? ' • ' + escapeHtml(ch.pendingCmd) : '') +
+            '</div>' +
+            '<div style="padding:12px 16px; border-radius:10px; background:rgba(15,23,42,0.85); border:1px solid rgba(56,189,248,0.28); font-size:13px; color:#CBD5E1; line-height:1.5;">' +
+                '<div style="font-weight:700; color:#38BDF8; margin-bottom:4px;">Диагностика защиты и связи (Firebase + MQTT)</div>' +
+                '<div>' + escapeHtml(diagLineParts.length > 0 ? diagLineParts.join(' • ') : 'Ожидание телеметрии от телефона ребёнка…') + '</div>' +
+                (ch.gpsDiagLabel ? '<div style="color:#94A3B8; margin-top:3px;">Геолокация: ' + escapeHtml(ch.gpsDiagLabel) + '</div>' : '') +
+                (ch.lastExitReasonText ? '<div style="color:#FBBF24; margin-top:3px;">Последняя пауза/перезапуск: ' + escapeHtml(ch.lastExitReasonText) + (ch.lastExitAtMs ? (' (' + escapeHtml(formatHmClock(ch.lastExitAtMs)) + ')') : '') + '</div>' : '') +
+                (lastCmdText ? '<div style="color:#6EE7B7; margin-top:3px;">' + escapeHtml(lastCmdText) + '</div>' : '') +
             '</div>';
 
         var actions = document.getElementById('kg-phone-actions');
@@ -3053,16 +3730,44 @@
         createActionButton(actions, 'Дневной лимит телефона', 'is-amber', 'btn-phone-limit', function () {
             openLimitDrawer('phone_daily', '', 'btn-phone-limit');
         });
-        createActionButton(actions, 'Громкая сирена', 'is-amber', 'btn-phone-siren', triggerChildSiren);
-        createActionButton(actions, 'Разбудить / Обновить', 'is-primary', 'btn-phone-wake', wakeAndRefreshChild);
-        createActionButton(actions, 'Снимок экрана', '', 'btn-phone-shot', function () {
+        createActionButton(
+            actions,
+            ch.gpsTrackingEnabled ? 'GPS спутники: ВКЛ' : 'GPS спутники: ВЫКЛ',
+            ch.gpsTrackingEnabled ? 'is-success is-small' : 'is-small',
+            'btn-phone-gps-toggle',
+            function () { setChildGpsTracking(!state.child.gpsTrackingEnabled); }
+        );
+        createActionButton(
+            actions,
+            ch.networkLocationEnabled ? 'Сеть / Вышки: ВКЛ' : 'Сеть / Вышки: ВЫКЛ',
+            ch.networkLocationEnabled ? 'is-success is-small' : 'is-small',
+            'btn-phone-netloc-toggle',
+            function () { setChildNetworkLocation(!state.child.networkLocationEnabled); }
+        );
+        createActionButton(
+            actions,
+            ch.allowMobileData ? 'Сеть: Wi-Fi + 4G' : 'Сеть: Только Wi-Fi',
+            ch.allowMobileData ? 'is-primary is-small' : 'is-amber is-small',
+            'btn-phone-mobile-toggle',
+            function () { setChildAllowMobileData(!state.child.allowMobileData); }
+        );
+        createActionButton(
+            actions,
+            ch.studyMode ? 'Учёба: ВКЛ' : 'Учёба: ВЫКЛ',
+            ch.studyMode ? 'is-amber is-small' : 'is-small',
+            'btn-phone-study',
+            function () { setChildStudyMode(!state.child.studyMode); }
+        );
+        createActionButton(actions, 'Громкая сирена', 'is-amber is-small', 'btn-phone-siren', triggerChildSiren);
+        createActionButton(actions, 'Разбудить / Обновить', 'is-primary is-small', 'btn-phone-wake', wakeAndRefreshChild);
+        createActionButton(actions, 'Снимок экрана', 'is-small', 'btn-phone-shot', function () {
             switchTab('screen');
             requestChildScreenshot();
         });
-        createActionButton(actions, 'Показать на карте', '', 'btn-phone-map', function () {
+        createActionButton(actions, 'Показать на карте', 'is-small', 'btn-phone-map', function () {
             switchTab('map');
         });
-        createActionButton(actions, 'Написать ребёнку', '', 'btn-phone-msg', function () {
+        createActionButton(actions, 'Написать ребёнку', 'is-small', 'btn-phone-msg', function () {
             openLampaInput('Сообщение для ' + state.child.name, '', function (val) {
                 if (val) sendChildChat(val);
             });
@@ -3298,15 +4003,18 @@
             return;
         }
         var ch = state.child;
+        var clusteredStays = clusterLocationHistoryToStays(ch.locationHistory, 50);
+        var srcBadge = ch.lastLocationSource === 'GPS' ? 'Спутники GPS' : (ch.lastLocationSource ? 'Сеть / Вышки' : '');
         container.innerHTML = '' +
             '<div class="kg-actions-grid" id="kg-map-toolbar"></div>' +
             '<div class="kg-map-split">' +
                 '<div class="kg-map-col" id="kg-map-box"></div>' +
                 '<div class="kg-map-side">' +
                     '<div class="kg-map-card">' +
-                        '<div class="kg-metric-label">Текущее местоположение</div>' +
-                        '<div style="font-size:16px; font-weight:700; color:#F8FAFC; line-height:1.35; margin-bottom:6px;">' + escapeHtml(ch.address || (isValidGpsCoord(ch.lat, ch.lng) ? (ch.lat.toFixed(5) + ', ' + ch.lng.toFixed(5)) : 'Ожидание GPS…')) + '</div>' +
-                        '<div style="font-size:13px; color:#94A3B8; font-variant-numeric:tabular-nums;">Обновлено: ' + escapeHtml(formatAgo(ch.locationUpdatedAtMs)) + ' • Точек истории: ' + ch.locationHistory.length + '</div>' +
+                        '<div class="kg-metric-label">Текущее местоположение' + (srcBadge ? (' • ' + escapeHtml(srcBadge)) : '') + '</div>' +
+                        '<div style="font-size:16px; font-weight:700; color:#F8FAFC; line-height:1.35; margin-bottom:6px;">' + escapeHtml(ch.address || (isValidGpsCoord(ch.lat, ch.lng) ? (ch.lat.toFixed(5) + ', ' + ch.lng.toFixed(5)) : 'Ожидание координат…')) + '</div>' +
+                        '<div style="font-size:13px; color:#94A3B8; font-variant-numeric:tabular-nums;">Обновлено: ' + escapeHtml(formatAgo(ch.locationUpdatedAtMs)) + ' • Стоянок/мест: ' + clusteredStays.length + '</div>' +
+                        (ch.gpsDiagLabel ? '<div style="font-size:12px; color:#38BDF8; margin-top:4px;">' + escapeHtml(ch.gpsDiagLabel) + '</div>' : '') +
                     '</div>' +
                     '<div class="kg-map-hist" id="kg-map-hist"></div>' +
                 '</div>' +
@@ -3333,7 +4041,13 @@
                 renderDashboard('[data-focus-key="btn-map-center"]');
             }
         });
-        createActionButton(tb, 'Обновить GPS', 'is-success is-small', 'btn-map-gps', requestChildGpsNow);
+        createActionButton(tb, ch.gpsTrackingEnabled ? 'GPS: ВКЛ' : 'GPS: ВЫКЛ', ch.gpsTrackingEnabled ? 'is-success is-small' : 'is-small', 'btn-map-gps-toggle', function () {
+            setChildGpsTracking(!state.child.gpsTrackingEnabled);
+        });
+        createActionButton(tb, ch.networkLocationEnabled ? 'Сеть: ВКЛ' : 'Сеть: ВЫКЛ', ch.networkLocationEnabled ? 'is-success is-small' : 'is-small', 'btn-map-net-toggle', function () {
+            setChildNetworkLocation(!state.child.networkLocationEnabled);
+        });
+        createActionButton(tb, 'Обновить точку', 'is-success is-small', 'btn-map-gps', requestChildGpsNow);
         createActionButton(tb, 'На весь экран', 'is-primary is-small', 'btn-map-fs', function () {
             openFullscreenViewer('map');
         });
@@ -3344,35 +4058,47 @@
         renderTileMapInto(mapBox, boxW, boxH);
 
         var histWrap = document.getElementById('kg-map-hist');
-        if (ch.locationHistory.length === 0) {
-            histWrap.innerHTML = '<div class="kg-list"><div class="kg-empty" style="padding:20px 14px; font-size:14px;">История перемещений появится после получения точек GPS от телефона ребёнка.</div></div>';
+        if (clusteredStays.length === 0) {
+            histWrap.innerHTML = '<div class="kg-list"><div class="kg-empty" style="padding:20px 14px; font-size:14px;">История маршрута появится после получения координат. Стоянки на одном месте автоматически объединяются в одну запись.</div></div>';
             return;
         }
         var list = document.createElement('div');
         list.className = 'kg-list';
-        var i;
-        for (i = 0; i < ch.locationHistory.length; i++) {
-            (function (pt, idx) {
+        var i, now = nowMs();
+        for (i = 0; i < clusteredStays.length; i++) {
+            (function (entry, idx) {
                 var row = document.createElement('div');
                 row.className = 'kg-row kg-focusable';
                 var fKey = 'maphist-' + idx;
                 row.setAttribute('data-focus-key', fKey);
+                var isLatest = idx === 0;
+                var isStay = entry.kind === 'STAY';
+                var startHm = formatHmClock(entry.startTs);
+                var endHm = formatHmClock(entry.endTs);
+                var durMs = (isLatest && isStay) ? Math.max(0, now - entry.startTs) : entry.durationMs;
+                var timeLabel = (isStay && isLatest)
+                    ? ('с ' + startHm + ' • Стоянка ' + formatStayDurationRu(durMs))
+                    : (isStay
+                        ? ((startHm !== endHm ? (startHm + '–' + endHm) : startHm) + ' • Стоянка ' + formatStayDurationRu(durMs))
+                        : (startHm + ' • В пути' + (entry.maxSpeedKmh >= 1 ? (' ' + entry.maxSpeedKmh.toFixed(1) + ' км/ч') : '')));
                 row.innerHTML = '' +
                     '<div class="kg-row-main">' +
-                        '<div class="kg-row-title">' + escapeHtml(pt.address) + '</div>' +
-                        '<div class="kg-row-sub">' + escapeHtml(formatShortTime(pt.ts) + ' • ' + pt.lat.toFixed(4) + ', ' + pt.lng.toFixed(4)) + '</div>' +
+                        '<div class="kg-row-title">' + escapeHtml(entry.address) + '</div>' +
+                        '<div class="kg-row-sub">' + escapeHtml(timeLabel + ' • ' + entry.lat.toFixed(4) + ', ' + entry.lng.toFixed(4)) + '</div>' +
                     '</div>' +
-                    (state.map.selectedIdx === idx ? '<div class="kg-row-state is-limited">ТОЧКА</div>' : '');
+                    (state.map.selectedIdx === idx
+                        ? '<div class="kg-row-state is-limited">ВЫБРАНО</div>'
+                        : '<div class="kg-row-state ' + (isStay ? 'is-open' : 'is-limited') + '">' + (isStay ? 'СТОЯНКА' : 'ДВИЖЕНИЕ') + '</div>');
                 var act = function () {
-                    state.map.centerLat = pt.lat;
-                    state.map.centerLng = pt.lng;
+                    state.map.centerLat = entry.lat;
+                    state.map.centerLng = entry.lng;
                     state.map.selectedIdx = idx;
                     renderDashboard('[data-focus-key="' + fKey + '"]');
                 };
                 row.kgAction = act;
                 row.onclick = act;
                 list.appendChild(row);
-            })(ch.locationHistory[i], i);
+            })(clusteredStays[i], i);
         }
         histWrap.appendChild(list);
     }
@@ -3671,6 +4397,41 @@
                     showLampaToast(clean ? 'PIN-код обновлён (скрыт)' : 'PIN-защита отключена');
                     renderDashboard('[data-focus-key="set-tv-pin"]');
                 }, { password: true });
+            }
+        );
+
+        addSettingRow(
+            'set-child-master-pin',
+            'Мастер-PIN телефона ребёнка (офлайн-разблокировка)',
+            'Сохраняется локально на телефоне ребёнка и работает для разблокировки программ и экрана даже без интернета',
+            'ИЗМЕНИТЬ PIN',
+            'is-limited',
+            function () {
+                openLampaInput('Новый мастер-PIN ребёнка (4–8 цифр)', '', function (val) {
+                    if (val) setChildMasterPin(val);
+                    renderDashboard('[data-focus-key="set-child-master-pin"]');
+                }, { password: true });
+            }
+        );
+
+        addSettingRow(
+            'set-firebase-sync',
+            'Облачный канал Firebase Firestore',
+            state.firebase.connected
+                ? ('Подключено • Последняя синхронизация: ' + formatAgo(state.firebase.lastSyncMs))
+                : ('Не подключено' + (state.firebase.lastError ? (' (' + state.firebase.lastError + ')') : '')),
+            state.firebase.connected ? 'ОНЛАЙН • СИНХР.' : 'ПРОВЕРИТЬ',
+            state.firebase.connected ? 'is-open' : 'is-limited',
+            function () {
+                fsTestConnection(function (ok) {
+                    if (ok) {
+                        fsSyncNow(true);
+                        showLampaToast('Firebase Firestore подключён — данные обновлены');
+                    } else {
+                        showLampaToast('Ошибка подключения к Firebase: ' + (state.firebase.lastError || 'нет сети'));
+                    }
+                    renderDashboard('[data-focus-key="set-firebase-sync"]');
+                });
             }
         );
 
@@ -4308,6 +5069,7 @@
             if (liveStreamKeepAliveTimer) { clearInterval(liveStreamKeepAliveTimer); liveStreamKeepAliveTimer = null; }
             if (pcLiveStreamKeepAliveTimer) { clearInterval(pcLiveStreamKeepAliveTimer); pcLiveStreamKeepAliveTimer = null; }
             if (statusWatchdogTimer) { clearInterval(statusWatchdogTimer); statusWatchdogTimer = null; }
+            if (firebasePollTimer) { clearInterval(firebasePollTimer); firebasePollTimer = null; }
             var si;
             for (si = 0; si < sockets.length; si++) {
                 if (sockets[si] && sockets[si].ws) {
@@ -4403,9 +5165,18 @@
         lockSession: lockPinSessionNow,
         handleIncomingMqtt: handleIncomingMqtt,
         setChildScreenLock: setChildScreenLock,
+        setChildGpsTracking: setChildGpsTracking,
+        setChildNetworkLocation: setChildNetworkLocation,
+        setChildAllowMobileData: setChildAllowMobileData,
+        setChildStudyMode: setChildStudyMode,
+        setChildMasterPin: setChildMasterPin,
         setChildAppBlock: setChildAppBlock,
         setChildAppLimit: setChildAppLimit,
         setChildDailyScreenLimit: setChildDailyScreenLimit,
+        clusterLocationHistoryToStays: clusterLocationHistoryToStays,
+        fsNormalizeCode: fsNormalizeCode,
+        fsBuildCommandCommitBody: fsBuildCommandCommitBody,
+        fsSyncNow: fsSyncNow,
         allowPcEntryForHours: allowPcEntryForHours,
         setPcEntryLimit: setPcEntryLimit,
         setPcEntryOpenCompletely: setPcEntryOpenCompletely,

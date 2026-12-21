@@ -941,17 +941,19 @@ class KidsGuardBackgroundService : Service() {
         }
       }
 
-      // 1б. Pro 19: Xiaomi-безопасный сверхэкономичный фоновый трекер маршрута (5 мин экран ВКЛ / 12 мин СОН).
-      // - БЕЗ 60-секундных пробуждений и непрерывного опроса TelephonyManager.allCellInfo (иначе MIUI PowerKeeper убивает процесс днём!).
-      // - Фильтр «пинг-понга» сотовых вышек (окно последних 3 вышек) + минимальная пауза 4 мин между замерами.
-      // - При сдвиге < 120 м переиспользует кэшированный адрес без лишних HTTP-запросов и спама в облако.
+      // 1б. Pro 27: Событийный энергосберегающий трекер маршрута (аналог Life360, порог движения 50 м).
+      // - Если ребёнок стоит на месте (та же Wi-Fi сеть и та же сотовая вышка, якорь уже снят) →
+      //   спутники GPS НЕ будятся, лишних опросов и дублей точек в БД/Firebase НЕТ (0% лишней нагрузки).
+      // - При реальном перемещении >= 50 м или смене Wi-Fi/сотовой вышки → аккуратная фиксация точки маршрута.
       launch(Dispatchers.IO) {
         val recentCellSignatures = ArrayDeque<String>(4)
         var lastSampleMs = 0L
-        var lastPublishedCloudLocMs = 0L
         var lastSampledLat = 0.0
         var lastSampledLng = 0.0
+        var lastSampledAcc = 0f
         var lastSampledAddr = ""
+        var lastWifiSig = ""
+        var loopMotionPhase = com.example.location.LiveLocationTracker.MotionPhase.STATIONARY
         // Небольшая начальная задержка (25 с) после старта сервиса, чтобы не нагружать холодный старт на Xiaomi
         delay(25_000L)
         while (isActive) {
@@ -974,92 +976,122 @@ class KidsGuardBackgroundService : Service() {
               ) {
                 val nowMs = System.currentTimeMillis()
                 val curCellSig = com.example.location.LiveLocationTracker.readServingCellSignature(applicationContext)
-                val shouldSample = shouldSampleBackgroundRoutePoint(
-                  nowMs = nowMs,
-                  lastSampleMs = lastSampleMs,
-                  screenOn = screenOnNow,
-                  currentCellSignature = curCellSig,
-                  recentCellSignatures = recentCellSignatures
-                )
+                val curWifiSig = com.example.location.LiveLocationTracker.readConnectedWifiSignature(applicationContext)
+                val hasAnchor = (lastSampledLat != 0.0 || lastSampledLng != 0.0) && lastSampleMs > 0L
+                val wifiChanged = lastWifiSig.isNotBlank() && curWifiSig != lastWifiSig
+                val sameStableWifi = hasAnchor && curWifiSig.isNotBlank() && curWifiSig == lastWifiSig
+                val isNewCellTower = curCellSig.isNotBlank() && recentCellSignatures.isNotEmpty() && curCellSig !in recentCellSignatures
+
+                // Pro 27: Если ребёнок находится на той же стабильной Wi-Fi сети и не менял сотовую вышку,
+                // и стартовая точка уже зафиксирована — спим полностью без опроса спутников и сети!
+                val shouldSkipStationaryWifi = sameStableWifi && !isNewCellTower && loopMotionPhase == com.example.location.LiveLocationTracker.MotionPhase.STATIONARY
+
+                val shouldSample = !shouldSkipStationaryWifi && (
+                  !hasAnchor ||
+                    wifiChanged ||
+                    shouldSampleBackgroundRoutePoint(
+                      nowMs = nowMs,
+                      lastSampleMs = lastSampleMs,
+                      screenOn = screenOnNow,
+                      currentCellSignature = curCellSig,
+                      recentCellSignatures = recentCellSignatures
+                    )
+                  )
                 if (shouldSample) {
-                  val isNewCellTower = curCellSig.isNotBlank() && recentCellSignatures.isNotEmpty() && curCellSig !in recentCellSignatures
                   if (curCellSig.isNotBlank()) {
                     recentCellSignatures.remove(curCellSig)
                     recentCellSignatures.addLast(curCellSig)
                     while (recentCellSignatures.size > 3) recentCellSignatures.removeFirst()
                   }
+                  lastWifiSig = curWifiSig
                   lastSampleMs = nowMs
+
+                  // При стоянке не будим тяжёлые спутники GPS впустую: используем сеть/вышки если разрешена сеть,
+                  // а высокоточный GPS запрашиваем при первом фиксе, при движении или если разрешён только GPS.
+                  val preferHighAccuracyNow = gpsAllowed && (
+                    !netAllowed ||
+                      !hasAnchor ||
+                      wifiChanged ||
+                      isNewCellTower ||
+                      loopMotionPhase == com.example.location.LiveLocationTracker.MotionPhase.MOVING
+                    )
                   val sampledLoc = when {
-                    gpsAllowed && netAllowed -> {
+                    preferHighAccuracyNow && netAllowed -> {
                       com.example.location.LiveLocationTracker.awaitHighAccuracyLocation(applicationContext, 8_000L)
                         ?: com.example.location.LiveLocationTracker.awaitLowPowerNetworkOrCellLocation(applicationContext, 6_000L)
                     }
-                    gpsAllowed -> {
+                    preferHighAccuracyNow -> {
                       com.example.location.LiveLocationTracker.awaitHighAccuracyLocation(applicationContext, 8_000L)
                     }
-                    else -> {
+                    netAllowed -> {
                       com.example.location.LiveLocationTracker.awaitLowPowerNetworkOrCellLocation(applicationContext, 6_000L)
                     }
+                    else -> null
                   }
                   if (sampledLoc != null) {
-                    com.example.location.LiveLocationTracker.lastFixProvider = sampledLoc.provider ?: if (gpsAllowed) "gps" else "network"
-                    com.example.location.LiveLocationTracker.lastFixAccuracyMeters = sampledLoc.accuracy
-                    com.example.location.LiveLocationTracker.lastFixReceivedAtMs = nowMs
-                    com.example.location.LiveLocationTracker.lastFixAttemptError = ""
-
-                    val provClassified = com.example.location.LiveLocationTracker.classifyLocationSource(sampledLoc.provider)
-                    val src = if (provClassified == "GPS") {
-                      "GPS"
-                    } else if (isNewCellTower || sampledLoc.provider.equals("cell", ignoreCase = true)) {
-                      "CELL"
-                    } else {
-                      provClassified
-                    }
-                    val movedMeters = if (lastSampledLat != 0.0 || lastSampledLng != 0.0) {
-                      val distArr = FloatArray(1)
-                      try {
-                        android.location.Location.distanceBetween(
-                          lastSampledLat, lastSampledLng,
-                          sampledLoc.latitude, sampledLoc.longitude,
-                          distArr
-                        )
-                        distArr[0]
-                      } catch (_: Exception) { 999f }
-                    } else {
-                      999f
-                    }
-                    val onlineNow = com.example.data.cloud.DirectP2pSocketEngine.childNetworkAllowed()
-                    val addr = if (movedMeters < 120f && lastSampledAddr.isNotBlank()) {
-                      lastSampledAddr
-                    } else if (onlineNow) {
-                      com.example.location.LiveLocationTracker.reverseGeocodeExact(
-                        applicationContext, sampledLoc.latitude, sampledLoc.longitude
-                      )
-                    } else {
-                      "Точка маршрута (%.4f, %.4f)".format(java.util.Locale.US, sampledLoc.latitude, sampledLoc.longitude)
-                    }
-                    lastSampledLat = sampledLoc.latitude
-                    lastSampledLng = sampledLoc.longitude
-                    lastSampledAddr = addr
-
-                    dao.updateChildLocation(cid, sampledLoc.latitude, sampledLoc.longitude, addr, nowMs)
-                    com.example.data.cloud.OfflineStoreAndForwardManager.recordChildLocationOffline(
-                      context = applicationContext,
-                      childId = cid,
-                      lat = sampledLoc.latitude,
-                      lng = sampledLoc.longitude,
-                      address = addr,
-                      speedKmh = (sampledLoc.speed * 3.6f).coerceAtLeast(0f),
-                      accuracyMeters = if (sampledLoc.accuracy > 0f) sampledLoc.accuracy else 250f,
-                      source = src,
-                      cellSignature = curCellSig
+                    val speedKmh = (sampledLoc.speed * 3.6f).coerceAtLeast(0f)
+                    val decision = com.example.location.LiveLocationTracker.evaluateAdaptiveLocationUpdate(
+                      candidateLat = sampledLoc.latitude,
+                      candidateLng = sampledLoc.longitude,
+                      candidateAccuracyMeters = sampledLoc.accuracy,
+                      candidateSpeedKmh = speedKmh,
+                      candidateTimeMs = nowMs,
+                      anchorLat = lastSampledLat,
+                      anchorLng = lastSampledLng,
+                      anchorAccuracyMeters = lastSampledAcc,
+                      anchorTimeMs = if (hasAnchor) lastSampleMs else 0L,
+                      currentPhase = loopMotionPhase,
+                      wifiSignatureChanged = wifiChanged,
+                      cellSignatureChanged = isNewCellTower,
+                      forceOnDemand = false
                     )
-                    if (onlineNow) {
-                      val shouldPushCloud = movedMeters >= 120f ||
-                        lastPublishedCloudLocMs == 0L ||
-                        (nowMs - lastPublishedCloudLocMs) >= 15L * 60_000L
-                      if (shouldPushCloud) {
-                        lastPublishedCloudLocMs = nowMs
+                    loopMotionPhase = decision.nextPhase
+                    currentMotionPhase = decision.nextPhase
+
+                    if (decision.shouldPublish) {
+                      com.example.location.LiveLocationTracker.lastFixProvider = sampledLoc.provider ?: if (gpsAllowed) "gps" else "network"
+                      com.example.location.LiveLocationTracker.lastFixAccuracyMeters = sampledLoc.accuracy
+                      com.example.location.LiveLocationTracker.lastFixReceivedAtMs = nowMs
+                      com.example.location.LiveLocationTracker.lastFixAttemptError = ""
+
+                      val provClassified = com.example.location.LiveLocationTracker.classifyLocationSource(sampledLoc.provider)
+                      val src = if (provClassified == "GPS") {
+                        "GPS"
+                      } else if (isNewCellTower || sampledLoc.provider.equals("cell", ignoreCase = true)) {
+                        "CELL"
+                      } else {
+                        provClassified
+                      }
+                      val onlineNow = com.example.data.cloud.DirectP2pSocketEngine.childNetworkAllowed()
+                      val addr = if (decision.movedMeters < 50.0 && lastSampledAddr.isNotBlank()) {
+                        lastSampledAddr
+                      } else if (onlineNow) {
+                        com.example.location.LiveLocationTracker.reverseGeocodeExact(
+                          applicationContext, sampledLoc.latitude, sampledLoc.longitude
+                        )
+                      } else {
+                        "Точка маршрута (%.4f, %.4f)".format(java.util.Locale.US, sampledLoc.latitude, sampledLoc.longitude)
+                      }
+                      lastSampledLat = sampledLoc.latitude
+                      lastSampledLng = sampledLoc.longitude
+                      lastSampledAcc = sampledLoc.accuracy
+                      lastSampledAddr = addr
+
+                      dao.updateChildLocation(cid, sampledLoc.latitude, sampledLoc.longitude, addr, nowMs)
+                      if (decision.shouldRecordHistory) {
+                        com.example.data.cloud.OfflineStoreAndForwardManager.recordChildLocationOffline(
+                          context = applicationContext,
+                          childId = cid,
+                          lat = sampledLoc.latitude,
+                          lng = sampledLoc.longitude,
+                          address = addr,
+                          speedKmh = speedKmh,
+                          accuracyMeters = if (sampledLoc.accuracy > 0f) sampledLoc.accuracy else 250f,
+                          source = src,
+                          cellSignature = curCellSig
+                        )
+                      }
+                      if (onlineNow) {
                         cloudSync.updateLocation(cid, sampledLoc.latitude, sampledLoc.longitude, addr)
                         com.example.data.cloud.FirestoreCloudBridge.publishChildBrokerOrLockUpdateAsync(
                           context = applicationContext,
@@ -1069,10 +1101,10 @@ class KidsGuardBackgroundService : Service() {
                           force = false
                         )
                       }
+                      publishLiveDiagnostics(cid)
                     }
-                    publishLiveDiagnostics(cid)
                   } else {
-                    if (netAllowed && curCellSig.isNotBlank()) {
+                    if (netAllowed && curCellSig.isNotBlank() && isNewCellTower) {
                       com.example.data.cloud.OfflineStoreAndForwardManager.recordOfflineCellTowerSighting(
                         context = applicationContext,
                         childId = cid,
@@ -2197,13 +2229,12 @@ class KidsGuardBackgroundService : Service() {
       promoteToForeground(includeMediaProjection = lastFgsIncludedMediaProjection)
     }
 
-    // Двухуровневый фоновый GPS:
-    // 1. Родитель открыл «Карту» или запросил GPS → HIGH_ACCURACY (15 с / 10 м) + мгновенный getCurrentLocation.
-    // 2. В пути (включая выключенный экран) → BALANCED_POWER_ACCURACY (2,5 мин / 80 м, <1% батареи/день),
-    //    точки пишутся и в офлайн-историю SQLite, чтобы при подключении к Wi-Fi сразу передать маршрут.
-    val parentOnMap = com.example.data.cloud.DirectP2pSocketEngine.isParentMapViewing()
+    // Pro 27: Адаптивный событийный GPS без постоянных опросов на стоянке:
+    // 1. Разовый запрос (кнопка «Обновить» или первый фикс) → 1 свежая точка без запуска минутного цикла.
+    // 2. Стоянка (STATIONARY) → BALANCED_POWER_ACCURACY с порогом 50 м (почти 0% заряда, спутники спят).
+    // 3. Реальное движение (MOVING >= 50 м) → HIGH_ACCURACY с порогом 50 м, только пока ребёнок в пути!
     val hasInitialFix = lastBgLocation != null
-    val wantHighAccuracy = parentOnMap || requestImmediateFix
+    val wantHighAccuracy = currentMotionPhase == com.example.location.LiveLocationTracker.MotionPhase.MOVING
     val needReconfigure = !isGpsTrackingStarted || (gpsHighAccuracyActive != wantHighAccuracy)
 
     try {
@@ -2218,11 +2249,11 @@ class KidsGuardBackgroundService : Service() {
               }
             }
           }
-          if (requestImmediateFix || parentOnMap || !hasInitialFix) {
+          if (requestImmediateFix || !hasInitialFix) {
             serviceScope.launch(Dispatchers.IO) {
               val fresh = com.example.location.LiveLocationTracker.awaitHighAccuracyLocation(applicationContext, 10_000L)
               if (fresh != null) {
-                onNewLocation(fresh, forceUpload = true)
+                onNewLocation(fresh, forceUpload = requestImmediateFix)
               }
               publishLiveDiagnostics(activeChildId)
             }
@@ -2243,16 +2274,17 @@ class KidsGuardBackgroundService : Service() {
                   com.example.util.AppEnergyMeter.recordModuleEvent(com.example.util.AppEnergyMeter.ModuleKind.GPS)
                   onNewLocation(bestInBatch)
                 }
-                // Если окно просмотра карты закончилось — мягко переводим на экономичный режим 2,5 мин
-                if (gpsHighAccuracyActive && !com.example.data.cloud.DirectP2pSocketEngine.isParentMapViewing()) {
+                // Если ребёнок остановился, а GPS был в режиме движения — переводим обратно в тихий режим стоянки
+                val shouldBeHigh = currentMotionPhase == com.example.location.LiveLocationTracker.MotionPhase.MOVING
+                if (gpsHighAccuracyActive != shouldBeHigh) {
                   startGpsTracking(requestImmediateFix = false)
                 }
               }
             }
             fusedCallback = cb
-            val intervalMs = if (wantHighAccuracy) 15_000L else 300_000L
-            val minIntervalMs = if (wantHighAccuracy) 10_000L else 120_000L
-            val minDistanceM = if (wantHighAccuracy) 10f else 150f
+            val intervalMs = if (wantHighAccuracy) 60_000L else 300_000L
+            val minIntervalMs = if (wantHighAccuracy) 30_000L else 120_000L
+            val minDistanceM = com.example.location.LiveLocationTracker.ADAPTIVE_MOVEMENT_THRESHOLD_METERS.toFloat()
             val reqPriority = if (wantHighAccuracy) {
               com.google.android.gms.location.Priority.PRIORITY_HIGH_ACCURACY
             } else {
@@ -2271,7 +2303,7 @@ class KidsGuardBackgroundService : Service() {
         } catch (_: Exception) {}
       }
 
-      // 2. Fallback LocationManager
+      // 2. Fallback LocationManager (строго по движению >= 50 м)
       val bestImmediate = com.example.location.LiveLocationTracker.getBestImmediateLocation(this)
       bestImmediate?.let { onNewLocation(it, forceUpload = requestImmediateFix || !hasInitialFix) }
       val lm = locationManager ?: return
@@ -2291,8 +2323,8 @@ class KidsGuardBackgroundService : Service() {
 
       if (needReconfigure) {
         try { lm.removeUpdates(listener) } catch (_: Exception) {}
-        val minTimeMs = if (wantHighAccuracy) 15_000L else 600_000L
-        val minDistM = if (wantHighAccuracy) 10f else 150f
+        val minTimeMs = if (wantHighAccuracy) 60_000L else 600_000L
+        val minDistM = com.example.location.LiveLocationTracker.ADAPTIVE_MOVEMENT_THRESHOLD_METERS.toFloat()
         val bgProviders = if (wantHighAccuracy) {
           listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER)
         } else {
@@ -2317,6 +2349,10 @@ class KidsGuardBackgroundService : Service() {
   private var gpsHighAccuracyActive: Boolean = false
 
   @Volatile
+  private var currentMotionPhase: com.example.location.LiveLocationTracker.MotionPhase =
+    com.example.location.LiveLocationTracker.MotionPhase.STATIONARY
+
+  @Volatile
   private var lastBgLocation: Location? = null
 
   @Volatile
@@ -2332,34 +2368,29 @@ class KidsGuardBackgroundService : Service() {
       com.example.location.LiveLocationTracker.lastKnownHighAccuracyLocation = loc
     }
     val prev = lastBgLocation
-    if (prev != null) {
-      if (!com.example.location.LiveLocationTracker.shouldAcceptLocationUpdate(
-          candidateLat = loc.latitude,
-          candidateLng = loc.longitude,
-          candidateAccuracyMeters = loc.accuracy,
-          candidateTimeMs = nowMs,
-          prevLat = prev.latitude,
-          prevLng = prev.longitude,
-          prevAccuracyMeters = prev.accuracy,
-          prevTimeMs = lastLocationUploadTimeMs,
-          forceUpload = forceUpload
-        )) {
-        return
-      }
-      if (!forceUpload) {
-        val movedMeters = try { loc.distanceTo(prev) } catch (_: Exception) { 100f }
-        if ((loc.time - prev.time) < 60_000L && loc.accuracy > prev.accuracy + 35f && movedMeters < 300f) {
-          return
-        }
-        val isMuchMoreAccurate = loc.accuracy > 0f && prev.accuracy > 0f && (prev.accuracy - loc.accuracy) >= 25f
-        val heartbeatIntervalMs = if (com.example.data.cloud.DirectP2pSocketEngine.isParentMapViewing()) 20_000L else 120_000L
-        if (movedMeters < 15f && !isMuchMoreAccurate && (nowMs - lastLocationUploadTimeMs) < heartbeatIntervalMs) {
-          return
-        }
-      }
+    val speedKmh = (loc.speed * 3.6f).coerceAtLeast(0f)
+    val decision = com.example.location.LiveLocationTracker.evaluateAdaptiveLocationUpdate(
+      candidateLat = loc.latitude,
+      candidateLng = loc.longitude,
+      candidateAccuracyMeters = loc.accuracy,
+      candidateSpeedKmh = speedKmh,
+      candidateTimeMs = nowMs,
+      anchorLat = prev?.latitude ?: 0.0,
+      anchorLng = prev?.longitude ?: 0.0,
+      anchorAccuracyMeters = prev?.accuracy ?: 0f,
+      anchorTimeMs = lastLocationUploadTimeMs,
+      currentPhase = currentMotionPhase,
+      forceOnDemand = forceUpload
+    )
+    currentMotionPhase = decision.nextPhase
+    if (!decision.shouldPublish) {
+      return
     }
-    lastBgLocation = loc
-    lastLocationUploadTimeMs = nowMs
+
+    if (prev == null || decision.shouldRecordHistory || decision.reason == "ACCURACY_REFINED") {
+      lastBgLocation = loc
+      lastLocationUploadTimeMs = nowMs
+    }
     com.example.location.LiveLocationTracker.lastFixProvider = loc.provider ?: "fused"
     com.example.location.LiveLocationTracker.lastFixAccuracyMeters = loc.accuracy
     com.example.location.LiveLocationTracker.lastFixReceivedAtMs = nowMs
@@ -2380,20 +2411,22 @@ class KidsGuardBackgroundService : Service() {
         activeChildId = childId
         val address = com.example.location.LiveLocationTracker.reverseGeocodeExact(applicationContext, loc.latitude, loc.longitude)
         dao.updateChildLocation(childId, loc.latitude, loc.longitude, address, System.currentTimeMillis())
-        com.example.data.cloud.OfflineStoreAndForwardManager.recordChildLocationOffline(
-          context = applicationContext,
-          childId = childId,
-          lat = loc.latitude,
-          lng = loc.longitude,
-          address = address,
-          speedKmh = (loc.speed * 3.6f).coerceAtLeast(0f),
-          accuracyMeters = if (loc.accuracy > 0f) loc.accuracy else 10f,
-          source = com.example.location.LiveLocationTracker.classifyLocationSource(loc.provider),
-          forceRecord = forceUpload
-        )
+        if (decision.shouldRecordHistory) {
+          com.example.data.cloud.OfflineStoreAndForwardManager.recordChildLocationOffline(
+            context = applicationContext,
+            childId = childId,
+            lat = loc.latitude,
+            lng = loc.longitude,
+            address = address,
+            speedKmh = speedKmh,
+            accuracyMeters = if (loc.accuracy > 0f) loc.accuracy else 10f,
+            source = com.example.location.LiveLocationTracker.classifyLocationSource(loc.provider),
+            forceRecord = false
+          )
+        }
         cloudSync.updateLocation(childId, loc.latitude, loc.longitude, address)
         publishLiveDiagnostics(childId)
-        Log.d(TAG, "Real Child Location synced: ${loc.latitude}, ${loc.longitude} ($address)")
+        Log.d(TAG, "Real Child Location synced (${decision.reason}): ${loc.latitude}, ${loc.longitude} ($address)")
       } catch (e: Exception) {
         Log.e(TAG, "onNewLocation error: ${e.message}")
       }

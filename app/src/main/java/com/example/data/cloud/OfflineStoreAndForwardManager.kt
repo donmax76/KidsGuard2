@@ -119,8 +119,23 @@ object OfflineStoreAndForwardManager {
   @Volatile
   private var lastRecordedLocMs: Long = 0L
 
-  private const val ROUTE_MIN_INTERVAL_MS = 5L * 60L * 1000L
-  private const val ROUTE_MIN_DISTANCE_METERS = 150.0
+  private const val ROUTE_MIN_DISTANCE_METERS = com.example.location.LiveLocationTracker.ADAPTIVE_MOVEMENT_THRESHOLD_METERS
+
+  /**
+   * Pro 27: Записываем точку маршрута ТОЛЬКО при первом фиксе или реальном сдвиге >= 50 м.
+   * На стоянке (< 50 м) дубли НЕ плодятся ни в Room, ни в Firebase, ни в списке маршрута!
+   */
+  internal fun shouldRecordOfflineRoutePoint(
+    hasPrev: Boolean,
+    movedMeters: Double,
+    forceRecord: Boolean = false,
+    minDistanceMeters: Double = ROUTE_MIN_DISTANCE_METERS
+  ): Boolean {
+    if (!hasPrev) return true
+    if (movedMeters >= minDistanceMeters) return true
+    if (forceRecord && movedMeters >= 20.0) return true
+    return false
+  }
 
   @Volatile
   private var lastRecordedCellSig: String = ""
@@ -146,17 +161,15 @@ object OfflineStoreAndForwardManager {
         val now = System.currentTimeMillis()
         val prevLat = lastRecordedLocLat
         val prevLng = lastRecordedLocLng
-        val prevMs = lastRecordedLocMs
         val hasPrev = prevLat != 0.0 || prevLng != 0.0
         val movedM = if (hasPrev) {
           com.example.location.LiveLocationTracker.haversineDistanceMeters(prevLat, prevLng, lat, lng)
         } else {
           Double.MAX_VALUE
         }
-        val elapsedMs = if (prevMs > 0L) (now - prevMs).coerceAtLeast(0L) else Long.MAX_VALUE
 
-        // Подтверждённое правило: сохраняем точку каждые 5 минут или при сдвиге на >= 150 м
-        if (!forceRecord && hasPrev && movedM < ROUTE_MIN_DISTANCE_METERS && elapsedMs < ROUTE_MIN_INTERVAL_MS) {
+        // Pro 27: На стоянке (< 50 м) точка-дубликат НЕ добавляется!
+        if (!shouldRecordOfflineRoutePoint(hasPrev = hasPrev, movedMeters = movedM, forceRecord = forceRecord)) {
           return@launch
         }
 
@@ -199,8 +212,8 @@ object OfflineStoreAndForwardManager {
   }
 
   /**
-   * Pro 17: Сохраняет отпечаток сотовой вышки мобильного оператора в офлайне (когда нет GPS и нет интернета),
-   * чтобы при появлении Wi-Fi/мобильного интернета преобразовать вышку в координаты и выгрузить маршрут в Firebase!
+   * Pro 17/27: Сохраняет отпечаток сотовой вышки мобильного оператора в офлайне (когда нет GPS и нет интернета),
+   * ТОЛЬКО при смене вышки — на одной и той же вышке дубли не пишутся!
    */
   fun recordOfflineCellTowerSighting(
     context: Context,
@@ -212,8 +225,7 @@ object OfflineStoreAndForwardManager {
     scope.launch {
       try {
         val now = System.currentTimeMillis()
-        val sameCell = cleanSig == lastRecordedCellSig
-        if (sameCell && (now - lastRecordedCellSigMs) < ROUTE_MIN_INTERVAL_MS) return@launch
+        if (cleanSig == lastRecordedCellSig) return@launch
         lastRecordedCellSig = cleanSig
         lastRecordedCellSigMs = now
 

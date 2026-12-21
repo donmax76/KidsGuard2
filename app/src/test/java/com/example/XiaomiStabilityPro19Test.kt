@@ -1221,4 +1221,121 @@ class XiaomiStabilityPro19Test {
     // 7. Continuous open session cap allows > 30-min sessions (e.g. 60-min YouTube/game limit) to trigger
     assertTrue(com.example.util.DeviceUsageTracker.MAX_OPEN_SESSION_CAP_MS >= 2L * 3600_000L)
   }
+
+  @Test
+  fun pro27AdaptiveLocationFilterStayClusteringAndOfflineDedupWork() {
+    val t0 = 1_700_000_000_000L
+
+    // 1. Initial fix without anchor is accepted & recorded
+    val initial = com.example.location.LiveLocationTracker.evaluateAdaptiveLocationUpdate(
+      candidateLat = 55.75580,
+      candidateLng = 37.61730,
+      candidateAccuracyMeters = 20f,
+      candidateSpeedKmh = 0f,
+      candidateTimeMs = t0,
+      anchorLat = 0.0,
+      anchorLng = 0.0,
+      anchorAccuracyMeters = 0f,
+      anchorTimeMs = 0L
+    )
+    assertTrue(initial.shouldPublish)
+    assertTrue(initial.shouldRecordHistory)
+    assertEquals(com.example.location.LiveLocationTracker.MotionPhase.STATIONARY, initial.nextPhase)
+    assertEquals("INITIAL_FIX", initial.reason)
+
+    // 2. Stationary drift (< 50 m) stays silent — zero cloud writes, zero history duplicates
+    val stationary = com.example.location.LiveLocationTracker.evaluateAdaptiveLocationUpdate(
+      candidateLat = 55.75592, // ~13m north
+      candidateLng = 37.61735,
+      candidateAccuracyMeters = 22f,
+      candidateSpeedKmh = 0.5f,
+      candidateTimeMs = t0 + 180_000L,
+      anchorLat = 55.75580,
+      anchorLng = 37.61730,
+      anchorAccuracyMeters = 20f,
+      anchorTimeMs = t0,
+      currentPhase = com.example.location.LiveLocationTracker.MotionPhase.STATIONARY
+    )
+    assertFalse(stationary.shouldPublish)
+    assertFalse(stationary.shouldRecordHistory)
+    assertEquals(com.example.location.LiveLocationTracker.MotionPhase.STATIONARY, stationary.nextPhase)
+    assertEquals("STATIONARY_SILENT", stationary.reason)
+
+    // 3. Real movement (>= 50 m) switches to MOVING, publishes, and records route point
+    val moved = com.example.location.LiveLocationTracker.evaluateAdaptiveLocationUpdate(
+      candidateLat = 55.75680, // ~111m north
+      candidateLng = 37.61730,
+      candidateAccuracyMeters = 15f,
+      candidateSpeedKmh = 4.8f,
+      candidateTimeMs = t0 + 240_000L,
+      anchorLat = 55.75580,
+      anchorLng = 37.61730,
+      anchorAccuracyMeters = 20f,
+      anchorTimeMs = t0,
+      currentPhase = com.example.location.LiveLocationTracker.MotionPhase.STATIONARY
+    )
+    assertTrue(moved.shouldPublish)
+    assertTrue(moved.shouldRecordHistory)
+    assertEquals(com.example.location.LiveLocationTracker.MotionPhase.MOVING, moved.nextPhase)
+    assertEquals("MOVED_50M", moved.reason)
+
+    // 4. Manual on-demand parent refresh while stationary updates live marker WITHOUT duplicating history
+    val onDemandStay = com.example.location.LiveLocationTracker.evaluateAdaptiveLocationUpdate(
+      candidateLat = 55.75584, // ~4m
+      candidateLng = 37.61731,
+      candidateAccuracyMeters = 18f,
+      candidateSpeedKmh = 0f,
+      candidateTimeMs = t0 + 600_000L,
+      anchorLat = 55.75580,
+      anchorLng = 37.61730,
+      anchorAccuracyMeters = 20f,
+      anchorTimeMs = t0,
+      forceOnDemand = true
+    )
+    assertTrue(onDemandStay.shouldPublish)
+    assertFalse(onDemandStay.shouldRecordHistory)
+    assertEquals("ON_DEMAND_STATIONARY", onDemandStay.reason)
+
+    // 5. Coarse indoor jitter (accuracy 130m shifting ~60m without speed/network switch) stays silent
+    val coarseJitter = com.example.location.LiveLocationTracker.evaluateAdaptiveLocationUpdate(
+      candidateLat = 55.75635, // ~61m
+      candidateLng = 37.61730,
+      candidateAccuracyMeters = 130f,
+      candidateSpeedKmh = 0f,
+      candidateTimeMs = t0 + 300_000L,
+      anchorLat = 55.75580,
+      anchorLng = 37.61730,
+      anchorAccuracyMeters = 30f,
+      anchorTimeMs = t0
+    )
+    assertFalse(coarseJitter.shouldRecordHistory)
+
+    // 6. Stay clustering merges consecutive points within 50 m into a single STAY entry with duration
+    val rawPoints = listOf(
+      com.example.data.model.LocationBreadcrumb(55.75580, 37.61730, t0, "Дом, ул. Пушкина 1", 0f, "NETWORK"),
+      com.example.data.model.LocationBreadcrumb(55.75584, 37.61733, t0 + 600_000L, "Точка маршрута", 0f, "NETWORK"),
+      com.example.data.model.LocationBreadcrumb(55.75582, 37.61729, t0 + 3_600_000L, "Дом, ул. Пушкина 1", 0f, "GPS"),
+      com.example.data.model.LocationBreadcrumb(55.75581, 37.61731, t0 + 8_100_000L, "Дом, ул. Пушкина 1", 0f, "NETWORK"),
+      // Real departure ~350m away
+      com.example.data.model.LocationBreadcrumb(55.75895, 37.61730, t0 + 8_700_000L, "Школа №5", 5.2f, "GPS"),
+      com.example.data.model.LocationBreadcrumb(55.75898, 37.61732, t0 + 12_300_000L, "Школа №5", 0f, "GPS")
+    )
+    val timeline = com.example.location.LiveLocationTracker.clusterMovementHistoryToTimeline(rawPoints, stayRadiusMeters = 50.0)
+    assertEquals(2, timeline.size)
+    assertEquals(com.example.location.LiveLocationTracker.TimelineEntryKind.STAY, timeline[0].kind)
+    assertEquals(4, timeline[0].pointCount)
+    assertEquals(135L, timeline[0].durationMinutes)
+    assertEquals("2 ч 15 мин", timeline[0].formatDurationRu())
+    assertEquals("Дом, ул. Пушкина 1", timeline[0].title)
+    assertEquals(com.example.location.LiveLocationTracker.TimelineEntryKind.STAY, timeline[1].kind)
+    assertEquals(2, timeline[1].pointCount)
+    assertEquals(60L, timeline[1].durationMinutes)
+    assertEquals("1 ч", timeline[1].formatDurationRu())
+
+    // 7. Offline Store-and-Forward never records stationary (< 50 m) duplicates
+    assertTrue(com.example.data.cloud.OfflineStoreAndForwardManager.shouldRecordOfflineRoutePoint(hasPrev = false, movedMeters = 0.0))
+    assertFalse(com.example.data.cloud.OfflineStoreAndForwardManager.shouldRecordOfflineRoutePoint(hasPrev = true, movedMeters = 12.0))
+    assertFalse(com.example.data.cloud.OfflineStoreAndForwardManager.shouldRecordOfflineRoutePoint(hasPrev = true, movedMeters = 49.9))
+    assertTrue(com.example.data.cloud.OfflineStoreAndForwardManager.shouldRecordOfflineRoutePoint(hasPrev = true, movedMeters = 50.0))
+  }
 }

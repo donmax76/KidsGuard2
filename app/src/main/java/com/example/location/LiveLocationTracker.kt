@@ -772,6 +772,250 @@ class LiveLocationTracker(
       return true
     }
 
+    const val ADAPTIVE_MOVEMENT_THRESHOLD_METERS = 50.0
+    const val STAY_CLUSTER_RADIUS_METERS = 50.0
+    const val STATIONARY_SPEED_KMH_THRESHOLD = 2.5f
+
+    enum class MotionPhase {
+      STATIONARY,
+      MOVING
+    }
+
+    enum class TimelineEntryKind {
+      STAY,
+      MOVE
+    }
+
+    data class MovementTimelineEntry(
+      val kind: TimelineEntryKind,
+      val latitude: Double,
+      val longitude: Double,
+      val startTimestampMs: Long,
+      val endTimestampMs: Long,
+      val title: String,
+      val maxSpeedKmh: Float,
+      val pointCount: Int,
+      val representativeBreadcrumb: LocationBreadcrumb
+    ) {
+      val durationMinutes: Long
+        get() = ((endTimestampMs - startTimestampMs).coerceAtLeast(0L) / 60_000L)
+
+      fun formatDurationRu(): String {
+        val mins = durationMinutes
+        return when {
+          mins < 1L -> "< 1 мин"
+          mins < 60L -> "$mins мин"
+          else -> {
+            val h = mins / 60L
+            val m = mins % 60L
+            if (m == 0L) "$h ч" else "$h ч $m мин"
+          }
+        }
+      }
+    }
+
+    data class AdaptiveLocationDecision(
+      val shouldPublish: Boolean,
+      val shouldRecordHistory: Boolean,
+      val nextPhase: MotionPhase,
+      val movedMeters: Double,
+      val reason: String
+    )
+
+    /**
+     * Pro 27: Умный событийный фильтр движения (аналог Life360 / Find My Kids, порог 50 м).
+     * - На стоянке (< 50 м): НЕ отправляет дубли в облако/на карту и НЕ раздувает историю маршрута.
+     * - При реальном перемещении (>= 50 м с защитой от GPS/вышкового дребезга) или смене сети:
+     *   переходит в фазу MOVING, обновляет карту и записывает точку маршрута.
+     * - При ручном разовом запросе родителя (forceOnDemand = true): обновляет текущую позицию,
+     *   но НЕ создаёт дубль в истории, если ребёнок остался на том же месте (< 50 м).
+     */
+    fun evaluateAdaptiveLocationUpdate(
+      candidateLat: Double,
+      candidateLng: Double,
+      candidateAccuracyMeters: Float,
+      candidateSpeedKmh: Float,
+      candidateTimeMs: Long,
+      anchorLat: Double,
+      anchorLng: Double,
+      anchorAccuracyMeters: Float,
+      anchorTimeMs: Long,
+      currentPhase: MotionPhase = MotionPhase.STATIONARY,
+      wifiSignatureChanged: Boolean = false,
+      cellSignatureChanged: Boolean = false,
+      forceOnDemand: Boolean = false,
+      movementThresholdMeters: Double = ADAPTIVE_MOVEMENT_THRESHOLD_METERS
+    ): AdaptiveLocationDecision {
+      if (candidateLat == 0.0 && candidateLng == 0.0) {
+        return AdaptiveLocationDecision(false, false, currentPhase, 0.0, "INVALID_ZERO")
+      }
+      val hasAnchor = (anchorLat != 0.0 || anchorLng != 0.0) && anchorTimeMs > 0L
+      if (!hasAnchor) {
+        val phase = if (candidateSpeedKmh >= STATIONARY_SPEED_KMH_THRESHOLD) MotionPhase.MOVING else MotionPhase.STATIONARY
+        return AdaptiveLocationDecision(
+          shouldPublish = true,
+          shouldRecordHistory = true,
+          nextPhase = phase,
+          movedMeters = 0.0,
+          reason = "INITIAL_FIX"
+        )
+      }
+
+      val movedMeters = haversineDistanceMeters(anchorLat, anchorLng, candidateLat, candidateLng)
+      val accepted = shouldAcceptLocationUpdate(
+        candidateLat = candidateLat,
+        candidateLng = candidateLng,
+        candidateAccuracyMeters = candidateAccuracyMeters,
+        candidateTimeMs = candidateTimeMs,
+        prevLat = anchorLat,
+        prevLng = anchorLng,
+        prevAccuracyMeters = anchorAccuracyMeters,
+        prevTimeMs = anchorTimeMs,
+        forceUpload = forceOnDemand
+      )
+      if (!accepted && !forceOnDemand) {
+        return AdaptiveLocationDecision(false, false, currentPhase, movedMeters, "JITTER_REJECTED")
+      }
+
+      val candAcc = if (candidateAccuracyMeters > 0f) candidateAccuracyMeters.toDouble() else 80.0
+      val anchorAcc = if (anchorAccuracyMeters > 0f) anchorAccuracyMeters.toDouble() else 80.0
+      // Анти-дребезг: в помещении слабый сигнал с точностью 120м может «плавать» на 55м —
+      // требуем, чтобы сдвиг превышал 50 м И был соизмерим с точностью сигнала (либо подтверждён скоростью/сменой сети).
+      val effectiveMoveFloor = maxOf(movementThresholdMeters, (candAcc * 0.70).coerceAtMost(120.0))
+      val isConfirmedMovement = movedMeters >= movementThresholdMeters && (
+        movedMeters >= effectiveMoveFloor ||
+          candidateSpeedKmh >= 3.5f ||
+          wifiSignatureChanged ||
+          cellSignatureChanged
+        )
+
+      if (isConfirmedMovement) {
+        return AdaptiveLocationDecision(
+          shouldPublish = true,
+          shouldRecordHistory = true,
+          nextPhase = MotionPhase.MOVING,
+          movedMeters = movedMeters,
+          reason = if (forceOnDemand) "ON_DEMAND_MOVED" else "MOVED_50M"
+        )
+      }
+
+      if (forceOnDemand) {
+        return AdaptiveLocationDecision(
+          shouldPublish = true,
+          shouldRecordHistory = false,
+          nextPhase = MotionPhase.STATIONARY,
+          movedMeters = movedMeters,
+          reason = "ON_DEMAND_STATIONARY"
+        )
+      }
+
+      // Уточнение грубой стартовой точки вышки (>120м) точным GPS (<=35м) без создания дубля в истории
+      val isMajorAccuracyRefinement = anchorAcc > 120.0 && candAcc in 0.1..35.0 && (anchorAcc - candAcc) >= 85.0 && movedMeters >= 15.0
+      if (isMajorAccuracyRefinement) {
+        return AdaptiveLocationDecision(
+          shouldPublish = true,
+          shouldRecordHistory = false,
+          nextPhase = MotionPhase.STATIONARY,
+          movedMeters = movedMeters,
+          reason = "ACCURACY_REFINED"
+        )
+      }
+
+      return AdaptiveLocationDecision(
+        shouldPublish = false,
+        shouldRecordHistory = false,
+        nextPhase = MotionPhase.STATIONARY,
+        movedMeters = movedMeters,
+        reason = "STATIONARY_SILENT"
+      )
+    }
+
+    /**
+     * Pro 27: Объединяет последовательные точки в радиусе 50 м в единую запись стоянки
+     * с диапазоном времени пребывания (startTimestampMs..endTimestampMs), без дублей.
+     */
+    fun clusterMovementHistoryToTimeline(
+      points: List<LocationBreadcrumb>,
+      stayRadiusMeters: Double = STAY_CLUSTER_RADIUS_METERS
+    ): List<MovementTimelineEntry> {
+      val validSorted = points
+        .filter { (it.latitude != 0.0 || it.longitude != 0.0) && it.timestamp > 0L }
+        .sortedBy { it.timestamp }
+      if (validSorted.isEmpty()) return emptyList()
+
+      val rawClusters = mutableListOf<MutableList<LocationBreadcrumb>>()
+      for (pt in validSorted) {
+        val current = rawClusters.lastOrNull()
+        if (current == null) {
+          rawClusters.add(mutableListOf(pt))
+        } else {
+          val anchor = current.first()
+          val dist = haversineDistanceMeters(anchor.latitude, anchor.longitude, pt.latitude, pt.longitude)
+          if (dist <= stayRadiusMeters) {
+            current.add(pt)
+          } else {
+            rawClusters.add(mutableListOf(pt))
+          }
+        }
+      }
+
+      return rawClusters.mapIndexed { idx, cluster ->
+        val first = cluster.first()
+        val last = cluster.last()
+        val bestTitle = cluster.lastOrNull {
+          it.title.isNotBlank() &&
+            !it.title.startsWith("Точка маршрута", ignoreCase = true) &&
+            !it.title.startsWith("Точные координаты", ignoreCase = true)
+        }?.title ?: last.title.ifBlank { first.title }
+        val maxSpd = cluster.maxOfOrNull { it.speedKmh } ?: 0f
+        val spanMs = (last.timestamp - first.timestamp).coerceAtLeast(0L)
+        val isLastCluster = idx == rawClusters.lastIndex
+        val kind = when {
+          cluster.size > 1 -> TimelineEntryKind.STAY
+          spanMs >= 2L * 60_000L -> TimelineEntryKind.STAY
+          isLastCluster && maxSpd <= STATIONARY_SPEED_KMH_THRESHOLD -> TimelineEntryKind.STAY
+          rawClusters.size == 1 -> TimelineEntryKind.STAY
+          else -> TimelineEntryKind.MOVE
+        }
+        MovementTimelineEntry(
+          kind = kind,
+          latitude = last.latitude,
+          longitude = last.longitude,
+          startTimestampMs = first.timestamp,
+          endTimestampMs = last.timestamp,
+          title = bestTitle.ifBlank { "Точка маршрута" },
+          maxSpeedKmh = maxSpd,
+          pointCount = cluster.size,
+          representativeBreadcrumb = last
+        )
+      }
+    }
+
+    /**
+     * Pro 27: Определяет лёгкую подпись текущей Wi-Fi сети (локальный IPv4 / интерфейс wlan),
+     * чтобы понимать, остался ли ребёнок на том же домашнем/школьном роутере (стоянка без опроса спутников).
+     */
+    fun readConnectedWifiSignature(context: Context): String {
+      return try {
+        val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+          ?: return ""
+        val activeNet = cm.activeNetwork ?: return ""
+        val caps = cm.getNetworkCapabilities(activeNet) ?: return ""
+        if (!caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)) return ""
+        val lp = cm.getLinkProperties(activeNet)
+        val iface = lp?.interfaceName.orEmpty()
+        val v4 = lp?.linkAddresses
+          ?.firstOrNull { it.address is java.net.Inet4Address && !it.address.isLoopbackAddress }
+          ?.address?.hostAddress.orEmpty()
+        val gw = lp?.routes
+          ?.firstOrNull { it.isDefaultRoute && it.gateway is java.net.Inet4Address }
+          ?.gateway?.hostAddress.orEmpty()
+        if (v4.isBlank() && gw.isBlank()) "" else "WIFI:$iface:$gw:$v4"
+      } catch (_: Exception) {
+        ""
+      }
+    }
+
     fun haversineDistanceMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
       val r = 6371000.0
       val dLat = Math.toRadians(lat2 - lat1)
@@ -1155,10 +1399,11 @@ class LiveLocationTracker(
               }
             }
             fusedLocationCallback = cb
-            val intervalMs = if (parentViewing) 15_000L else 150_000L
-            val minUpdateMs = if (parentViewing) 10_000L else 60_000L
-            val minDistanceM = if (parentViewing) 10f else 80f
-            val priority = if (parentViewing) Priority.PRIORITY_HIGH_ACCURACY else Priority.PRIORITY_BALANCED_POWER_ACCURACY
+            // Pro 27: Событийный трекинг по движению от 50 м — на стоянке 0 пробуждений и 0 дублей!
+            val intervalMs = if (parentViewing) 60_000L else 300_000L
+            val minUpdateMs = if (parentViewing) 30_000L else 120_000L
+            val minDistanceM = ADAPTIVE_MOVEMENT_THRESHOLD_METERS.toFloat()
+            val priority = if (parentViewing) Priority.PRIORITY_BALANCED_POWER_ACCURACY else Priority.PRIORITY_BALANCED_POWER_ACCURACY
             val fusedReq = com.google.android.gms.location.LocationRequest.Builder(
               priority,
               intervalMs
@@ -1172,24 +1417,18 @@ class LiveLocationTracker(
           }
         } catch (_: Exception) {}
 
-        // 2. Hardware LocationManager (всегда держим NETWORK_PROVIDER для определения по вышкам
-        // мобильной связи / Wi-Fi внутри помещений, если спутники GPS недоступны!)
+        // 2. Hardware LocationManager (подключается только как резерв или при движении >= 50 м)
         val fallbackProviders = when {
-          !anyActive && parentViewing -> providers
           !anyActive -> listOf(LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER)
-          parentViewing || !hasInitialFix -> listOf(LocationManager.NETWORK_PROVIDER)
+          !hasInitialFix -> listOf(LocationManager.NETWORK_PROVIDER)
           else -> emptyList()
         }
         for (provider in fallbackProviders) {
           try {
             if (lm.allProviders.contains(provider)) {
               val isSatelliteGps = provider == LocationManager.GPS_PROVIDER
-              val intervalMs = when {
-                parentViewing && isSatelliteGps -> 15_000L
-                parentViewing -> 20_000L
-                else -> 150_000L
-              }
-              val minDistanceM = if (parentViewing) 15f else 80f
+              val intervalMs = 300_000L
+              val minDistanceM = ADAPTIVE_MOVEMENT_THRESHOLD_METERS.toFloat()
               if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val quality = if (isSatelliteGps) {
                   android.location.LocationRequest.QUALITY_HIGH_ACCURACY
@@ -1199,7 +1438,7 @@ class LiveLocationTracker(
                 val req = android.location.LocationRequest.Builder(intervalMs)
                   .setQuality(quality)
                   .setMinUpdateDistanceMeters(minDistanceM)
-                  .setMinUpdateIntervalMillis(10_000L)
+                  .setMinUpdateIntervalMillis(60_000L)
                   .build()
                 lm.requestLocationUpdates(provider, req, context.mainExecutor, listener)
               } else {
@@ -1222,30 +1461,39 @@ class LiveLocationTracker(
       return
     }
     if (loc.latitude == 0.0 && loc.longitude == 0.0) return
+    val nowMs = System.currentTimeMillis()
     val prev = lastAcceptedLocation
-    if (prev != null && !isBetterLocation(loc, prev)) {
+    val speedKmh = (loc.speed * 3.6f).coerceAtLeast(0f)
+    val decision = evaluateAdaptiveLocationUpdate(
+      candidateLat = loc.latitude,
+      candidateLng = loc.longitude,
+      candidateAccuracyMeters = loc.accuracy,
+      candidateSpeedKmh = speedKmh,
+      candidateTimeMs = nowMs,
+      anchorLat = prev?.latitude ?: 0.0,
+      anchorLng = prev?.longitude ?: 0.0,
+      anchorAccuracyMeters = prev?.accuracy ?: 0f,
+      anchorTimeMs = lastPersistMs,
+      currentPhase = if (_locationState.value.isMoving) MotionPhase.MOVING else MotionPhase.STATIONARY,
+      forceOnDemand = false
+    )
+    if (!decision.shouldPublish) {
       return
     }
-    val movedMeters = if (prev != null) {
-      distanceMeters(prev.latitude, prev.longitude, loc.latitude, loc.longitude)
-    } else {
-      Double.MAX_VALUE
-    }
+    val movedMeters = decision.movedMeters
     lastAcceptedLocation = loc
     latestHardwareFix = loc
     if (loc.accuracy in 0.1f..80f) {
       lastKnownHighAccuracyLocation = loc
     }
 
-    val nowMs = System.currentTimeMillis()
     val parentViewingNow = com.example.data.cloud.DirectP2pSocketEngine.isParentMapViewing()
-    if (parentViewingNow != lastTrackingHighAccuracy && nowMs - lastTrackingModeSwitchMs > 15_000L) {
+    if (parentViewingNow != lastTrackingHighAccuracy && nowMs - lastTrackingModeSwitchMs > 30_000L) {
       lastTrackingModeSwitchMs = nowMs
       startRealLocationUpdates()
     }
 
-    val needGeocode = lastGeocodeAddress.isBlank() || movedMeters > 45.0 || nowMs - lastGeocodeMs > 90_000L
-    val needPersist = movedMeters >= 15.0 || lastPersistMs == 0L || (nowMs - lastPersistMs) > 25_000L || parentViewingNow
+    val needGeocode = lastGeocodeAddress.isBlank() || movedMeters >= ADAPTIVE_MOVEMENT_THRESHOLD_METERS
 
     scope.launch(Dispatchers.IO) {
       val effectiveLat = loc.latitude
@@ -1262,42 +1510,43 @@ class LiveLocationTracker(
       } else {
         lastGeocodeAddress.ifBlank { _locationState.value.currentAddress }
       }
-      val speed = (loc.speed * 3.6f).coerceAtLeast(0f)
       val accuracy = if (loc.accuracy > 0f) loc.accuracy else 8f
       val batt = com.example.util.DeviceBatteryUtil.getAccurateBatteryPercentage(context)
       val zoneName = checkGeofenceTransition(effectiveLat, effectiveLng)
 
       val cutoff24h = nowMs - 24L * 3600L * 1000L
-      val newCrumb = LocationBreadcrumb(
-        latitude = effectiveLat,
-        longitude = effectiveLng,
-        timestamp = nowMs,
-        title = realAddress.substringBefore(","),
-        speedKmh = speed
-      )
-
-      val updatedBreadcrumbs = (_locationState.value.breadcrumbs + newCrumb)
-        .filter { it.timestamp >= cutoff24h }
-        .takeLast(200)
+      val updatedBreadcrumbs = if (decision.shouldRecordHistory) {
+        val newCrumb = LocationBreadcrumb(
+          latitude = effectiveLat,
+          longitude = effectiveLng,
+          timestamp = nowMs,
+          title = realAddress.substringBefore(","),
+          speedKmh = speedKmh
+        )
+        (_locationState.value.breadcrumbs + newCrumb)
+          .filter { it.timestamp >= cutoff24h }
+          .takeLast(200)
+      } else {
+        _locationState.value.breadcrumbs.filter { it.timestamp >= cutoff24h }
+      }
 
       _locationState.value = _locationState.value.copy(
         latitude = effectiveLat,
         longitude = effectiveLng,
         accuracyMeters = accuracy,
-        speedKmh = speed,
+        speedKmh = speedKmh,
         currentAddress = realAddress,
         isGpsActive = true,
         hasGpsFix = true,
         activeGeofenceName = zoneName,
         breadcrumbs = updatedBreadcrumbs,
         batteryLevel = batt,
-        isMoving = speed > 2.5f
+        isMoving = decision.nextPhase == MotionPhase.MOVING
       )
 
-      if (!needPersist) return@launch
       lastPersistMs = nowMs
 
-      // Directly sync real physical device GPS coordinates & save to Offline Store-and-Forward Room DB when this phone is CHILD
+      // Directly sync real physical device coordinates ONLY on initial fix or >= 50m real movement
       try {
         val db = com.example.data.local.KidsGuardDatabase.getDatabase(context)
         val dao = db.kidsGuardDao()
@@ -1312,15 +1561,16 @@ class LiveLocationTracker(
             else -> dao.getAllChildrenOnce().firstOrNull()?.id ?: 1L
           }
           dao.updateChildLocation(targetChildId, effectiveLat, effectiveLng, realAddress, nowMs)
-          if (movedMeters >= 15.0) {
+          if (decision.shouldRecordHistory) {
             com.example.data.cloud.OfflineStoreAndForwardManager.recordChildLocationOffline(
               context = context,
               childId = targetChildId,
               lat = effectiveLat,
               lng = effectiveLng,
               address = realAddress,
-              speedKmh = speed,
-              accuracyMeters = accuracy
+              speedKmh = speedKmh,
+              accuracyMeters = accuracy,
+              source = classifyLocationSource(loc.provider)
             )
           }
           com.example.data.cloud.CloudSyncManager(context).updateLocation(

@@ -510,9 +510,12 @@ fun ChildMovementHistory24hMapPanel(
           accent = CyanLight,
           modifier = Modifier.weight(1f)
         )
+        val timelineEntries = remember(filteredHistory) {
+          com.example.location.LiveLocationTracker.clusterMovementHistoryToTimeline(filteredHistory)
+        }
         MiniRouteMetricTile(
-          label = "Точек маршрута",
-          value = "${filteredHistory.size}",
+          label = "Мест / точек",
+          value = "${timelineEntries.size}",
           icon = Icons.Default.LocationOn,
           accent = EmeraldShieldLight,
           modifier = Modifier.weight(1f)
@@ -588,19 +591,40 @@ fun ChildMovementHistory24hMapPanel(
           )
         }
       } else {
-        val recentPoints = remember(filteredHistory) { filteredHistory.reversed().take(4) }
+        val recentEntries = remember(filteredHistory) {
+          com.example.location.LiveLocationTracker.clusterMovementHistoryToTimeline(filteredHistory).reversed().take(5)
+        }
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-          recentPoints.forEachIndexed { idx, pt ->
+          recentEntries.forEachIndexed { idx, entry ->
+            val pt = entry.representativeBreadcrumb
             val isLatest = idx == 0
+            val isStay = entry.kind == com.example.location.LiveLocationTracker.TimelineEntryKind.STAY
             val isSelected = selectedPoint?.timestamp == pt.timestamp
-            val timeStr = remember(pt.timestamp) {
-              SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(pt.timestamp))
+            val startHm = remember(entry.startTimestampMs) {
+              SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(entry.startTimestampMs))
             }
-            val relMin = ((System.currentTimeMillis() - pt.timestamp) / 60_000L).coerceAtLeast(0L)
-            val relStr = when {
-              relMin < 1L -> "только что"
-              relMin < 60L -> "$relMin мин назад"
-              else -> "${relMin / 60L} ч ${relMin % 60L} мин назад"
+            val endHm = remember(entry.endTimestampMs) {
+              SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(entry.endTimestampMs))
+            }
+            val nowMs = System.currentTimeMillis()
+            val effectiveDurationMin = if (isLatest && isStay) {
+              ((nowMs - entry.startTimestampMs).coerceAtLeast(0L) / 60_000L)
+            } else {
+              entry.durationMinutes
+            }
+            val durationLabel = when {
+              effectiveDurationMin < 1L -> "< 1 мин"
+              effectiveDurationMin < 60L -> "$effectiveDurationMin мин"
+              else -> {
+                val h = effectiveDurationMin / 60L
+                val m = effectiveDurationMin % 60L
+                if (m == 0L) "$h ч" else "$h ч $m мин"
+              }
+            }
+            val timeRangeLabel = when {
+              isStay && isLatest -> "с $startHm • сейчас"
+              isStay && startHm != endHm -> "$startHm – $endHm"
+              else -> startHm
             }
 
             Row(
@@ -643,7 +667,7 @@ fun ChildMovementHistory24hMapPanel(
                   contentAlignment = Alignment.Center
                 ) {
                   Icon(
-                    imageVector = if (pt.speedKmh > 1.5f) Icons.Default.DirectionsWalk else Icons.Default.LocationOn,
+                    imageVector = if (!isStay && entry.maxSpeedKmh > 1.5f) Icons.Default.DirectionsWalk else Icons.Default.LocationOn,
                     contentDescription = null,
                     tint = if (isSelected) AmberWarning else if (isLatest) CyanLight else Slate200,
                     modifier = Modifier.size(15.dp)
@@ -652,20 +676,20 @@ fun ChildMovementHistory24hMapPanel(
                 Column(modifier = Modifier.weight(1f)) {
                   Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
-                      text = timeStr,
+                      text = timeRangeLabel,
                       color = Color.White,
                       fontWeight = FontWeight.ExtraBold,
                       fontSize = 11.sp
                     )
                     Text(
-                      text = "• $relStr",
+                      text = if (isStay) "• Стоянка $durationLabel" else "• В пути",
                       color = if (isLatest) EmeraldShieldLight else Slate400,
                       fontSize = 10.sp,
                       fontWeight = FontWeight.SemiBold
                     )
                   }
                   Text(
-                    text = pt.title,
+                    text = entry.title,
                     color = Slate200,
                     fontSize = 11.sp,
                     maxLines = 1,
@@ -676,13 +700,13 @@ fun ChildMovementHistory24hMapPanel(
 
               Column(horizontalAlignment = Alignment.End) {
                 Text(
-                  text = if (pt.speedKmh >= 1f) "%.1f км/ч".format(pt.speedKmh) else "На месте",
-                  color = if (pt.speedKmh >= 1f) CyanLight else Slate400,
+                  text = if (!isStay && entry.maxSpeedKmh >= 1f) "%.1f км/ч".format(entry.maxSpeedKmh) else "Стоянка",
+                  color = if (!isStay && entry.maxSpeedKmh >= 1f) CyanLight else EmeraldShieldLight,
                   fontSize = 10.sp,
                   fontWeight = FontWeight.Bold
                 )
                 Text(
-                  text = "%.4f, %.4f".format(pt.latitude, pt.longitude),
+                  text = "%.4f, %.4f".format(entry.latitude, entry.longitude),
                   color = Slate400,
                   fontSize = 9.sp
                 )

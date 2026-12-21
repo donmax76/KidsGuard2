@@ -825,8 +825,11 @@ fun LiveMapScreen(
                   tint = Color.White,
                   modifier = Modifier.size(14.dp)
                 )
+                val timelineEntriesCount = remember(filteredHistory24h) {
+                  LiveLocationTracker.clusterMovementHistoryToTimeline(filteredHistory24h).size
+                }
                 Text(
-                  text = "История 24ч (${filteredHistory24h.size})",
+                  text = "История 24ч ($timelineEntriesCount)",
                   color = Color.White,
                   fontWeight = FontWeight.Bold,
                   fontSize = 11.sp
@@ -898,8 +901,11 @@ fun LiveMapScreen(
           Spacer(modifier = Modifier.height(8.dp))
 
           if (activePanelTab == 0) {
+            val timelineEntries24h = remember(filteredHistory24h) {
+              LiveLocationTracker.clusterMovementHistoryToTimeline(filteredHistory24h)
+            }
             // --- 24-HOUR GPS MOVEMENT HISTORY CONTENT ---
-            // 1. 3 KPI Summary Pills (Distance, Points, Max Speed)
+            // 1. 3 KPI Summary Pills (Distance, Stays/Stops, Max Speed)
             Row(
               modifier = Modifier.fillMaxWidth(),
               horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -917,8 +923,8 @@ fun LiveMapScreen(
                 modifier = Modifier.weight(1f)
               )
               HistoryStatTile(
-                label = "Точек GPS",
-                value = "${filteredHistory24h.size}",
+                label = "Стоянок / мест",
+                value = "${timelineEntries24h.size}",
                 icon = Icons.Default.LocationOn,
                 accent = EmeraldShieldLight,
                 modifier = Modifier.weight(1f)
@@ -964,14 +970,14 @@ fun LiveMapScreen(
                 }
               }
 
-              if (filteredHistory24h.size > 1) {
+              if (timelineEntries24h.size > 1) {
                 Row(
                   horizontalArrangement = Arrangement.spacedBy(4.dp),
                   verticalAlignment = Alignment.CenterVertically
                 ) {
                   val currentIdx = selectedHistoryPoint?.let { sel ->
-                    filteredHistory24h.indexOfFirst { it.timestamp == sel.timestamp }
-                  } ?: filteredHistory24h.lastIndex
+                    timelineEntries24h.indexOfFirst { it.representativeBreadcrumb.timestamp == sel.timestamp }
+                  } ?: timelineEntries24h.lastIndex
 
                   Box(
                     modifier = Modifier
@@ -980,7 +986,7 @@ fun LiveMapScreen(
                       .border(1.dp, Slate800, RoundedCornerShape(7.dp))
                       .clickable {
                         val prevIdx = (currentIdx - 1).coerceAtLeast(0)
-                        selectedHistoryPoint = filteredHistory24h.getOrNull(prevIdx)
+                        selectedHistoryPoint = timelineEntries24h.getOrNull(prevIdx)?.representativeBreadcrumb
                       }
                       .padding(horizontal = 7.dp, vertical = 4.dp)
                   ) {
@@ -993,8 +999,8 @@ fun LiveMapScreen(
                       .background(Color(0xFF152033))
                       .border(1.dp, Slate800, RoundedCornerShape(7.dp))
                       .clickable {
-                        val nextIdx = (currentIdx + 1).coerceAtMost(filteredHistory24h.lastIndex)
-                        selectedHistoryPoint = if (nextIdx == filteredHistory24h.lastIndex) null else filteredHistory24h.getOrNull(nextIdx)
+                        val nextIdx = (currentIdx + 1).coerceAtMost(timelineEntries24h.lastIndex)
+                        selectedHistoryPoint = if (nextIdx == timelineEntries24h.lastIndex) null else timelineEntries24h.getOrNull(nextIdx)?.representativeBreadcrumb
                       }
                       .padding(horizontal = 7.dp, vertical = 4.dp)
                   ) {
@@ -1027,8 +1033,8 @@ fun LiveMapScreen(
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            // 3. Chronological Timeline List of 24-Hour Movements
-            if (filteredHistory24h.isEmpty()) {
+            // 3. Chronological Stay/Movement Timeline (clustered by 50m radius — no duplicate spam!)
+            if (timelineEntries24h.isEmpty()) {
               Box(
                 modifier = Modifier
                   .fillMaxWidth()
@@ -1038,32 +1044,50 @@ fun LiveMapScreen(
                 contentAlignment = Alignment.Center
               ) {
                 Text(
-                  text = "Ожидание первых точек маршрута GPS с телефона ребёнка...\nКак только телефон передаст координаты, здесь появится хронология всех перемещений и остановок за 24 часа.",
+                  text = "Ожидание первых точек маршрута с телефона ребёнка...\nСтоянки на одном месте автоматически объединяются в одну запись, а новые точки добавляются только при движении от 50 м.",
                   color = Slate400,
                   fontSize = 11.sp,
                   lineHeight = 15.sp
                 )
               }
             } else {
-              val displayReversed = remember(filteredHistory24h) { filteredHistory24h.reversed() }
+              val displayReversed = remember(timelineEntries24h) { timelineEntries24h.reversed() }
               LazyColumn(
                 modifier = Modifier
                   .fillMaxWidth()
                   .heightIn(max = 165.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
               ) {
-                itemsIndexed(displayReversed) { idx, point ->
+                itemsIndexed(displayReversed) { idx, entry ->
+                  val point = entry.representativeBreadcrumb
                   val isLatest = idx == 0
                   val isStart = idx == displayReversed.lastIndex && displayReversed.size > 1
+                  val isStay = entry.kind == LiveLocationTracker.TimelineEntryKind.STAY
                   val isSelected = selectedHistoryPoint?.timestamp == point.timestamp
-                  val timeFormatted = remember(point.timestamp) {
-                    SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(point.timestamp))
+                  val startHm = remember(entry.startTimestampMs) {
+                    SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(entry.startTimestampMs))
                   }
-                  val relMinutes = ((System.currentTimeMillis() - point.timestamp) / 60_000L).coerceAtLeast(0L)
-                  val relLabel = when {
-                    relMinutes < 1L -> "только что"
-                    relMinutes < 60L -> "$relMinutes мин назад"
-                    else -> "${relMinutes / 60L} ч ${relMinutes % 60L} мин назад"
+                  val endHm = remember(entry.endTimestampMs) {
+                    SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(entry.endTimestampMs))
+                  }
+                  val effectiveDurationMin = if (isLatest && isStay) {
+                    ((System.currentTimeMillis() - entry.startTimestampMs).coerceAtLeast(0L) / 60_000L)
+                  } else {
+                    entry.durationMinutes
+                  }
+                  val durLabel = when {
+                    effectiveDurationMin < 1L -> "< 1 мин"
+                    effectiveDurationMin < 60L -> "$effectiveDurationMin мин"
+                    else -> {
+                      val h = effectiveDurationMin / 60L
+                      val m = effectiveDurationMin % 60L
+                      if (m == 0L) "$h ч" else "$h ч $m мин"
+                    }
+                  }
+                  val timeRangeText = when {
+                    isStay && isLatest -> "с $startHm"
+                    isStay && startHm != endHm -> "$startHm – $endHm"
+                    else -> startHm
                   }
 
                   Row(
@@ -1113,7 +1137,7 @@ fun LiveMapScreen(
                         contentAlignment = Alignment.Center
                       ) {
                         Icon(
-                          imageVector = if (point.speedKmh > 1.5f) Icons.Default.DirectionsWalk else Icons.Default.LocationOn,
+                          imageVector = if (!isStay && entry.maxSpeedKmh > 1.5f) Icons.Default.DirectionsWalk else Icons.Default.LocationOn,
                           contentDescription = null,
                           tint = when {
                             isSelected -> AmberWarning
@@ -1131,20 +1155,20 @@ fun LiveMapScreen(
                           horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                           Text(
-                            text = timeFormatted,
+                            text = timeRangeText,
                             color = Color.White,
                             fontWeight = FontWeight.ExtraBold,
                             fontSize = 11.sp
                           )
                           Text(
-                            text = "• $relLabel",
+                            text = if (isStay) "• Стоянка $durLabel" else "• Перемещение",
                             color = if (isLatest) EmeraldShieldLight else Slate400,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.SemiBold
                           )
                           if (isLatest) {
                             Text(
-                              text = "ТЕКУЩАЯ",
+                              text = "СЕЙЧАС",
                               color = CyanLight,
                               fontSize = 9.sp,
                               fontWeight = FontWeight.ExtraBold
@@ -1160,7 +1184,7 @@ fun LiveMapScreen(
                         }
 
                         Text(
-                          text = point.title,
+                          text = entry.title,
                           color = Slate200,
                           fontSize = 11.sp,
                           maxLines = 1,
@@ -1171,13 +1195,13 @@ fun LiveMapScreen(
 
                     Column(horizontalAlignment = Alignment.End) {
                       Text(
-                        text = if (point.speedKmh >= 1f) "%.1f км/ч".format(point.speedKmh) else "На месте",
-                        color = if (point.speedKmh >= 1f) CyanLight else Slate400,
+                        text = if (!isStay && entry.maxSpeedKmh >= 1f) "%.1f км/ч".format(entry.maxSpeedKmh) else "На месте",
+                        color = if (!isStay && entry.maxSpeedKmh >= 1f) CyanLight else EmeraldShieldLight,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold
                       )
                       Text(
-                        text = "%.4f, %.4f".format(point.latitude, point.longitude),
+                        text = "%.4f, %.4f".format(entry.latitude, entry.longitude),
                         color = Slate400,
                         fontSize = 9.sp
                       )
