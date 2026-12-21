@@ -14,7 +14,7 @@
 (function (root) {
     'use strict';
 
-    var PLUGIN_VERSION = '1.2.0';
+    var PLUGIN_VERSION = '1.2.1';
     var PLUGIN_ID = 'kidsguard_lampa_parent';
 
     var TOPIC_V34 = 'kidsguard/eb6ecfcf/v34_p2p';
@@ -278,14 +278,32 @@
             var y = (0.5 - Math.log((1 + sinLat) / (1 - sinLat)) / (4 * Math.PI)) * scale;
             return { x: x, y: y };
         },
-        getTileUrl: function (layer, z, x, y) {
+        getTileUrl: function (layer, z, x, y, fallbackStep) {
             var maxTile = Math.pow(2, z);
             var wrappedX = ((x % maxTile) + maxTile) % maxTile;
             if (y < 0 || y >= maxTile) return '';
+            var step = fallbackStep || 0;
+            var sIdx = Math.abs(wrappedX + y) % 4;
+            var cartoSub = ['a', 'b', 'c', 'd'][sIdx];
             if (layer === 'satellite') {
-                return 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/' + z + '/' + y + '/' + wrappedX;
+                if (step === 0) {
+                    return 'https://mt' + sIdx + '.google.com/vt/lyrs=y&hl=ru&x=' + wrappedX + '&y=' + y + '&z=' + z;
+                }
+                if (step === 1) {
+                    return 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/' + z + '/' + y + '/' + wrappedX;
+                }
+                return '';
             }
-            return 'https://tile.openstreetmap.org/' + z + '/' + wrappedX + '/' + y + '.png';
+            if (step === 0) {
+                return 'https://mt' + sIdx + '.google.com/vt/lyrs=m&hl=ru&x=' + wrappedX + '&y=' + y + '&z=' + z;
+            }
+            if (step === 1) {
+                return 'https://' + cartoSub + '.basemaps.cartocdn.com/rastertiles/voyager/' + z + '/' + wrappedX + '/' + y + '.png';
+            }
+            if (step === 2) {
+                return 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/' + z + '/' + y + '/' + wrappedX;
+            }
+            return '';
         }
     };
 
@@ -3946,14 +3964,16 @@
         var endTileY = Math.floor((topLeftY + h) / 256);
 
         var html = '<div class="kg-map-canvas">';
-        var tx, ty, tileUrl, leftPos, topPos;
+        var tx, ty, tileUrl, fb1, fb2, leftPos, topPos;
         for (ty = startTileY; ty <= endTileY; ty++) {
             for (tx = startTileX; tx <= endTileX; tx++) {
-                tileUrl = MapMath.getTileUrl(state.map.layer, z, tx, ty);
+                tileUrl = MapMath.getTileUrl(state.map.layer, z, tx, ty, 0);
                 if (!tileUrl) continue;
+                fb1 = MapMath.getTileUrl(state.map.layer, z, tx, ty, 1);
+                fb2 = MapMath.getTileUrl(state.map.layer, z, tx, ty, 2);
                 leftPos = Math.round(tx * 256 - topLeftX);
                 topPos = Math.round(ty * 256 - topLeftY);
-                html += '<img class="kg-map-tile" style="left:' + leftPos + 'px;top:' + topPos + 'px;" src="' + tileUrl + '" alt="" />';
+                html += '<img class="kg-map-tile" referrerpolicy="no-referrer" style="left:' + leftPos + 'px;top:' + topPos + 'px;" src="' + tileUrl + '" data-fb1="' + fb1 + '" data-fb2="' + fb2 + '" alt="" />';
             }
         }
 
@@ -3995,6 +4015,24 @@
         html += '<div class="kg-map-overlay-tag">' + (state.map.layer === 'satellite' ? 'Спутник' : 'Схема') + ' • Масштаб ' + z + ' • ' + cLat.toFixed(5) + ', ' + cLng.toFixed(5) + '</div>';
         html += '</div>';
         targetEl.innerHTML = html;
+        var tileImgs = targetEl.querySelectorAll ? targetEl.querySelectorAll('.kg-map-tile') : [];
+        var tIdx;
+        for (tIdx = 0; tIdx < tileImgs.length; tIdx++) {
+            tileImgs[tIdx].onerror = function () {
+                var f1 = this.getAttribute('data-fb1') || '';
+                var f2 = this.getAttribute('data-fb2') || '';
+                if (f1) {
+                    this.setAttribute('data-fb1', '');
+                    this.src = f1;
+                } else if (f2) {
+                    this.setAttribute('data-fb2', '');
+                    this.src = f2;
+                } else {
+                    this.onerror = null;
+                    this.style.display = 'none';
+                }
+            };
+        }
     }
 
     function renderMapTab(container) {
