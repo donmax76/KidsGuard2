@@ -55,6 +55,52 @@ class LiveLocationTracker(
   private val context: Context,
   private val onGeofenceEvent: (type: String, zoneName: String) -> Unit = { _, _ -> }
 ) {
+  enum class MotionPhase {
+    STATIONARY,
+    MOVING
+  }
+
+  enum class TimelineEntryKind {
+    STAY,
+    MOVE
+  }
+
+  data class MovementTimelineEntry(
+    val kind: TimelineEntryKind,
+    val latitude: Double,
+    val longitude: Double,
+    val startTimestampMs: Long,
+    val endTimestampMs: Long,
+    val title: String,
+    val maxSpeedKmh: Float,
+    val pointCount: Int,
+    val representativeBreadcrumb: LocationBreadcrumb
+  ) {
+    val durationMinutes: Long
+      get() = ((endTimestampMs - startTimestampMs).coerceAtLeast(0L) / 60_000L)
+
+    fun formatDurationRu(): String {
+      val mins = durationMinutes
+      return when {
+        mins < 1L -> "< 1 мин"
+        mins < 60L -> "$mins мин"
+        else -> {
+          val h = mins / 60L
+          val m = mins % 60L
+          if (m == 0L) "$h ч" else "$h ч $m мин"
+        }
+      }
+    }
+  }
+
+  data class AdaptiveLocationDecision(
+    val shouldPublish: Boolean,
+    val shouldRecordHistory: Boolean,
+    val nextPhase: MotionPhase,
+    val movedMeters: Double,
+    val reason: String
+  )
+
   companion object {
     const val DEFAULT_BAKU_LAT = 0.0
     const val DEFAULT_BAKU_LNG = 0.0
@@ -788,52 +834,6 @@ class LiveLocationTracker(
     const val ADAPTIVE_MOVEMENT_THRESHOLD_METERS = 50.0
     const val STAY_CLUSTER_RADIUS_METERS = 50.0
     const val STATIONARY_SPEED_KMH_THRESHOLD = 2.5f
-
-    enum class MotionPhase {
-      STATIONARY,
-      MOVING
-    }
-
-    enum class TimelineEntryKind {
-      STAY,
-      MOVE
-    }
-
-    data class MovementTimelineEntry(
-      val kind: TimelineEntryKind,
-      val latitude: Double,
-      val longitude: Double,
-      val startTimestampMs: Long,
-      val endTimestampMs: Long,
-      val title: String,
-      val maxSpeedKmh: Float,
-      val pointCount: Int,
-      val representativeBreadcrumb: LocationBreadcrumb
-    ) {
-      val durationMinutes: Long
-        get() = ((endTimestampMs - startTimestampMs).coerceAtLeast(0L) / 60_000L)
-
-      fun formatDurationRu(): String {
-        val mins = durationMinutes
-        return when {
-          mins < 1L -> "< 1 мин"
-          mins < 60L -> "$mins мин"
-          else -> {
-            val h = mins / 60L
-            val m = mins % 60L
-            if (m == 0L) "$h ч" else "$h ч $m мин"
-          }
-        }
-      }
-    }
-
-    data class AdaptiveLocationDecision(
-      val shouldPublish: Boolean,
-      val shouldRecordHistory: Boolean,
-      val nextPhase: MotionPhase,
-      val movedMeters: Double,
-      val reason: String
-    )
 
     /**
      * Pro 27: Умный событийный фильтр движения (аналог Life360 / Find My Kids, порог 50 м).

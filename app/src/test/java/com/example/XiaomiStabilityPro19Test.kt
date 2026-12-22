@@ -1470,10 +1470,11 @@ class XiaomiStabilityPro19Test {
     assertFalse(com.example.util.ApkUpdateInstaller.isAuthorizedOtaCallback(42, "wrong_tok"))
     assertFalse(com.example.util.ApkUpdateInstaller.isAuthorizedOtaCallback(99, "tok_abc123"))
 
-    // 6. Emulator synthetic US location filter blocks Googleplex only, allowing real Western Hemisphere cities
+    // 6. Emulator synthetic US location filter blocks Googleplex & legacy demo seed, allowing real global cities
     assertTrue(com.example.location.LiveLocationTracker.isEmulatorSyntheticUsLocation(37.4219983, -122.084))
+    assertTrue(com.example.location.LiveLocationTracker.isEmulatorSyntheticUsLocation(40.4093, 49.8671))   // legacy demo seed
     assertFalse(com.example.location.LiveLocationTracker.isEmulatorSyntheticUsLocation(40.7128, -74.0060)) // New York
     assertFalse(com.example.location.LiveLocationTracker.isEmulatorSyntheticUsLocation(51.5074, -0.1278))  // London
-    assertFalse(com.example.location.LiveLocationTracker.isEmulatorSyntheticUsLocation(40.4093, 49.8671))  // Baku
+    assertFalse(com.example.location.LiveLocationTracker.isEmulatorSyntheticUsLocation(40.3777, 49.8920))  // Baku real coords
   }
 }
