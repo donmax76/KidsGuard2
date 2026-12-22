@@ -884,11 +884,11 @@ class NetworkAndPcFix3337Test {
   fun pro14DozePulseDualBrokerAndParentMosquittoIsolationGuards() {
     val now = 1_797_400_000_000L
 
-    // 1. MQTT KeepAlive = 240с (брокер ждёт 360с), TCP read timeout = 280с, Doze-пульс = 90с (4x запас!)
+    // 1. MQTT KeepAlive = 240с (брокер ждёт 360с), TCP read timeout = 280с, Xiaomi Doze-пульс = 540с / 180с
     assertEquals(240, DirectP2pSocketEngine.MQTT_KEEPALIVE_SECONDS)
     assertEquals(280_000, DirectP2pSocketEngine.TCP_READ_TIMEOUT_MS)
-    assertEquals(90_000L, com.example.receiver.KidsGuardWatchdogReceiver.INTERVAL_SCREEN_OFF_MS)
-    assertEquals(90_000L, com.example.receiver.KidsGuardWatchdogReceiver.INTERVAL_SCREEN_ON_MS)
+    assertEquals(540_000L, com.example.receiver.KidsGuardWatchdogReceiver.INTERVAL_SCREEN_OFF_MS)
+    assertEquals(180_000L, com.example.receiver.KidsGuardWatchdogReceiver.INTERVAL_SCREEN_ON_MS)
 
     // 2. По-семейная аренда на ребёнке: EMQX + HiveMQ разрешены одновременно (макс. 2 канала), Mosquitto запрещён,
     // а внутри одного семейства второй дублирующий сокет не допускается.

@@ -253,15 +253,17 @@ class SecurityAndAuditPro91Test {
       DirectP2pSocketEngine.shouldRunChildLanBeacon(
         isChildRole = true,
         isScreenOff = false,
-        wanConnected = true
+        wanConnected = true,
+        lanConnected = true
       )
     )
-    // Только если экран включён и WAN недоступен (чистый оффлайн-LAN)
+    // Когда экран включён и прямой LAN ещё не поднят — маяк работает (даже при активном WAN)
     assertTrue(
       DirectP2pSocketEngine.shouldRunChildLanBeacon(
         isChildRole = true,
         isScreenOff = false,
-        wanConnected = false
+        wanConnected = false,
+        lanConnected = false
       )
     )
 

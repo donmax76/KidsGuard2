@@ -163,6 +163,10 @@ class FullLifecycleParentalControlTest {
       put("lastLocationAddress", child3.lastLocationAddress)
     }
 
+    com.example.data.cloud.DirectP2pSocketEngine.currentRole = "PARENT"
+    com.example.data.cloud.RealtimeCloudRelay.authorizeChildId(1L)
+    com.example.data.cloud.RealtimeCloudRelay.authorizeChildId(2L)
+    com.example.data.cloud.RealtimeCloudRelay.authorizeChildId(3L)
     com.example.data.cloud.RealtimeCloudRelay.ingestImmediateStateJson(json1)
     com.example.data.cloud.RealtimeCloudRelay.ingestImmediateStateJson(json2)
     com.example.data.cloud.RealtimeCloudRelay.ingestImmediateStateJson(json3)
@@ -209,10 +213,13 @@ class FullLifecycleParentalControlTest {
 
   @Test
   fun test5_remoteSilentUpdateVersionIsolationAndCompletionLifecycle() {
-    // 1. Child 1 connects running an older version "3.2.0 Pro"
+    com.example.data.cloud.DirectP2pSocketEngine.currentRole = "PARENT"
+    com.example.data.cloud.RealtimeCloudRelay.authorizeChildId(11L)
+    // 1. Child 11 connects running an older version "3.2.0 Pro"
     val childOldVersionPacket = org.json.JSONObject().apply {
       put("type", "CHILD_STATE")
-      put("id", 1L)
+      put("id", 11L)
+      put("pairingCode", "777-888")
       put("name", "Алиса")
       put("deviceModel", "Samsung Galaxy A54")
       put("isChildDevice", true)
@@ -222,7 +229,7 @@ class FullLifecycleParentalControlTest {
     }
     com.example.data.cloud.RealtimeCloudRelay.ingestImmediateStateJson(childOldVersionPacket)
 
-    val beforeUpdate = com.example.data.cloud.RealtimeCloudRelay.getCachedChild(1L)!!
+    val beforeUpdate = com.example.data.cloud.RealtimeCloudRelay.getCachedChild(11L)!!
     assertEquals("3.2.0 Pro", beforeUpdate.appVersion)
     assertFalse(beforeUpdate.updatePending)
 
@@ -230,21 +237,23 @@ class FullLifecycleParentalControlTest {
     // Even if Parent packet accidentally carries Parent's BuildConfig.VERSION_NAME, it MUST NOT overwrite Child's appVersion!
     val parentTriggerUpdatePatch = org.json.JSONObject().apply {
       put("type", "CHILD_PATCH")
-      put("id", 1L)
+      put("id", 11L)
+      put("pairingCode", "777-888")
       put("isChildDevice", false)
       put("updatePending", true)
       put("appVersion", com.example.BuildConfig.VERSION_NAME)
     }
     com.example.data.cloud.RealtimeCloudRelay.ingestImmediateStateJson(parentTriggerUpdatePatch)
 
-    val duringUpdate = com.example.data.cloud.RealtimeCloudRelay.getCachedChild(1L)!!
+    val duringUpdate = com.example.data.cloud.RealtimeCloudRelay.getCachedChild(11L)!!
     assertEquals("Parent patch must NOT prematurely overwrite Child's old version", "3.2.0 Pro", duringUpdate.appVersion)
     assertTrue("updatePending must be true while Child is downloading/installing APK", duringUpdate.updatePending)
 
     // 3. Child finishes background installation, restarts services on MY_PACKAGE_REPLACED, and reports its new version
     val childCompletedUpdatePatch = org.json.JSONObject().apply {
       put("type", "CHILD_PATCH")
-      put("id", 1L)
+      put("id", 11L)
+      put("pairingCode", "777-888")
       put("isChildDevice", true)
       put("batteryLevel", 76)
       put("appVersion", com.example.BuildConfig.VERSION_NAME)
@@ -252,7 +261,7 @@ class FullLifecycleParentalControlTest {
     }
     com.example.data.cloud.RealtimeCloudRelay.ingestImmediateStateJson(childCompletedUpdatePatch)
 
-    val afterUpdate = com.example.data.cloud.RealtimeCloudRelay.getCachedChild(1L)!!
+    val afterUpdate = com.example.data.cloud.RealtimeCloudRelay.getCachedChild(11L)!!
     assertEquals(com.example.BuildConfig.VERSION_NAME, afterUpdate.appVersion)
     assertFalse("updatePending must be cleared after Child reports new version", afterUpdate.updatePending)
     assertEquals(76, afterUpdate.batteryLevel)
@@ -260,12 +269,14 @@ class FullLifecycleParentalControlTest {
 
   @Test
   fun test6_pcBlockerIntegrationLifecycleAndTelemetry() {
+    com.example.data.cloud.DirectP2pSocketEngine.currentRole = "PARENT"
     val pcPacket = org.json.JSONObject().apply {
       put("type", "PC_STATE")
       put("pc_name", "DESKTOP-KIDSPC")
       put("local_ip", "192.168.1.45")
       put("port", 8765)
       put("pairing_code", "101-701")
+      put("ts", System.currentTimeMillis())
       put("computer_today_sec", 2700)
       put("computer_total_sec", 18000)
       put(

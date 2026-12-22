@@ -53,7 +53,7 @@ class SecurityAndAuditPro92Test {
       DirectP2pSocketEngine.shouldAllowChildWanConnect(
         isChildRole = true,
         brokerPriority = 3,
-        activeChildWanCount = 1,
+        activeChildWanCount = DirectP2pSocketEngine.MAX_CHILD_WAN_BROKER_FAMILIES,
         currentLeaseOwner = null,
         myLeaseId = "wss_1_EMQX:8084",
         vpsEnabledAndConnected = false

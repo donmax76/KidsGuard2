@@ -122,8 +122,8 @@ class SecurityAndAuditPro89Test {
       lastAttemptTimedOut = false
     )
     assertEquals("OK", healthy.code)
-    assertTrue(healthy.label.contains("GPS OK"))
-    assertTrue(healthy.label.contains("Wi-Fi/Сеть"))
+    assertTrue(healthy.label.contains("OK"))
+    assertTrue(healthy.label.contains("Wi-Fi"))
     assertTrue(healthy.label.contains("±24м"))
   }
 

@@ -150,11 +150,12 @@ class LiveLocationTracker(
       .build()
 
     fun isEmulator(): Boolean {
-      val fp = Build.FINGERPRINT.lowercase()
-      val model = Build.MODEL.lowercase()
-      val hw = Build.HARDWARE.lowercase()
-      val prod = Build.PRODUCT.lowercase()
-      val brand = Build.BRAND.lowercase()
+      val fp = (Build.FINGERPRINT ?: "").lowercase()
+      val model = (Build.MODEL ?: "").lowercase()
+      val hw = (Build.HARDWARE ?: "").lowercase()
+      val prod = (Build.PRODUCT ?: "").lowercase()
+      val brand = (Build.BRAND ?: "").lowercase()
+      val device = (Build.DEVICE ?: "").lowercase()
       return fp.startsWith("generic") ||
         fp.contains("emulator") ||
         fp.contains("sdk_gphone") ||
@@ -167,7 +168,7 @@ class LiveLocationTracker(
         prod.contains("sdk_gphone") ||
         prod.contains("emulator") ||
         prod.contains("simulator") ||
-        (brand.startsWith("generic") && Build.DEVICE.lowercase().startsWith("generic"))
+        (brand.startsWith("generic") && device.startsWith("generic"))
     }
 
     fun isEmulatorSyntheticUsLocation(lat: Double, lng: Double): Boolean {
