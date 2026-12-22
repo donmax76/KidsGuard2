@@ -114,6 +114,25 @@ object ScreenShotManager {
 
   private val pendingCallbacks = CopyOnWriteArrayList<(CapturedScreenItem) -> Unit>()
 
+  @Volatile
+  private var projectionReaderThread: android.os.HandlerThread? = null
+
+  @Volatile
+  private var projectionReaderHandler: Handler? = null
+
+  private fun getOrStartProjectionReaderHandler(): Handler {
+    projectionReaderHandler?.let { return it }
+    return synchronized(this) {
+      projectionReaderHandler?.let { return@synchronized it }
+      val t = android.os.HandlerThread("kg-screen-reader").apply {
+        isDaemon = true
+        start()
+      }
+      projectionReaderThread = t
+      Handler(t.looper).also { projectionReaderHandler = it }
+    }
+  }
+
   private const val PREFS_LIVE_STREAM = "kidsguard_live_stream_prefs"
   private const val KEY_LIVE_STREAM_ENABLED = "live_stream_enabled"
 
@@ -325,7 +344,7 @@ object ScreenShotManager {
         } finally {
           try { img.close() } catch (_: Exception) {}
         }
-      }, mainHandler)
+      }, getOrStartProjectionReaderHandler())
 
       virtualDisplay = projection.createVirtualDisplay(
         "KidsGuardLiveScreen",
@@ -600,13 +619,9 @@ object ScreenShotManager {
 
               val capturedBmp = compactBmp
               if (capturedBmp != null) {
-                val prevBmp = lastHardwareBitmap
                 lastHardwareBitmap = capturedBmp
                 lastHardwareBitmapMs = finishedAt
                 lastCaptureDeliveredMs = finishedAt
-                if (prevBmp != null && prevBmp !== capturedBmp && !prevBmp.isRecycled) {
-                  try { prevBmp.recycle() } catch (_: Throwable) {}
-                }
                 screenshotExecutor.execute {
                   try {
                     val b64 = bitmapToBase64(capturedBmp)
@@ -712,8 +727,11 @@ object ScreenShotManager {
   }
 
   private fun deliverToPendingCallbacks(item: CapturedScreenItem) {
-    val callbacks = ArrayList(pendingCallbacks)
-    pendingCallbacks.clear()
+    val callbacks = synchronized(pendingCallbacks) {
+      val copy = ArrayList(pendingCallbacks)
+      pendingCallbacks.clear()
+      copy
+    }
     for (cb in callbacks) {
       try {
         cb(item)

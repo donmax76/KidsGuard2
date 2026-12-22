@@ -17,9 +17,12 @@ import com.example.data.cloud.CloudSyncManager
 import com.example.data.local.KidsGuardDatabase
 import com.example.util.DeviceTotalLockManager
 import com.example.util.UnifiedLockScreenViewBuilder
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
@@ -28,12 +31,17 @@ import kotlinx.coroutines.launch
 private const val TAG = "LockOverlayService"
 
 class LockOverlayService : Service() {
-  private val serviceScope = CoroutineScope(Dispatchers.Main + Job())
+  private val overlayExceptionHandler = CoroutineExceptionHandler { _, t ->
+    Log.e(TAG, "Recovered LockOverlayService coroutine error: ${t.message}", t)
+  }
+  private val serviceScope = CoroutineScope(Dispatchers.Main + SupervisorJob() + overlayExceptionHandler)
   private var windowManager: WindowManager? = null
   private var overlayView: View? = null
   private var activeChildId: Long = 0L
-  private var currentOverlayIsTotalLock: Boolean = true
+  private var currentOverlayIsTotalLock: Boolean = false
   private var currentBlockedPkg: String? = null
+  private var keepScreenOnClearHandler: android.os.Handler? = null
+  private var keepScreenOnClearRunnable: Runnable? = null
 
   override fun onBind(intent: Intent?): IBinder? = null
 
@@ -318,7 +326,9 @@ class LockOverlayService : Service() {
       windowManager?.addView(overlayView, params)
       isShowingTotalLockOverlay = isTotalLock
       isShowingA11yTamperShield = isA11yShield
-      android.os.Handler(mainLooper).postDelayed({
+      keepScreenOnClearRunnable?.let { keepScreenOnClearHandler?.removeCallbacks(it) }
+      val clearHandler = android.os.Handler(mainLooper)
+      val clearRunnable = Runnable {
         try {
           val p = overlayView?.layoutParams as? WindowManager.LayoutParams
           if (p != null) {
@@ -326,7 +336,10 @@ class LockOverlayService : Service() {
             windowManager?.updateViewLayout(overlayView, p)
           }
         } catch (_: Exception) {}
-      }, 45_000L)
+      }
+      keepScreenOnClearHandler = clearHandler
+      keepScreenOnClearRunnable = clearRunnable
+      clearHandler.postDelayed(clearRunnable, 45_000L)
       Log.d(TAG, "Unified full-screen overlay displayed (totalLock=$isTotalLock, a11yShield=$isA11yShield, pkg=$blockedPkg)")
     } catch (e: Exception) {
       Log.e(TAG, "showOverlay failed: ${e.message}")
@@ -336,7 +349,10 @@ class LockOverlayService : Service() {
   private fun hideLockOverlay() {
     isShowingTotalLockOverlay = false
     isShowingA11yTamperShield = false
+    currentOverlayIsTotalLock = false
     currentBlockedPkg = null
+    keepScreenOnClearRunnable?.let { keepScreenOnClearHandler?.removeCallbacks(it) }
+    keepScreenOnClearRunnable = null
     overlayView?.let {
       try {
         windowManager?.removeView(it)
@@ -350,6 +366,9 @@ class LockOverlayService : Service() {
 
   override fun onDestroy() {
     hideLockOverlay()
+    try {
+      serviceScope.cancel()
+    } catch (_: Exception) {}
     super.onDestroy()
   }
 

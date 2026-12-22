@@ -49,9 +49,19 @@ function startFallbackStaticServer() {
     '.zip': 'application/zip',
   };
 
+  const publicDir = path.resolve(__dirname, 'public');
+  const bindHost = process.env.HOST || '127.0.0.1';
+
   fallbackServer = http.createServer((req, res) => {
     const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${APP_PORT}`);
-    let pathname = decodeURIComponent(reqUrl.pathname);
+    let pathname;
+    try {
+      pathname = decodeURIComponent(reqUrl.pathname);
+    } catch (_) {
+      res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Bad Request');
+      return;
+    }
 
     if (pathname === '/api/live') {
       const body = JSON.stringify({
@@ -87,8 +97,11 @@ function startFallbackStaticServer() {
 
     if (pathname === '/') pathname = '/index.html';
 
-    const resolved = path.resolve(__dirname, '.' + pathname);
-    if (!resolved.startsWith(__dirname) || !fs.existsSync(resolved) || fs.statSync(resolved).isDirectory()) {
+    // Serve strictly from public/ so repository secrets (.git, debug.keystore, .env*) are never exposed
+    const safeRel = pathname.replace(/^\/+/, '');
+    const resolved = path.resolve(publicDir, safeRel);
+    const inPublic = resolved === publicDir || resolved.startsWith(publicDir + path.sep);
+    if (!inPublic || path.basename(resolved).startsWith('.') || !fs.existsSync(resolved) || fs.statSync(resolved).isDirectory()) {
       res.writeHead(404, {
         'Content-Type': 'text/plain; charset=utf-8',
         'Access-Control-Allow-Origin': '*',
@@ -116,15 +129,15 @@ function startFallbackStaticServer() {
       setTimeout(() => {
         if (!shuttingDown && fallbackServer && !fallbackServer.listening) {
           try {
-            fallbackServer.listen(APP_PORT, '0.0.0.0');
+            fallbackServer.listen(APP_PORT, bindHost);
           } catch (_) {}
         }
       }, 1000).unref();
     }
   });
 
-  fallbackServer.listen(APP_PORT, '0.0.0.0', () => {
-    console.log(`[server.mjs] Fallback static server listening at http://localhost:${APP_PORT}`);
+  fallbackServer.listen(APP_PORT, bindHost, () => {
+    console.log(`[server.mjs] Fallback static server listening at http://${bindHost}:${APP_PORT}`);
   });
 }
 

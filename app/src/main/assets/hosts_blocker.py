@@ -6007,7 +6007,7 @@ def p2p_vps_bridge_worker(st):
                                     "session_id": scr_auto.get("session_id")
                                 }, ensure_ascii=False)
                                 for r in roots:
-                                    _ws_send(sock, _mqtt_pub_pkt("%s/pc_screen/%s" % (r, code), scr_json_str, retain=True))
+                                    _ws_send(sock, _mqtt_pub_pkt("%s/pc_screen/%s" % (r, code), scr_json_str, retain=False))
 
                     # Мгновенная пересылка ответов ребёнка и событий очистки через VPS Relay (независимая очередь)
                     try:
@@ -6110,12 +6110,13 @@ def p2p_vps_bridge_worker(st):
                         cmd_id_in = str(cmd_json.get("cmd_id", ""))
                         auth_error = ""
                         cur_cfg = st.get("cfg") or load_config() or {}
+                        pwd_ok = (not cur_cfg.get("hash")) or bool(pwd_in and check_password(pwd_in, cur_cfg["salt"], cur_cfg["hash"]))
                         if action in ("/api/toggle", "/api/limit", "/api/reset", "/api/fulllock",
                                       "/api/full_lock", "/api/fulllock_schedule", "/api/add", "/api/delete",
-                                      "/api/close_tab", "/api/block_tab", "/api/kill_proc"):
+                                      "/api/close_tab", "/api/block_tab", "/api/kill_proc", "/api/self_update"):
                             if _is_duplicate_pc_cmd(cmd_id_in):
                                 continue
-                            if cur_cfg.get("hash") and not (pwd_in and check_password(pwd_in, cur_cfg["salt"], cur_cfg["hash"])):
+                            if not pwd_ok:
                                 auth_error = "ПК защищён паролем: укажите пароль панели в настройках ПК"
                             else:
                                 res = panel_mutate(action, data)
@@ -6124,48 +6125,77 @@ def p2p_vps_bridge_worker(st):
                             st["mtime"] = 0
                             st["sig"] = None
                         elif action == "/api/stream_start":
-                            stream_touch(
-                                duration=data.get("duration", 25.0),
-                                fps=data.get("fps"),
-                                w=data.get("w"),
-                                h=data.get("h"),
-                                quality=data.get("quality"),
-                                binary=data.get("binary")
-                            )
-                        if action == "/api/stream_stop":
-                            stream_stop()
-                        if action == "/api/screenshot_hd":
-                            request_hd_screenshot()
-                        if action == "/api/record_start":
-                            request_record("start", data.get("fps", 10), data.get("quality", 85))
-                        if action == "/api/record_stop":
-                            request_record("stop")
-                        if action in ("/api/chat/send", "/api/chat/config", "/api/chat/clear"):
-                            panel_mutate(action, data)
-                        if action == "/api/screen":
-                            scr_res = panel_screen(
-                                force=True,
-                                w=data.get("w") or 1280,
-                                h=data.get("h") or 720,
-                                quality=data.get("quality") or 82
-                            )
-                            if scr_res.get("ok"):
-                                scr_json_str = json.dumps({
-                                    "type": "PC_SCREEN",
-                                    "pairing_code": code,
-                                    "pc_id": pc_id(),
-                                    "screen_b64": scr_res["screen_b64"],
-                                    "fmt": scr_res.get("fmt", "image/png"),
-                                    "ts": scr_res.get("ts", int(time.time() * 1000)),
-                                    "screen_user": scr_res.get("screen_user", ""),
-                                    "session_id": scr_res.get("session_id")
-                                }, ensure_ascii=False)
-                                for r in roots:
-                                    try:
-                                        _ws_send(sock, _mqtt_pub_pkt("%s/pc_screen/%s" % (r, code), scr_json_str, retain=True))
-                                    except Exception:
-                                        pass
-                            last_screen_pub = time.time()
+                            if not pwd_ok:
+                                auth_error = "ПК защищён паролем: укажите пароль панели в настройках ПК"
+                            else:
+                                stream_touch(
+                                    duration=data.get("duration", 25.0),
+                                    fps=data.get("fps"),
+                                    w=data.get("w"),
+                                    h=data.get("h"),
+                                    quality=data.get("quality"),
+                                    binary=data.get("binary")
+                                )
+                        elif action == "/api/stream_stop":
+                            if not pwd_ok:
+                                auth_error = "ПК защищён паролем: укажите пароль панели в настройках ПК"
+                            else:
+                                stream_stop()
+                        elif action == "/api/screenshot_hd":
+                            if _is_duplicate_pc_cmd(cmd_id_in):
+                                continue
+                            if not pwd_ok:
+                                auth_error = "ПК защищён паролем: укажите пароль панели в настройках ПК"
+                            else:
+                                request_hd_screenshot()
+                        elif action == "/api/record_start":
+                            if _is_duplicate_pc_cmd(cmd_id_in):
+                                continue
+                            if not pwd_ok:
+                                auth_error = "ПК защищён паролем: укажите пароль панели в настройках ПК"
+                            else:
+                                request_record("start", data.get("fps", 10), data.get("quality", 85))
+                        elif action == "/api/record_stop":
+                            if _is_duplicate_pc_cmd(cmd_id_in):
+                                continue
+                            if not pwd_ok:
+                                auth_error = "ПК защищён паролем: укажите пароль панели в настройках ПК"
+                            else:
+                                request_record("stop")
+                        elif action in ("/api/chat/send", "/api/chat/config", "/api/chat/clear"):
+                            if _is_duplicate_pc_cmd(cmd_id_in):
+                                continue
+                            if not pwd_ok:
+                                auth_error = "ПК защищён паролем: укажите пароль панели в настройках ПК"
+                            else:
+                                panel_mutate(action, data)
+                        elif action == "/api/screen":
+                            if not pwd_ok:
+                                auth_error = "ПК защищён паролем: укажите пароль панели в настройках ПК"
+                            else:
+                                scr_res = panel_screen(
+                                    force=True,
+                                    w=data.get("w") or 1280,
+                                    h=data.get("h") or 720,
+                                    quality=data.get("quality") or 82
+                                )
+                                if scr_res.get("ok"):
+                                    scr_json_str = json.dumps({
+                                        "type": "PC_SCREEN",
+                                        "pairing_code": code,
+                                        "pc_id": pc_id(),
+                                        "screen_b64": scr_res["screen_b64"],
+                                        "fmt": scr_res.get("fmt", "image/png"),
+                                        "ts": scr_res.get("ts", int(time.time() * 1000)),
+                                        "screen_user": scr_res.get("screen_user", ""),
+                                        "session_id": scr_res.get("session_id")
+                                    }, ensure_ascii=False)
+                                    for r in roots:
+                                        try:
+                                            _ws_send(sock, _mqtt_pub_pkt("%s/pc_screen/%s" % (r, code), scr_json_str, retain=False))
+                                        except Exception:
+                                            pass
+                                last_screen_pub = time.time()
                         if action in ("/api/toggle", "/api/limit", "/api/reset", "/api/fulllock",
                                       "/api/full_lock", "/api/fulllock_schedule", "/api/add", "/api/delete",
                                       "/api/close_tab", "/api/block_tab", "/api/kill_proc", "/api/sync",
@@ -6180,7 +6210,7 @@ def p2p_vps_bridge_worker(st):
                             state_json_str = json.dumps(state_payload, ensure_ascii=False)
                             for r in roots:
                                 try:
-                                    _ws_send(sock, _mqtt_pub_pkt("%s/pc_state/%s" % (r, code), state_json_str, retain=True))
+                                    _ws_send(sock, _mqtt_pub_pkt("%s/pc_state/%s" % (r, code), state_json_str, retain=not is_sync))
                                 except Exception:
                                     pass
                             if is_sync:
@@ -6198,7 +6228,7 @@ def p2p_vps_bridge_worker(st):
                                     }, ensure_ascii=False)
                                     for r in roots:
                                         try:
-                                            _ws_send(sock, _mqtt_pub_pkt("%s/pc_screen/%s" % (r, code), scr_json_str, retain=True))
+                                            _ws_send(sock, _mqtt_pub_pkt("%s/pc_screen/%s" % (r, code), scr_json_str, retain=False))
                                         except Exception:
                                             pass
                                 last_screen_pub = time.time()
@@ -6290,7 +6320,7 @@ def p2p_bridge_worker(st, host, port):
                                 "session_id": scr_auto.get("session_id")
                             }, ensure_ascii=False)
                             for r in roots:
-                                sock.sendall(_mqtt_pub_pkt(f"{r}/pc_screen/{code}", scr_json_str, retain=True))
+                                sock.sendall(_mqtt_pub_pkt(f"{r}/pc_screen/{code}", scr_json_str, retain=False))
 
                 # Мгновенная пересылка ответов ребёнка и событий очистки через MQTT-брокер (независимая очередь)
                 try:
@@ -6359,16 +6389,13 @@ def p2p_bridge_worker(st, host, port):
                             pwd = str(cmd_json.get("password", ""))
                             cmd_id_in = str(cmd_json.get("cmd_id", ""))
                             auth_error = ""
+                            pwd_ok = (not cur_cfg.get("hash")) or bool(pwd and check_password(pwd, cur_cfg["salt"], cur_cfg["hash"]))
                             if action in ("/api/toggle", "/api/limit", "/api/reset", "/api/fulllock",
                                           "/api/full_lock", "/api/fulllock_schedule", "/api/add", "/api/delete",
                                           "/api/close_tab", "/api/block_tab", "/api/kill_proc", "/api/self_update"):
                                 if _is_duplicate_pc_cmd(cmd_id_in):
                                     continue
-                                # Если на ПК задан пароль панели — команда ОБЯЗАНА его содержать.
-                                # Раньше пустой пароль проходил проверку, и чужое приложение
-                                # с кодом по умолчанию 101-701 могло менять правила на этом ПК.
-                                if cur_cfg.get("hash") and not (
-                                        pwd and check_password(pwd, cur_cfg["salt"], cur_cfg["hash"])):
+                                if not pwd_ok:
                                     auth_error = "ПК защищён паролем: укажите пароль панели в настройках ПК"
                                 else:
                                     res = panel_mutate(action, data)
@@ -6377,50 +6404,75 @@ def p2p_bridge_worker(st, host, port):
                                 st["mtime"] = 0
                                 st["sig"] = None
                             elif action == "/api/stream_start":
-                                # Просмотр разрешаем по коду привязки (пароль нужен только
-                                # для ИЗМЕНЕНИЯ правил), иначе поток пропадал у пользователей,
-                                # которые не вводили пароль панели в приложении.
-                                st["stream_broker"] = (host, port)
-                                stream_touch(
-                                    duration=data.get("duration", 25.0),
-                                    fps=data.get("fps"),
-                                    w=data.get("w"),
-                                    h=data.get("h"),
-                                    quality=data.get("quality"),
-                                    binary=data.get("binary")
-                                )
-                            if action == "/api/stream_stop":
-                                stream_stop()
-                            if action == "/api/screenshot_hd":
-                                request_hd_screenshot()
-                            if action == "/api/record_start":
-                                request_record("start", data.get("fps", 10), data.get("quality", 85))
-                            if action == "/api/record_stop":
-                                request_record("stop")
-                            if action in ("/api/chat/send", "/api/chat/config", "/api/chat/clear"):
-                                panel_mutate(action, data)
-                            if action == "/api/screen":
-                                # Снимок — просмотр, не изменение правил: пароль панели не требуем.
-                                scr_res = panel_screen(
-                                    force=True,
-                                    w=data.get("w") or 1280,
-                                    h=data.get("h") or 720,
-                                    quality=data.get("quality") or 82
-                                )
-                                if scr_res.get("ok"):
-                                    scr_json_str = json.dumps({
-                                        "type": "PC_SCREEN",
-                                        "pairing_code": code,
-                                        "pc_id": pc_id(),
-                                        "screen_b64": scr_res["screen_b64"],
-                                        "fmt": scr_res.get("fmt", "image/png"),
-                                        "ts": scr_res.get("ts", int(time.time() * 1000)),
-                                        "screen_user": scr_res.get("screen_user", ""),
-                                        "session_id": scr_res.get("session_id")
-                                    }, ensure_ascii=False)
-                                    for r in roots:
-                                        sock.sendall(_mqtt_pub_pkt(f"{r}/pc_screen/{code}", scr_json_str, retain=True))
-                                last_screen_pub = time.time()
+                                if not pwd_ok:
+                                    auth_error = "ПК защищён паролем: укажите пароль панели в настройках ПК"
+                                else:
+                                    st["stream_broker"] = (host, port)
+                                    stream_touch(
+                                        duration=data.get("duration", 25.0),
+                                        fps=data.get("fps"),
+                                        w=data.get("w"),
+                                        h=data.get("h"),
+                                        quality=data.get("quality"),
+                                        binary=data.get("binary")
+                                    )
+                            elif action == "/api/stream_stop":
+                                if not pwd_ok:
+                                    auth_error = "ПК защищён паролем: укажите пароль панели в настройках ПК"
+                                else:
+                                    stream_stop()
+                            elif action == "/api/screenshot_hd":
+                                if _is_duplicate_pc_cmd(cmd_id_in):
+                                    continue
+                                if not pwd_ok:
+                                    auth_error = "ПК защищён паролем: укажите пароль панели в настройках ПК"
+                                else:
+                                    request_hd_screenshot()
+                            elif action == "/api/record_start":
+                                if _is_duplicate_pc_cmd(cmd_id_in):
+                                    continue
+                                if not pwd_ok:
+                                    auth_error = "ПК защищён паролем: укажите пароль панели в настройках ПК"
+                                else:
+                                    request_record("start", data.get("fps", 10), data.get("quality", 85))
+                            elif action == "/api/record_stop":
+                                if _is_duplicate_pc_cmd(cmd_id_in):
+                                    continue
+                                if not pwd_ok:
+                                    auth_error = "ПК защищён паролем: укажите пароль панели в настройках ПК"
+                                else:
+                                    request_record("stop")
+                            elif action in ("/api/chat/send", "/api/chat/config", "/api/chat/clear"):
+                                if _is_duplicate_pc_cmd(cmd_id_in):
+                                    continue
+                                if not pwd_ok:
+                                    auth_error = "ПК защищён паролем: укажите пароль панели в настройках ПК"
+                                else:
+                                    panel_mutate(action, data)
+                            elif action == "/api/screen":
+                                if not pwd_ok:
+                                    auth_error = "ПК защищён паролем: укажите пароль панели в настройках ПК"
+                                else:
+                                    scr_res = panel_screen(
+                                        force=True,
+                                        w=data.get("w") or 1280,
+                                        h=data.get("h") or 720,
+                                        quality=data.get("quality") or 82
+                                    )
+                                    if scr_res.get("ok"):
+                                        scr_json_str = json.dumps({
+                                            "type": "PC_SCREEN",
+                                            "pairing_code": code,
+                                            "pc_id": pc_id(),
+                                            "screen_b64": scr_res["screen_b64"],
+                                            "fmt": scr_res.get("fmt", "image/png"),
+                                            "ts": scr_res.get("ts", int(time.time() * 1000)),
+                                            "screen_user": scr_res.get("screen_user", ""),
+                                            "session_id": scr_res.get("session_id")
+                                        }, ensure_ascii=False)
+                                        for r in roots:
+                                            sock.sendall(_mqtt_pub_pkt(f"{r}/pc_screen/{code}", scr_json_str, retain=False))
+                                    last_screen_pub = time.time()
                             if action in ("/api/toggle", "/api/limit", "/api/reset", "/api/fulllock",
                                           "/api/full_lock", "/api/fulllock_schedule", "/api/add", "/api/delete",
                                           "/api/close_tab", "/api/block_tab", "/api/kill_proc", "/api/sync",
@@ -6434,7 +6486,7 @@ def p2p_bridge_worker(st, host, port):
                                     state_payload["auth_error"] = auth_error
                                 state_json_str = json.dumps(state_payload, ensure_ascii=False)
                                 for r in roots:
-                                    sock.sendall(_mqtt_pub_pkt(f"{r}/pc_state/{code}", state_json_str, retain=True))
+                                    sock.sendall(_mqtt_pub_pkt(f"{r}/pc_state/{code}", state_json_str, retain=not is_sync))
                                 if is_sync:
                                     scr_now = panel_screen(force=True)
                                     if scr_now.get("ok"):
@@ -6449,7 +6501,7 @@ def p2p_bridge_worker(st, host, port):
                                             "session_id": scr_now.get("session_id")
                                         }, ensure_ascii=False)
                                         for r in roots:
-                                            sock.sendall(_mqtt_pub_pkt(f"{r}/pc_screen/{code}", scr_json_str, retain=True))
+                                            sock.sendall(_mqtt_pub_pkt(f"{r}/pc_screen/{code}", scr_json_str, retain=False))
                                     last_screen_pub = time.time()
                                 last_pub = time.time()
                                 last_full_pub = time.time() if is_sync else last_full_pub
@@ -6806,9 +6858,32 @@ def _schedule_atomic_engine_swap_and_restart(new_binary_path, is_exe=True):
     return True
 
 
+def _is_trusted_self_update_url(url):
+    u = str(url or "").strip()
+    if not u:
+        return True
+    try:
+        parsed = urllib.parse.urlparse(u)
+        if parsed.scheme.lower() != "https":
+            return False
+        host = (parsed.hostname or "").lower()
+        path = parsed.path or ""
+        if host == "github.com":
+            return path.startswith("/donmax76/KidsGuard2/")
+        if host == "raw.githubusercontent.com":
+            return path.startswith("/donmax76/KidsGuard2/")
+        if host in ("objects.githubusercontent.com", "release-assets.githubusercontent.com"):
+            return True
+    except Exception:
+        return False
+    return False
+
+
 def _run_pc_self_update_worker(mode="auto", exe_url="", py_url=""):
     try:
         os.makedirs(BIN_DIR, exist_ok=True)
+        if not _is_trusted_self_update_url(exe_url) or not _is_trusted_self_update_url(py_url):
+            raise RuntimeError("Источник обновления отклонён политикой безопасности (разрешён только официальный GitHub KidsGuard2)")
         eff_exe_url = exe_url or DEFAULT_PC_EXE_UPDATE_URL
         eff_py_url = py_url or DEFAULT_PC_PY_UPDATE_URL
         is_frozen = getattr(sys, "frozen", False)
@@ -6861,7 +6936,7 @@ def _run_pc_self_update_worker(mode="auto", exe_url="", py_url=""):
             os.makedirs(build_dir, exist_ok=True)
             r = run_hidden([
                 py_bin, "-m", "PyInstaller",
-                "--onefile", "--noconsole", "--uac-admin",
+                "--onefile", "--noconsole",
                 "--name", "HostsBlockerEngine",
                 "--distpath", build_dir,
                 "--workpath", os.path.join(build_dir, "work"),
@@ -6910,6 +6985,8 @@ def _run_pc_self_update_worker(mode="auto", exe_url="", py_url=""):
 
 
 def start_pc_self_update(mode="auto", exe_url="", py_url=""):
+    if not _is_trusted_self_update_url(exe_url) or not _is_trusted_self_update_url(py_url):
+        return {"ok": False, "error": "Источник обновления отклонён: разрешён только официальный GitHub KidsGuard2"}
     with SELF_UPDATE_LOCK:
         if SELF_UPDATE_STATE.get("active"):
             return {"ok": True, "already_running": True, "self_update": dict(SELF_UPDATE_STATE)}

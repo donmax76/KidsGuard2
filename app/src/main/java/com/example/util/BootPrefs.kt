@@ -835,8 +835,10 @@ object BootPrefs {
       if (isDeviceLocked != null) {
         cachedDeviceLocked = isDeviceLocked
         cachedDeviceLockUpdatedAtMs = policyTimestampMs
+        cachedDeviceLockUpdatedByRole = "PARENT"
         editor.putBoolean(KEY_DEVICE_LOCKED, isDeviceLocked)
         editor.putLong(KEY_DEVICE_LOCK_UPDATED_AT, policyTimestampMs)
+        editor.putString(KEY_DEVICE_LOCK_UPDATED_BY, "PARENT")
         if (!lockReason.isNullOrBlank()) {
           editor.putString(KEY_DEVICE_LOCK_REASON, lockReason.trim())
         }
@@ -857,6 +859,7 @@ object BootPrefs {
         editor.putBoolean("shade_guard_enabled", shadeGuardEnabled)
       }
       if (dnsFilterEnabled != null) {
+        editor.putBoolean("dns_filter_explicit_v90", dnsFilterEnabled)
         editor.putBoolean("dns_filter_enabled", dnsFilterEnabled)
       }
       if (dailyScreenLimitMinutes != null && dailyScreenLimitMinutes >= 0) {

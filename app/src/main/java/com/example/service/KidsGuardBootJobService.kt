@@ -15,10 +15,15 @@ import com.example.util.BootPrefs
 import com.example.util.DeviceSecurityPermissionHelper
 import com.example.util.DeviceTotalLockManager
 import com.example.util.SosEmergencySender
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -33,8 +38,11 @@ private const val TAG = "KidsGuardBootJob"
  */
 class KidsGuardBootJobService : JobService() {
 
-  private val jobScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-  private var activeWork: Job? = null
+  private val jobExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+    Log.e(TAG, "Recovered uncaught KidsGuardBootJobService error: ${throwable.message}", throwable)
+  }
+  private val jobScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + jobExceptionHandler)
+  private val activeJobs = ConcurrentHashMap<Int, Job>()
 
   override fun onStartJob(params: JobParameters?): Boolean {
     val appContext = applicationContext
@@ -44,19 +52,29 @@ class KidsGuardBootJobService : JobService() {
       return false
     }
 
-    activeWork?.cancel()
-    activeWork = jobScope.launch {
+    val jobId = params?.jobId ?: JOB_ID_PERIODIC
+    val existingSameJob = activeJobs[jobId]
+    if (existingSameJob != null && existingSameJob.isActive) {
+      Log.d(TAG, "Job #$jobId already active; skipping duplicate launch without cancelling in-flight work")
+      jobFinished(params, false)
+      return false
+    }
+
+    val job = jobScope.launch {
       var needsReschedule = false
+      var acquiredPulseSlot = false
       try {
         val childId = boot.childId.takeIf { it > 0L } ?: 1L
-        Log.i(TAG, "Persisted JobScheduler wakeup (jobId=${params?.jobId}, childId=$childId)")
+        Log.i(TAG, "Persisted JobScheduler wakeup (jobId=$jobId, childId=$childId)")
+
+        com.example.util.XiaomiDiagnosticsHelper.logLatestExitReasonToDebuggerOnce(appContext)
 
         // 1. Всегда перепланируем Doze-сторож и периодический Job
         KidsGuardWatchdogReceiver.scheduleWatchdog(appContext)
         schedulePeriodic(appContext)
 
         // 2. Поднимаем облачный мост Firebase Firestore + резервный P2P/MQTT движок напрямую в процессе
-        val isNetReturnWake = params?.jobId == JOB_ID_NET_RETURN
+        val isNetReturnWake = jobId == JOB_ID_NET_RETURN
         DirectP2pSocketEngine.appContext = appContext
         DirectP2pSocketEngine.setAllowMobileData(boot.allowMobileData, "JOB_SCHEDULER")
         if (boot.pairingCode.length >= 6) {
@@ -68,11 +86,15 @@ class KidsGuardBootJobService : JobService() {
           context = appContext,
           childId = childId,
           rawPairingCode = boot.pairingCode,
-          forceRestart = true
+          forceRestart = false
         )
 
         // 3. Пытаемся поднять Foreground-службу (если система/MIUI разрешает — она продолжит держать сокеты 24/7)
-        val fgsStarted = KidsGuardBackgroundService.start(appContext, childId, enableProjectionFgs = false)
+        val fgsStarted = if (KidsGuardBackgroundService.isScopeActive()) {
+          true
+        } else {
+          KidsGuardBackgroundService.start(appContext, childId, enableProjectionFgs = false)
+        }
         if (!fgsStarted) {
           Log.w(TAG, "FGS start restricted by OEM/OS; continuing direct cloud heartbeat inside JobService")
         }
@@ -93,8 +115,31 @@ class KidsGuardBootJobService : JobService() {
         // 5. Пытаемся восстановить Accessibility
         DeviceSecurityPermissionHelper.restoreAccessibilityServiceAfterOta(appContext)
 
-        // 6. Pro 15 / Pro 26: ОСНОВНОЙ канал — подтверждённый облачный пульс Firebase Firestore + разбор очереди команд
-        val pulseSrc = if (isNetReturnWake) "JOB_NET_RETURN" else "JOB_PERIODIC"
+        // Pro 28 (Bug #1): Дедупликация облачного пульса между 4 параллельными задачами JobScheduler.
+        // Если другая задача уже выполняет пульс или свежий пульс прошёл < 15с назад — не убиваем её и не дублируем!
+        val nowPulseMs = System.currentTimeMillis()
+        val recentlyConfirmed = shouldSkipDuplicateJobCloudPulse(
+          pulseInFlight = cloudPulseInFlight.get(),
+          lastConfirmedPulseMs = com.example.data.cloud.FirestoreCloudBridge.getLastConfirmedCloudPulseMs(),
+          nowMs = nowPulseMs
+        )
+        if (recentlyConfirmed) {
+          Log.d(TAG, "Job #$jobId skipped duplicate cloud pulse (inFlight=${cloudPulseInFlight.get()}, fresh=<15s)")
+          return@launch
+        }
+        if (!cloudPulseInFlight.compareAndSet(false, true)) {
+          Log.d(TAG, "Job #$jobId yielded to concurrent in-flight JobScheduler cloud pulse")
+          return@launch
+        }
+        acquiredPulseSlot = true
+
+        // 6. Pro 15 / Pro 28: ОСНОВНОЙ канал — подтверждённый облачный пульс Firebase Firestore + разбор очереди команд
+        val pulseSrc = when (jobId) {
+          JOB_ID_NET_RETURN -> "JOB_NET_RETURN"
+          JOB_ID_EXPEDITED_WAKE -> "JOB_EXPEDITED"
+          JOB_ID_NETWORK_WAKE -> "JOB_NET_WAKE"
+          else -> "JOB_PERIODIC"
+        }
         var cloudOk = com.example.data.cloud.FirestoreCloudBridge.publishConfirmedChildPulse(
           context = appContext,
           childId = childId,
@@ -126,20 +171,24 @@ class KidsGuardBootJobService : JobService() {
         )
         if (connectedOk) {
           RealtimeCloudRelay.publishChildPong(childId)
-          Log.i(TAG, "JobScheduler cloud(ok=$cloudOk) + MQTT WAN verified live (jobId=${params?.jobId}, childId=$childId)")
+          Log.i(TAG, "JobScheduler cloud(ok=$cloudOk) + MQTT WAN verified live (jobId=$jobId, childId=$childId)")
         } else if (cloudOk) {
-          Log.i(TAG, "JobScheduler Firebase cloud pulse confirmed (MQTT offline, jobId=${params?.jobId}, childId=$childId)")
+          Log.i(TAG, "JobScheduler Firebase cloud pulse confirmed (MQTT offline, jobId=$jobId, childId=$childId)")
         } else {
           needsReschedule = true
           scheduleWaitForNetworkReturn(appContext, wifiOnly = !boot.allowMobileData)
-          Log.w(TAG, "JobScheduler cloud & WAN not ready yet -> requesting OS reschedule (jobId=${params?.jobId}, childId=$childId)")
+          Log.w(TAG, "JobScheduler cloud & WAN not ready yet -> requesting OS reschedule (jobId=$jobId, childId=$childId)")
         }
-        if (!fgsStarted || !cloudOk || !connectedOk) {
+
+        val nowLogMs = System.currentTimeMillis()
+        val shouldLogDiag = !fgsStarted || !cloudOk || !connectedOk || (nowLogMs - lastPeriodicJobLogMs) >= 30L * 60_000L
+        if (shouldLogDiag) {
+          lastPeriodicJobLogMs = nowLogMs
           val lanUp = DirectP2pSocketEngine.isChildLanServerActive()
           val resSummary = com.example.util.XiaomiDiagnosticsHelper.collectRuntimeResourceSummary()
           com.example.util.DeviceControlDebugger.logEventImmediate(
             action = "СТОРОЖ_ПРОБУЖДЕНИЕ",
-            details = "JobScheduler #${params?.jobId}: FGS=$fgsStarted, Firebase=${if (cloudOk) "OK" else "СБОЙ"}, MQTT=${if (connectedOk) "OK" else "СБОЙ"}, LAN=$lanUp, сеть=${DirectP2pSocketEngine.getActiveNetworkTypeLabel()}, 4G=${boot.allowMobileData}, $resSummary",
+            details = "JobScheduler #$jobId ($pulseSrc): FGS=$fgsStarted, Firebase=${if (cloudOk) "OK" else "СБОЙ"}, MQTT=${if (connectedOk) "OK" else "СБОЙ"}, LAN=$lanUp, сеть=${DirectP2pSocketEngine.getActiveNetworkTypeLabel()}, 4G=${boot.allowMobileData}, $resSummary",
             status = if (cloudOk || connectedOk) "INFO" else "WARNING",
             source = "CHILD"
           )
@@ -175,19 +224,42 @@ class KidsGuardBootJobService : JobService() {
             minIntervalMs = 10L * 60L * 1000L
           )
         }
+      } catch (ce: CancellationException) {
+        Log.d(TAG, "KidsGuardBootJobService job #$jobId cancelled by system")
+        throw ce
       } catch (e: Exception) {
         needsReschedule = true
-        Log.e(TAG, "KidsGuardBootJobService error: ${e.message}")
+        Log.e(TAG, "KidsGuardBootJobService error (jobId=$jobId): ${e.message}")
       } finally {
-        jobFinished(params, needsReschedule)
+        if (acquiredPulseSlot) {
+          cloudPulseInFlight.set(false)
+        }
+        activeJobs.remove(jobId)
+        try {
+          jobFinished(params, needsReschedule)
+        } catch (_: Exception) {}
       }
     }
+    activeJobs[jobId] = job
     return true
   }
 
   override fun onStopJob(params: JobParameters?): Boolean {
-    activeWork?.cancel()
+    val jobId = params?.jobId
+    if (jobId != null) {
+      activeJobs.remove(jobId)?.cancel()
+    } else {
+      activeJobs.values.forEach { it.cancel() }
+      activeJobs.clear()
+    }
     return true
+  }
+
+  override fun onDestroy() {
+    activeJobs.values.forEach { it.cancel() }
+    activeJobs.clear()
+    jobScope.cancel()
+    super.onDestroy()
   }
 
   companion object {
@@ -196,6 +268,28 @@ class KidsGuardBootJobService : JobService() {
     private const val JOB_ID_NET_RETURN = 44085
     private const val JOB_ID_EXPEDITED_WAKE = 44086
     private const val PERIODIC_INTERVAL_MS = 15L * 60L * 1000L // minimum Android JobScheduler periodic interval
+    internal const val JOB_CLOUD_PULSE_DEDUP_WINDOW_MS = 15_000L
+
+    private val cloudPulseInFlight = AtomicBoolean(false)
+    @Volatile
+    private var lastPeriodicJobLogMs: Long = 0L
+
+    /**
+     * Pro 28 (Bug #1): Предотвращает самоотмену и дублирование облачных пульсов,
+     * когда Android одновременно запускает несколько JobScheduler-задач при пробуждении.
+     */
+    internal fun shouldSkipDuplicateJobCloudPulse(
+      pulseInFlight: Boolean,
+      lastConfirmedPulseMs: Long,
+      nowMs: Long,
+      dedupWindowMs: Long = JOB_CLOUD_PULSE_DEDUP_WINDOW_MS
+    ): Boolean {
+      if (pulseInFlight) return true
+      if (lastConfirmedPulseMs > 0L && (nowMs - lastConfirmedPulseMs) in 0L until dedupWindowMs) {
+        return true
+      }
+      return false
+    }
 
     fun scheduleAll(context: Context) {
       schedulePeriodic(context)

@@ -52,6 +52,15 @@ abstract class KidsGuardDatabase : RoomDatabase() {
       }
     }
 
+    // Pro 28: Закрываем дыру в цепочке миграций 7 -> 8, из-за которой fallbackToDestructiveMigration мог стереть БД!
+    private val MIGRATION_7_8 = object : androidx.room.migration.Migration(7, 8) {
+      override fun migrate(db: SupportSQLiteDatabase) {
+        try {
+          db.execSQL("ALTER TABLE child_profiles ADD COLUMN allowMobileData INTEGER NOT NULL DEFAULT 1")
+        } catch (_: Exception) {}
+      }
+    }
+
     private val MIGRATION_9_10 = object : androidx.room.migration.Migration(9, 10) {
       override fun migrate(db: SupportSQLiteDatabase) {
         try {
@@ -97,7 +106,7 @@ abstract class KidsGuardDatabase : RoomDatabase() {
           KidsGuardDatabase::class.java,
           "kidsguard_database"
         )
-          .addMigrations(MIGRATION_6_7, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11)
+          .addMigrations(MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11)
           .fallbackToDestructiveMigration()
           .addCallback(DatabaseCallback())
           .build()
@@ -110,26 +119,28 @@ abstract class KidsGuardDatabase : RoomDatabase() {
       override fun onCreate(db: SupportSQLiteDatabase) {
         super.onCreate(db)
         INSTANCE?.let { database ->
-          CoroutineScope(Dispatchers.IO).launch {
+          CoroutineScope(Dispatchers.IO + kotlinx.coroutines.SupervisorJob()).launch {
             populateInitialData(database.kidsGuardDao())
           }
         }
       }
 
       suspend fun populateInitialData(dao: KidsGuardDao) {
-        // Family Configuration (No mock children! Clean slate for the parent)
-        dao.insertOrUpdateFamilyConfig(
-          FamilyConfigEntity(
-            id = 1,
-            familyId = "FAM-73921",
-            familyName = "Моя семья",
-            parentMasterPin = "1234",
-            selectedRole = "UNCONFIGURED",
-            currentActiveChildId = 0,
-            thisDeviceChildId = 0,
-            antiUninstallEnabled = true
+        // Pro 28: Не перезаписываем уже сохранённую конфигурацию (устраняет гонку с ParentalControlRepository.init!)
+        if (dao.getFamilyConfigOnce() == null) {
+          dao.insertOrUpdateFamilyConfig(
+            FamilyConfigEntity(
+              id = 1,
+              familyId = "FAM-73921",
+              familyName = "Моя семья",
+              parentMasterPin = "1234",
+              selectedRole = "UNCONFIGURED",
+              currentActiveChildId = 0,
+              thisDeviceChildId = 0,
+              antiUninstallEnabled = true
+            )
           )
-        )
+        }
 
         // Web Filter system categories (disabled by default — Parent enables or adds sites when needed)
         val initialRules = listOf(

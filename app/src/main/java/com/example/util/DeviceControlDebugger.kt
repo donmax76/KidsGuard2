@@ -85,11 +85,29 @@ object DeviceControlDebugger {
   private val _logs = MutableStateFlow<List<DebugLogEntry>>(emptyList())
   val logs: StateFlow<List<DebugLogEntry>> = _logs.asStateFlow()
 
+  private val diskWriteExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+    Thread(r, "kg-debug-disk").apply { isDaemon = true }
+  }
+
+  private fun storageContext(ctx: Context): Context {
+    val app = ctx.applicationContext
+    return if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
+      try {
+        app.createDeviceProtectedStorageContext()
+      } catch (_: Exception) {
+        app
+      }
+    } else {
+      app
+    }
+  }
+
   fun init(context: Context) {
     val ctx = context.applicationContext
     appContext = ctx
     try {
-      val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      val sCtx = storageContext(ctx)
+      val prefs = sCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
       val enabled = prefs.getBoolean(KEY_LOGGING_ENABLED, true)
       lastSyncedChildLogTs = prefs.getLong(KEY_LAST_SYNCED_CHILD_TS, 0L)
       _isLoggingEnabled.value = enabled
@@ -102,7 +120,7 @@ object DeviceControlDebugger {
     if (ctx != null) {
       appContext = ctx
       try {
-        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        storageContext(ctx).getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
           .edit()
           .putBoolean(KEY_LOGGING_ENABLED, enabled)
           .apply()
@@ -418,10 +436,12 @@ object DeviceControlDebugger {
     if (maxTs > lastSyncedChildLogTs) {
       lastSyncedChildLogTs = maxTs
       try {
-        appContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-          ?.edit()
-          ?.putLong(KEY_LAST_SYNCED_CHILD_TS, maxTs)
-          ?.apply()
+        appContext?.let { ctx ->
+          storageContext(ctx).getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putLong(KEY_LAST_SYNCED_CHILD_TS, maxTs)
+            .apply()
+        }
       } catch (_: Exception) {}
     }
     return arr
@@ -458,16 +478,19 @@ object DeviceControlDebugger {
     synchronized(this) {
       _logs.value = emptyList()
       lastSyncedChildLogTs = 0L
-      try {
-        val ctx = appContext
-        if (ctx != null) {
-          File(ctx.filesDir, LOG_FILE_NAME).delete()
-          ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putLong(KEY_LAST_SYNCED_CHILD_TS, 0L)
-            .apply()
+      val ctx = appContext
+      if (ctx != null) {
+        diskWriteExecutor.execute {
+          try {
+            File(storageContext(ctx).filesDir, LOG_FILE_NAME).delete()
+            try { File(ctx.filesDir, LOG_FILE_NAME).delete() } catch (_: Exception) {}
+            storageContext(ctx).getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+              .edit()
+              .putLong(KEY_LAST_SYNCED_CHILD_TS, 0L)
+              .apply()
+          } catch (_: Exception) {}
         }
-      } catch (_: Exception) {}
+      }
     }
   }
 
@@ -491,29 +514,40 @@ object DeviceControlDebugger {
 
   private fun persistLogsAsync(entries: List<DebugLogEntry>) {
     val ctx = appContext ?: return
-    try {
-      val arr = JSONArray()
-      for (e in entries.take(MAX_PERSISTED_ENTRIES)) {
-        arr.put(
-          JSONObject().apply {
-            put("id", e.id)
-            put("ts", e.timestamp)
-            put("action", e.action)
-            put("details", e.details)
-            put("status", e.status)
-            put("source", e.source)
-            put("ver", e.appVersion)
-          }
-        )
-      }
-      File(ctx.filesDir, LOG_FILE_NAME).writeText(arr.toString())
-    } catch (_: Exception) {}
+    val snapshot = entries.take(MAX_PERSISTED_ENTRIES).toList()
+    diskWriteExecutor.execute {
+      try {
+        val arr = JSONArray()
+        for (e in snapshot) {
+          arr.put(
+            JSONObject().apply {
+              put("id", e.id)
+              put("ts", e.timestamp)
+              put("action", e.action)
+              put("details", e.details)
+              put("status", e.status)
+              put("source", e.source)
+              put("ver", e.appVersion)
+            }
+          )
+        }
+        File(storageContext(ctx).filesDir, LOG_FILE_NAME).writeText(arr.toString())
+      } catch (_: Exception) {}
+    }
   }
 
   private fun loadPersistedLogs(ctx: Context) {
     try {
-      val file = File(ctx.filesDir, LOG_FILE_NAME)
-      if (!file.exists()) return
+      val deFile = File(storageContext(ctx).filesDir, LOG_FILE_NAME)
+      val file = if (deFile.exists()) {
+        deFile
+      } else {
+        // Одноразовый перенос старых логов из CE-хранилища (только когда хранилище разблокировано)
+        val ceFile = try {
+          if (DeviceSecurityPermissionHelper.isUserUnlockedNow(ctx)) File(ctx.filesDir, LOG_FILE_NAME) else null
+        } catch (_: Exception) { null }
+        if (ceFile != null && ceFile.exists()) ceFile else return
+      }
       val raw = file.readText()
       if (raw.isBlank()) return
       val arr = JSONArray(raw)

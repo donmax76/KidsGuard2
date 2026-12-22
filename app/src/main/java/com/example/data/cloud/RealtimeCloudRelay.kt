@@ -276,7 +276,8 @@ object RealtimeCloudRelay {
   val childOnlineFlow: StateFlow<Map<Long, Boolean>> = _childOnlineFlow.asStateFlow()
   private val _childLastSeenFlow = MutableStateFlow<Map<Long, Long>>(emptyMap())
   val childLastSeenFlow: StateFlow<Map<Long, Long>> = _childLastSeenFlow.asStateFlow()
-  private val presenceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+  private val presenceExceptionHandler = kotlinx.coroutines.CoroutineExceptionHandler { _, _ -> }
+  private val presenceScope = CoroutineScope(Dispatchers.IO + SupervisorJob() + presenceExceptionHandler)
   @Volatile
   private var presenceHydratedFromDisk = false
 
@@ -403,28 +404,30 @@ object RealtimeCloudRelay {
     childStandbyStateMap[childId] = standbyInfo
     if (canon > 0L) childStandbyStateMap[canon] = standbyInfo
 
-    // Pro 16: Многородительская синхронизация блокировки из Firebase Firestore!
+    // Pro 16 / Pro 28: Многородительская синхронизация блокировки из Firebase Firestore
+    // (никогда не откатываем авторитетный тумблер родителя старым child-пульсом с cloudLockUpdatedAtMs == 0L!)
     val now = System.currentTimeMillis()
     if (cloudIsDeviceLocked != null && DirectP2pSocketEngine.currentRole != "CHILD") {
       val inLocalGrace = now < (lockToggleGraceUntilMs[childId] ?: 0L) || now < (lockToggleGraceUntilMs[canon] ?: 0L)
       val currentAuth = authoritativeLockState[childId] ?: authoritativeLockState[canon]
       val currentAuthTs = currentAuth?.second ?: 0L
-      val incomingTs = if (cloudLockUpdatedAtMs > 0L) cloudLockUpdatedAtMs else lastSeenMs
-      val isNewerOrFirst = currentAuth == null || incomingTs > currentAuthTs ||
-        (cloudLockUpdatedByRole == "CHILD" && incomingTs >= currentAuthTs && currentAuth.first != cloudIsDeviceLocked)
+      val incomingTs = if (cloudLockUpdatedAtMs > 0L) cloudLockUpdatedAtMs else if (currentAuth == null) lastSeenMs else 0L
+      val isNewerOrFirst = currentAuth == null || (incomingTs > 0L && incomingTs > currentAuthTs) ||
+        (cloudLockUpdatedByRole == "CHILD" && incomingTs > 0L && incomingTs >= currentAuthTs && currentAuth.first != cloudIsDeviceLocked)
       if (!inLocalGrace && isNewerOrFirst) {
-        setLocalAuthoritativeLock(childId, cloudIsDeviceLocked, incomingTs)
+        setLocalAuthoritativeLock(childId, cloudIsDeviceLocked, incomingTs.coerceAtLeast(1L))
         persistParentLocalLockToRoomAsync(childId, cloudIsDeviceLocked)
       }
     }
 
-    // Pro 17: Многородительская синхронизация обоих режимов геолокации (GPS + Сеть/Вышки) из Firebase Firestore!
+    // Pro 17 / Pro 28: Многородительская синхронизация режимов геолокации (GPS + Сеть/Вышки) из Firestore
+    // без отката тумблеров родителя дефолтным пакетом ребёнка (cloudGeoConfigUpdatedAtMs == 0L)!
     if ((cloudGpsEnabled != null || cloudNetworkLocEnabled != null) && DirectP2pSocketEngine.currentRole != "CHILD") {
       val inGeoGrace = now < (geoToggleGraceUntilMs[childId] ?: 0L) || now < (geoToggleGraceUntilMs[canon] ?: 0L)
       val curToggles = authoritativeParentToggles[childId] ?: authoritativeParentToggles[canon]
       val curGeoTs = curToggles?.updatedAtMs ?: 0L
-      val incomingGeoTs = if (cloudGeoConfigUpdatedAtMs > 0L) cloudGeoConfigUpdatedAtMs else lastSeenMs
-      if (!inGeoGrace && (curToggles == null || incomingGeoTs > curGeoTs)) {
+      val incomingGeoTs = if (cloudGeoConfigUpdatedAtMs > 0L) cloudGeoConfigUpdatedAtMs else if (curToggles == null) lastSeenMs else 0L
+      if (!inGeoGrace && (curToggles == null || (incomingGeoTs > 0L && incomingGeoTs > curGeoTs))) {
         setAuthoritativeParentToggle(
           childId = childId,
           gpsTrackingEnabled = cloudGpsEnabled,
@@ -759,7 +762,9 @@ object RealtimeCloudRelay {
     val direct = authoritativeLockState[childId]
     val alias = idAliasMap[childId]?.let { authoritativeLockState[it] }
     val bestSpecific = listOfNotNull(direct, alias).maxByOrNull { it.second }
-    val global = latestGlobalLockOverride
+    // Pro 28: Глобальный оверрайд блокировки применяем ТОЛЬКО если в семье 1 ребёнок,
+    // чтобы блокировка Ребёнка #1 никогда не блокировала Ребёнка #2!
+    val global = if (childrenCache.size <= 1) latestGlobalLockOverride else null
     if (bestSpecific != null && global != null) {
       return if (global.second >= bestSpecific.second) global else bestSpecific
     }
@@ -1095,7 +1100,7 @@ object RealtimeCloudRelay {
   private fun persistParentLocalLockToRoomAsync(childId: Long, locked: Boolean) {
     val ctx = DirectP2pSocketEngine.appContext ?: return
     if (DirectP2pSocketEngine.currentRole == "CHILD") return
-    kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+    presenceScope.launch {
       try {
         val dao = com.example.data.local.KidsGuardDatabase.getDatabase(ctx).kidsGuardDao()
         dao.setChildDeviceLocked(childId, locked)
@@ -1110,7 +1115,7 @@ object RealtimeCloudRelay {
   ) {
     val ctx = DirectP2pSocketEngine.appContext ?: return
     if (DirectP2pSocketEngine.currentRole == "CHILD") return
-    kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+    presenceScope.launch {
       try {
         val dao = com.example.data.local.KidsGuardDatabase.getDatabase(ctx).kidsGuardDao()
         if (gpsEnabled != null) dao.setChildGpsTrackingEnabled(childId, gpsEnabled)
@@ -1165,7 +1170,7 @@ object RealtimeCloudRelay {
       if (shouldScrubPoisonedBrokerLock(true, locked, currentLocalLocked, prevScrub, now)) {
         lastStaleLockScrubMs[cid] = now
         val scrubTs = maxOf(latestKnownTs, now)
-        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+        presenceScope.launch {
           try {
             publishAuthoritativeLock(cid, false, explicitTimestampMs = scrubTs)
           } catch (_: Exception) {}
@@ -1506,7 +1511,7 @@ object RealtimeCloudRelay {
             // Как только родитель видит возвращение ребёнка в сеть — автоматически ре-синкаем полный пакет политик,
             // а если в очереди ждёт удалённое обновление APK — мгновенно отправляем его ребёнку!
             if (DirectP2pSocketEngine.currentRole != "CHILD") {
-              kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+              presenceScope.launch {
                 try {
                   publishAuthoritativeParentPolicy(resolvedTargetId)
                   dispatchPendingRemoteUpdateIfQueued(resolvedTargetId, cleanChildVer = pongVer)
@@ -1516,7 +1521,7 @@ object RealtimeCloudRelay {
           } else if (isLivePong && DirectP2pSocketEngine.currentRole != "CHILD") {
             // Pro 13: даже если ребёнок уже считался онлайн (или вернулся после краткого сна),
             // проверяем персистентную 48-часовую очередь отложенных обновлений с троттлингом 2 мин.
-            kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+            presenceScope.launch {
               try {
                 dispatchPendingRemoteUpdateIfQueued(resolvedTargetId, cleanChildVer = pongVer)
               } catch (_: Exception) {}
@@ -1763,7 +1768,7 @@ object RealtimeCloudRelay {
         if (isFromChild && DirectP2pSocketEngine.currentRole != "CHILD") {
           val stateAgeMs = if (pktTs > 0L) kotlin.math.abs(now - pktTs) else 0L
           if (pktTs <= 0L || stateAgeMs <= CHILD_ONLINE_TIMEOUT_MS) {
-            kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+            presenceScope.launch {
               try {
                 dispatchPendingRemoteUpdateIfQueued(id, cleanChildVer = resolvedAppVersion)
               } catch (_: Exception) {}
@@ -1830,7 +1835,7 @@ object RealtimeCloudRelay {
           }
           if (DirectP2pSocketEngine.currentRole != "CHILD") {
             val patchVer = msg.optString("appVersion", "").trim()
-            kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+            presenceScope.launch {
               try {
                 dispatchPendingRemoteUpdateIfQueued(id, cleanChildVer = patchVer)
               } catch (_: Exception) {}
@@ -2128,7 +2133,12 @@ object RealtimeCloudRelay {
         val blockedVal = if (m.has("isBlocked")) m.optBoolean("isBlocked") else null
         val limitVal = if (m.has("dailyLimitMinutes")) m.optInt("dailyLimitMinutes") else null
         if (pkgKey.isNotBlank()) {
-          authoritativeAppRules["${cid}_$pkgKey"] = Triple(blockedVal, limitVal, now)
+          val prevRule = authoritativeAppRules["${cid}_$pkgKey"]
+          authoritativeAppRules["${cid}_$pkgKey"] = Triple(
+            blockedVal ?: prevRule?.first,
+            limitVal ?: prevRule?.second,
+            now
+          )
         }
         val current = appsCache[cid]?.toMutableList()
         if (current != null) {
@@ -2141,8 +2151,7 @@ object RealtimeCloudRelay {
             appsCache[cid] = current
           }
         }
-        // Мгновенно синхронизируем изменение блокировки/лимита в Room DB и BootPrefs (чтобы оба родителя — Мать и Отец —
-        // а также телефон ребёнка видели актуальный статус без задержки и никогда не теряли блокировку!)
+        // Мгновенно синхронизируем изменение блокировки/лимита строго для целевого childId
         val ctx = DirectP2pSocketEngine.appContext
         if (ctx != null && pkg.isNotBlank()) {
           if (DirectP2pSocketEngine.currentRole == "CHILD" && blockedVal != null) {
@@ -2151,15 +2160,15 @@ object RealtimeCloudRelay {
           }
           try {
             val dao = com.example.data.local.KidsGuardDatabase.getDatabase(ctx).kidsGuardDao()
-            if (blockedVal != null) {
-              dao.setAppBlockedByPackageGlobal(pkg, blockedVal)
-            }
-            if (limitVal != null) {
-              dao.setAppLimitByPackageGlobal(pkg, limitVal)
-            }
             val dbApps = dao.getAppsForChildOnce(cid)
             val targetApp = dbApps.firstOrNull { it.packageName.trim().equals(pkg, ignoreCase = true) }
             if (targetApp != null) {
+              if (blockedVal != null) {
+                dao.setAppBlocked(targetApp.id, blockedVal)
+              }
+              if (limitVal != null) {
+                dao.setAppLimit(targetApp.id, limitVal)
+              }
               val updatedApp = targetApp.copy(
                 isBlocked = blockedVal ?: targetApp.isBlocked,
                 dailyLimitMinutes = limitVal ?: targetApp.dailyLimitMinutes
@@ -2875,6 +2884,10 @@ object RealtimeCloudRelay {
   }
 
   suspend fun publishDeleteChild(childId: Long) {
+    // Pro 28: Читаем pairingCode ДО удаления из childrenCache, иначе getCachedChild вернёт код другого ребёнка!
+    val cachedCode = childrenCache[childId]?.pairingCode
+      ?: idAliasMap[childId]?.let { childrenCache[it]?.pairingCode }
+      ?: ""
     deletedChildIds.add(childId)
     childrenCache.remove(childId)
     authoritativeLockState.remove(childId)
@@ -2886,7 +2899,6 @@ object RealtimeCloudRelay {
     lastScreenPublishByChild.remove(childId)
     DirectP2pSocketEngine.clearDirectFrameForChild(childId)
     _liveChildrenFlow.value = childrenCache.values.sortedBy { it.id }
-    val cachedCode = getCachedChild(childId)?.pairingCode.orEmpty()
     val json = JSONObject().apply {
       put("type", "CHILD_DELETE")
       put("id", childId)
@@ -3303,7 +3315,7 @@ object RealtimeCloudRelay {
     val prevWake = lastBrokerWakeByLabel[key] ?: 0L
     if (!shouldWakeChildrenForConnectedBroker(isChild, brokerLabel, prevWake, now)) return
     lastBrokerWakeByLabel[key] = now
-    kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+    presenceScope.launch {
       try {
         kotlinx.coroutines.delay(350L)
         if (childrenCache.isEmpty()) {
@@ -3748,7 +3760,7 @@ object RealtimeCloudRelay {
       DirectP2pSocketEngine.publishTcpSocketPacket(
         topic = "${DirectP2pSocketEngine.TOPIC_DATA}/policy_$tid",
         json = JSONObject(policyJson.toString()).apply { put("childId", tid) },
-        retain = (tid == targetId)
+        retain = false
       )
     }
     val cleanPolicyCode = DirectP2pSocketEngine.normalizePairingCode(policyAuthCode)
@@ -3756,7 +3768,7 @@ object RealtimeCloudRelay {
       DirectP2pSocketEngine.publishTcpSocketPacket(
         topic = "${DirectP2pSocketEngine.TOPIC_DATA}/policy_code_$cleanPolicyCode",
         json = policyJson,
-        retain = true
+        retain = false
       )
     }
     DirectP2pSocketEngine.pushDirectLanPacket(policyJson)

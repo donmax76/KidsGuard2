@@ -1338,4 +1338,142 @@ class XiaomiStabilityPro19Test {
     assertFalse(com.example.data.cloud.OfflineStoreAndForwardManager.shouldRecordOfflineRoutePoint(hasPrev = true, movedMeters = 49.9))
     assertTrue(com.example.data.cloud.OfflineStoreAndForwardManager.shouldRecordOfflineRoutePoint(hasPrev = true, movedMeters = 50.0))
   }
+
+  @Test
+  fun pro28XiaomiSurvivalSecurityAndSyncFixesWork() {
+    val now = 20_000_000L
+
+    // 1. Bug #1: JobScheduler deduplicates concurrent/back-to-back cloud pulses without self-cancellation
+    assertTrue(
+      com.example.service.KidsGuardBootJobService.shouldSkipDuplicateJobCloudPulse(
+        pulseInFlight = true,
+        lastConfirmedPulseMs = 0L,
+        nowMs = now
+      )
+    )
+    assertTrue(
+      com.example.service.KidsGuardBootJobService.shouldSkipDuplicateJobCloudPulse(
+        pulseInFlight = false,
+        lastConfirmedPulseMs = now - 5_000L,
+        nowMs = now
+      )
+    )
+    assertFalse(
+      com.example.service.KidsGuardBootJobService.shouldSkipDuplicateJobCloudPulse(
+        pulseInFlight = false,
+        lastConfirmedPulseMs = now - 20_000L,
+        nowMs = now
+      )
+    )
+
+    // 2. Bug #2: CancellationException is not counted as a network error, and fresh pulse (< 30s) protects gRPC channel
+    assertTrue(FirestoreCloudBridge.isPulseCancellationError(kotlinx.coroutines.CancellationException("job replaced")))
+    assertFalse(FirestoreCloudBridge.isPulseCancellationError(java.io.IOException("network down")))
+    assertFalse(
+      FirestoreCloudBridge.shouldResetFirestoreNetworkChannel(
+        networkSwitched = false,
+        consecutiveFailures = 3,
+        nowMs = now,
+        lastResetMs = 0L,
+        lastConfirmedPulseMs = now - 10_000L
+      )
+    )
+    assertTrue(
+      FirestoreCloudBridge.shouldResetFirestoreNetworkChannel(
+        networkSwitched = false,
+        consecutiveFailures = 3,
+        nowMs = now,
+        lastResetMs = 0L,
+        lastConfirmedPulseMs = now - 45_000L
+      )
+    )
+    assertTrue(
+      FirestoreCloudBridge.shouldResetFirestoreNetworkChannel(
+        networkSwitched = true,
+        consecutiveFailures = 0,
+        nowMs = now,
+        lastResetMs = 0L,
+        lastConfirmedPulseMs = now - 5_000L
+      )
+    )
+
+    // 3. Bug #5: Child OkHttp dispatcher limits reduced to 12/4 to protect against Xiaomi LMK
+    val (childMax, childPerHost) = com.example.data.cloud.DirectP2pSocketEngine.computeOkHttpMaxRequestsForRole("CHILD")
+    assertEquals(12, childMax)
+    assertEquals(4, childPerHost)
+
+    // 4. Bug #6: Transport reset cascade debounced within 3.5s, while loss/manual/4G-toggle pass immediately
+    assertTrue(
+      com.example.data.cloud.DirectP2pSocketEngine.shouldDebounceTransportReset(
+        reason = "default_net_changed",
+        nowMs = now,
+        lastResetMs = now - 1_500L,
+        hasHealthyWan = false
+      )
+    )
+    assertTrue(
+      com.example.data.cloud.DirectP2pSocketEngine.shouldDebounceTransportReset(
+        reason = "link_ip_changed",
+        nowMs = now,
+        lastResetMs = now - 2_000L,
+        hasHealthyWan = true
+      )
+    )
+    assertFalse(
+      com.example.data.cloud.DirectP2pSocketEngine.shouldDebounceTransportReset(
+        reason = "net_lost",
+        nowMs = now,
+        lastResetMs = now - 500L,
+        hasHealthyWan = false
+      )
+    )
+    assertFalse(
+      com.example.data.cloud.DirectP2pSocketEngine.shouldDebounceTransportReset(
+        reason = "allowMobileData=true",
+        nowMs = now,
+        lastResetMs = now - 500L,
+        hasHealthyWan = true
+      )
+    )
+    assertFalse(
+      com.example.data.cloud.DirectP2pSocketEngine.shouldDebounceTransportReset(
+        reason = "default_net_changed",
+        nowMs = now,
+        lastResetMs = now - 5_000L,
+        hasHealthyWan = false
+      )
+    )
+
+    // 5. OTA URL allowlist and PackageInstaller callback token validation
+    assertTrue(
+      com.example.util.ApkUpdateInstaller.isTrustedOtaApkUrl(
+        "https://github.com/donmax76/KidsGuard2/releases/latest/download/KidsGuard-latest.apk"
+      )
+    )
+    assertTrue(
+      com.example.util.ApkUpdateInstaller.isTrustedOtaApkUrl(
+        "http://192.168.1.42:49154/kidsguard.apk"
+      )
+    )
+    assertFalse(
+      com.example.util.ApkUpdateInstaller.isTrustedOtaApkUrl(
+        "https://evil.example.com/malware.apk"
+      )
+    )
+    assertFalse(
+      com.example.util.ApkUpdateInstaller.isTrustedOtaApkUrl(
+        "http://192.168.1.42:8080/evil.apk"
+      )
+    )
+    com.example.util.ApkUpdateInstaller.registerActiveOtaSession(42, "tok_abc123")
+    assertTrue(com.example.util.ApkUpdateInstaller.isAuthorizedOtaCallback(42, "tok_abc123"))
+    assertFalse(com.example.util.ApkUpdateInstaller.isAuthorizedOtaCallback(42, "wrong_tok"))
+    assertFalse(com.example.util.ApkUpdateInstaller.isAuthorizedOtaCallback(99, "tok_abc123"))
+
+    // 6. Emulator synthetic US location filter blocks Googleplex only, allowing real Western Hemisphere cities
+    assertTrue(com.example.location.LiveLocationTracker.isEmulatorSyntheticUsLocation(37.4219983, -122.084))
+    assertFalse(com.example.location.LiveLocationTracker.isEmulatorSyntheticUsLocation(40.7128, -74.0060)) // New York
+    assertFalse(com.example.location.LiveLocationTracker.isEmulatorSyntheticUsLocation(51.5074, -0.1278))  // London
+    assertFalse(com.example.location.LiveLocationTracker.isEmulatorSyntheticUsLocation(40.4093, 49.8671))  // Baku
+  }
 }

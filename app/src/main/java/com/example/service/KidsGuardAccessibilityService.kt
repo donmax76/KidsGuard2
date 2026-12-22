@@ -75,23 +75,16 @@ class KidsGuardAccessibilityService : AccessibilityService() {
       return !bgServiceRunning || !cloudPulseFresh || !wanHealthy || (hasWifi && !lanServerActive)
     }
 
-    @Volatile
-    private var liveStreamWakeSignal: kotlinx.coroutines.CompletableDeferred<Unit> =
-      kotlinx.coroutines.CompletableDeferred()
+    private val liveStreamWakeChannel = kotlinx.coroutines.channels.Channel<Unit>(
+      kotlinx.coroutines.channels.Channel.CONFLATED
+    )
 
     internal fun signalLiveStreamWake() {
-      val current = liveStreamWakeSignal
-      if (!current.isCompleted) {
-        current.complete(Unit)
-      }
+      liveStreamWakeChannel.trySend(Unit)
     }
 
     internal suspend fun awaitLiveStreamActivation() {
-      val current = liveStreamWakeSignal
-      if (current.isCompleted) {
-        liveStreamWakeSignal = kotlinx.coroutines.CompletableDeferred()
-      }
-      liveStreamWakeSignal.await()
+      liveStreamWakeChannel.receive()
     }
 
     @Volatile
@@ -1004,11 +997,8 @@ class KidsGuardAccessibilityService : AccessibilityService() {
         }
         Intent.ACTION_SCREEN_ON,
         Intent.ACTION_USER_PRESENT -> {
-          // Pro 15: 0 фоновых снимков и 0 лишних всплывающих окон на телефоне ребёнка при разблокировке
+          // Pro 15 / Pro 28: Не удаляем отложенное OTA-обновление, скачанное при выключенном экране!
           acquireShortWakeLockAndPulse(reason = "SCREEN_ON", captureScreenAfter = false)
-          if (intent.action == Intent.ACTION_USER_PRESENT) {
-            com.example.util.ChildUpdatePromptOverlay.clearPendingReadyUpdate(applicationContext)
-          }
         }
         Intent.ACTION_POWER_CONNECTED,
         Intent.ACTION_POWER_DISCONNECTED -> {
@@ -1746,14 +1736,14 @@ class KidsGuardAccessibilityService : AccessibilityService() {
     try {
       val info = serviceInfo
       if (info != null) {
-        // Pro.91: Лёгкий 0-мс предпусковой перехват (TYPE_WINDOW_STATE_CHANGED | TYPE_VIEW_CLICKED),
-        // БЕЗ тяжёлого FLAG_RETRIEVE_INTERACTIVE_WINDOWS и БЕЗ спама TYPE_WINDOW_CONTENT_CHANGED!
+        // Pro.91 / Pro 28: Оставляем FLAG_RETRIEVE_INTERACTIVE_WINDOWS для перехвата плавающих окон MIUI,
+        // сплит-экрана, шторки и OTA, но держим отключёнными тяжёлые TYPE_WINDOW_CONTENT_CHANGED и FLAG_INCLUDE_NOT_IMPORTANT_VIEWS!
         info.eventTypes = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
           AccessibilityEvent.TYPE_VIEW_CLICKED
         info.flags = (info.flags or
-          android.accessibilityservice.AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS) and
-          android.accessibilityservice.AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS.inv() and
-          android.accessibilityservice.AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS.inv()
+          android.accessibilityservice.AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
+          android.accessibilityservice.AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS) and
+          android.accessibilityservice.AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS.inv()
         info.notificationTimeout = 0L
         serviceInfo = info
         isContentEventsEnabledInServiceInfo = false
@@ -2285,7 +2275,16 @@ class KidsGuardAccessibilityService : AccessibilityService() {
             if (childId > 0) {
               activeChildId = childId
               if (config != null && config.selectedRole == "CHILD") {
-                com.example.util.BootPrefs.save(applicationContext, "CHILD", childId)
+                com.example.util.BootPrefs.save(
+                  context = applicationContext,
+                  role = "CHILD",
+                  childId = childId,
+                  allowMobileData = bootCfg.allowMobileData,
+                  familyId = config.familyId.ifBlank { bootCfg.familyId },
+                  permanentHardwareRole = "CHILD",
+                  masterPin = config.parentMasterPin,
+                  pairingCode = bootCfg.pairingCode.takeIf { it.length >= 6 }
+                )
               }
               dao.getChildById(activeChildId).collectLatest { child ->
                 child?.let {
@@ -2295,8 +2294,14 @@ class KidsGuardAccessibilityService : AccessibilityService() {
                   }
                   val authLock = com.example.data.cloud.RealtimeCloudRelay.getAuthoritativeLock(activeChildId)
                   val persistedLock = com.example.util.BootPrefs.isDeviceLocked(applicationContext)
-                  isDeviceLocked = authLock?.first ?: (it.isDeviceLocked || persistedLock)
-                  if (isDeviceLocked) {
+                  val persistedLockTs = com.example.util.BootPrefs.getDeviceLockUpdatedAtMs(applicationContext)
+                  isDeviceLocked = com.example.util.DeviceTotalLockManager.resolveEffectivePersistedLockState(
+                    authLocked = authLock?.first,
+                    bootPrefsLocked = persistedLock,
+                    bootPrefsUpdatedAtMs = persistedLockTs,
+                    roomDbLocked = it.isDeviceLocked
+                  )
+                  if (isDeviceLocked && !persistedLock) {
                     com.example.util.BootPrefs.saveDeviceLockState(applicationContext, true)
                   }
                   // Pro 26: Синхронизируем общий дневной лимит экрана и накопленные минуты для 100% офлайн-контроля
@@ -4194,7 +4199,8 @@ class KidsGuardAccessibilityService : AccessibilityService() {
       if (!stillAttached) {
         // Оверлей был откреплён системой (MIUI/перезапуск поверхности) — сбрасываем ссылку и пересоздаём окно!
         overlayView = null
-      } else if (isOverlayForTotalDeviceLock == isDeviceTotalLock) {
+      } else if (isOverlayForTotalDeviceLock == isDeviceTotalLock &&
+          (isDeviceTotalLock || currentBlockedOverlayPackage == blockedPackageName)) {
         currentBlockedOverlayPackage = if (isDeviceTotalLock) null else blockedPackageName
         val tv = existingOverlay.findViewById<TextView>(android.R.id.text1)
         if (tv != null && tv.text?.toString() != reasonText) {
@@ -4967,6 +4973,9 @@ class KidsGuardAccessibilityService : AccessibilityService() {
     if (instance === this) {
       instance = null
     }
+    try {
+      serviceScope.cancel()
+    } catch (_: Exception) {}
     hideWebFilterBanner()
     hideLockOverlay()
     super.onDestroy()

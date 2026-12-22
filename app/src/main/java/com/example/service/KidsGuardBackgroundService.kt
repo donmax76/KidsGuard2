@@ -25,9 +25,12 @@ import com.example.data.cloud.CloudSyncManager
 import com.example.data.local.KidsGuardDatabase
 import com.example.util.DeviceUsageTracker
 import com.example.util.ScreenShotManager
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.isActive
@@ -39,7 +42,11 @@ private const val CHANNEL_ID = "kidsguard_protection_channel"
 private const val NOTIFICATION_ID = 9001
 
 class KidsGuardBackgroundService : Service() {
-  private val serviceScope = CoroutineScope(Dispatchers.Default + Job())
+  private val serviceExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+    Log.e(TAG, "Recovered uncaught KidsGuardBackgroundService coroutine error: ${throwable.message}", throwable)
+  }
+  private val serviceScope = CoroutineScope(Dispatchers.Default + SupervisorJob() + serviceExceptionHandler)
+  internal fun isServiceScopeAlive(): Boolean = serviceScope.isActive
   private var locationManager: LocationManager? = null
   private var bgLocationListener: LocationListener? = null
   private var fusedClient: com.google.android.gms.location.FusedLocationProviderClient? = null
@@ -670,6 +677,7 @@ class KidsGuardBackgroundService : Service() {
   private fun startProtectionLoops() {
     serviceScope.launch {
       // 0. Мгновенный старт сетевого движка из BootPrefs (Device Protected Storage) даже до разблокировки экрана после ребута
+      val wasLockedAtStart = !isDeviceStorageUnlocked()
       val initialBootCfg = com.example.util.BootPrefs.load(applicationContext)
       if (!com.example.location.LiveLocationTracker.isEmulator() &&
           (initialBootCfg.permanentHardwareRole == "CHILD" || initialBootCfg.role == "CHILD")) {
@@ -682,24 +690,48 @@ class KidsGuardBackgroundService : Service() {
         try {
           if (initialBootCfg.pairingCode.length >= 6) {
             com.example.data.cloud.DirectP2pSocketEngine.updateBoundPairingCode(initialBootCfg.pairingCode)
-            com.example.data.cloud.FirestoreCloudBridge.startChildCommandListener(applicationContext, activeChildId, initialBootCfg.pairingCode)
-            com.example.data.cloud.FirestoreCloudBridge.publishConfirmedChildPulse(
-              context = applicationContext,
-              childId = activeChildId,
-              rawPairingCode = initialBootCfg.pairingCode,
-              pulseSource = "FGS_BOOT_START"
-            )
+            if (!wasLockedAtStart) {
+              com.example.data.cloud.FirestoreCloudBridge.startChildCommandListener(applicationContext, activeChildId, initialBootCfg.pairingCode)
+              com.example.data.cloud.FirestoreCloudBridge.publishConfirmedChildPulse(
+                context = applicationContext,
+                childId = activeChildId,
+                rawPairingCode = initialBootCfg.pairingCode,
+                pulseSource = "FGS_BOOT_START"
+              )
+            }
           }
           com.example.data.cloud.DirectP2pSocketEngine.startEngine("CHILD", activeChildId)
           com.example.data.cloud.DirectP2pSocketEngine.ensureConnectedAndWake()
-          com.example.data.cloud.RealtimeCloudRelay.publishChildPong(activeChildId)
-          KidsGuardDnsFilterVpnService.startOrSyncIfPrepared(applicationContext)
+          if (!wasLockedAtStart) {
+            com.example.data.cloud.RealtimeCloudRelay.publishChildPong(activeChildId)
+            KidsGuardDnsFilterVpnService.startOrSyncIfPrepared(applicationContext)
+          }
         } catch (_: Exception) {}
       }
 
-      // Ждём разблокировки хранилища после рестарта телефона, прежде чем обращаться к Room SQLite
+      // Ждём разблокировки хранилища после рестарта телефона, прежде чем обращаться к Room SQLite и Firebase
       while (isActive && !isDeviceStorageUnlocked()) {
         delay(2_000L)
+      }
+
+      // Pro 28 (Bug #4): Если сервис стартовал в Direct Boot до ввода ПИН-кода — после разблокировки
+      // сразу поднимаем Firestore-слушатель, VPN-фильтр и отправляем подтверждённый пульс FGS_UNLOCKED_START!
+      if (wasLockedAtStart && !com.example.location.LiveLocationTracker.isEmulator()) {
+        try {
+          val unlockedBoot = com.example.util.BootPrefs.load(applicationContext)
+          if ((unlockedBoot.permanentHardwareRole == "CHILD" || unlockedBoot.role == "CHILD") &&
+              unlockedBoot.pairingCode.length >= 6) {
+            val unlockCid = activeChildId.takeIf { it > 0L } ?: unlockedBoot.childId.takeIf { it > 0L } ?: 1L
+            com.example.data.cloud.FirestoreCloudBridge.startChildCommandListener(applicationContext, unlockCid, unlockedBoot.pairingCode)
+            com.example.data.cloud.FirestoreCloudBridge.publishConfirmedChildPulse(
+              context = applicationContext,
+              childId = unlockCid,
+              rawPairingCode = unlockedBoot.pairingCode,
+              pulseSource = "FGS_UNLOCKED_START"
+            )
+            KidsGuardDnsFilterVpnService.startOrSyncIfPrepared(applicationContext)
+          }
+        } catch (_: Exception) {}
       }
 
       com.example.util.BootPrefs.clearStalePro95PinLockoutOnce(applicationContext)
@@ -2581,20 +2613,29 @@ class KidsGuardBackgroundService : Service() {
   override fun onDestroy() {
     isRunning = false
     if (instance === this) instance = null
+    // Pro 28 (Bug #6): Обязательно отменяем все корутины serviceScope и останавливаем GPS,
+    // иначе при пересоздании FGS на Xiaomi старые циклы и Room-коллекторы утекают и плодят 125+ потоков!
+    try {
+      stopGpsTracking()
+    } catch (_: Exception) {}
+    try {
+      serviceScope.cancel()
+    } catch (_: Exception) {}
     releaseChildWifiLock()
     cancelDozeStandbyPulse()
     // КРИТИЧНО: НЕ отправляем publishChildOffline при остановке/перезапуске фонового сервиса,
     // так как системный KidsGuardAccessibilityService продолжает держать связь 24/7 и тут же перезапустит FGS!
+    // Pro 28: Все 3 ресивера регистрировались на applicationContext -> отписываем строго с applicationContext!
     try {
-      unregisterReceiver(powerConnectionReceiver)
+      applicationContext.unregisterReceiver(powerConnectionReceiver)
     } catch (_: Exception) {
     }
     try {
-      unregisterReceiver(screenOffReceiver)
+      applicationContext.unregisterReceiver(screenOffReceiver)
     } catch (_: Exception) {
     }
     try {
-      unregisterReceiver(dozeHeartbeatReceiver)
+      applicationContext.unregisterReceiver(dozeHeartbeatReceiver)
     } catch (_: Exception) {
     }
     // Pro 20 / Pro 23: Если фоновый сервис ребёнка был неожиданно выгружен системой (MIUI/PowerKeeper/LMK),
@@ -2657,9 +2698,15 @@ class KidsGuardBackgroundService : Service() {
     @Volatile
     var instance: KidsGuardBackgroundService? = null
 
+    /** Pro 28 (Bug #5): Проверяет, что сервис запущен И его serviceScope активен (не «зомби»). */
+    fun isScopeActive(): Boolean {
+      val running = instance
+      return isRunning && running != null && running.isServiceScopeAlive()
+    }
+
     fun triggerKeepalivePulse(context: Context, childId: Long = 0L, lockNeedsRepair: Boolean = false): Boolean {
       val running = instance
-      if (isRunning && running != null) {
+      if (isRunning && running != null && running.isServiceScopeAlive()) {
         running.runDozeKeepalivePulse(childId, lockNeedsRepair = lockNeedsRepair)
         return true
       }

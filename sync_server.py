@@ -10,8 +10,11 @@ import urllib.parse
 import urllib.request
 
 PORT = int(os.environ.get("KIDSGUARD_PORT") or 3000)
+BIND_HOST = os.environ.get("HOST") or "127.0.0.1"
 DIRECTORY = os.path.dirname(os.path.abspath(__file__)) or "/app/applet"
+PUBLIC_DIR = os.path.join(DIRECTORY, "public")
 SYNC_FILE = os.path.join(DIRECTORY, "sync_data.json")
+MAX_POST_BYTES = 1024 * 1024
 
 BROKERS = [("broker.hivemq.com", 1883), ("broker.emqx.io", 1883)]
 TOPIC_V34 = "kidsguard/eb6ecfcf/v34_p2p"
@@ -216,11 +219,6 @@ def _handle_p2p_packet(topic, raw_json):
                         stale_ids.append(cid)
             for sid in set(stale_ids):
                 LIVE_STATE["childrenById"].pop(sid, None)
-                threading.Thread(
-                    target=publish_mqtt,
-                    args=(f"{TOPIC_V34}/state/{sid}", {"type": "CHILD_DELETE", "id": sid, "ts": now_ms}, True),
-                    daemon=True
-                ).start()
             return
 
         if mtype in ("DIRECT_SCREEN_FRAME", "SCREEN_FRAME") or topic.startswith(f"{TOPIC_V34}/screen/"):
@@ -237,7 +235,7 @@ def _handle_p2p_packet(topic, raw_json):
                 b64 = download_blob(blob_key)
             frame_obj = {
                 "childId": cid,
-                "pairingCode": code or "838-597",
+                "pairingCode": code,
                 "activeAppName": app_name,
                 "base64Bitmap": b64,
                 "ts": ts
@@ -510,7 +508,8 @@ def build_live_snapshot():
 
 class CustomHandler(http.server.SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
-        super().__init__(*args, directory=DIRECTORY, **kwargs)
+        static_dir = PUBLIC_DIR if os.path.isdir(PUBLIC_DIR) else DIRECTORY
+        super().__init__(*args, directory=static_dir, **kwargs)
 
     def log_message(self, format, *args):
         pass
@@ -545,7 +544,12 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
-        length = int(self.headers.get('Content-Length', 0))
+        try:
+            length = int(self.headers.get('Content-Length', 0))
+        except ValueError:
+            return self._send_json(400, {"ok": False, "error": "Invalid Content-Length"})
+        if length < 0 or length > MAX_POST_BYTES:
+            return self._send_json(413, {"ok": False, "error": "Payload too large"})
         body = self.rfile.read(length).decode('utf-8', errors='replace') if length > 0 else '{}'
 
         if parsed.path == '/api/p2p_cmd':
@@ -582,6 +586,7 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
                     "pairing_code": code,
                     "action": action,
                     "data": data,
+                    "cmd_id": f"web_{now_ms}_{secrets.token_hex(4)}",
                     "ts": now_ms
                 }
                 if pwd:
@@ -591,17 +596,17 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
                 return self._send_json(200, {"ok": True, "sent": pkt})
 
             # Phone command (accepts both 'command' and 'action' keys)
-            child_id = int(req.get("childId") or 8)
-            pairing_code = str(req.get("pairingCode") or "838-597").strip()
-            alias_ids = req.get("aliasIds") or [child_id, 1, 2, 8]
+            child_id = int(req.get("childId") or 1)
+            pairing_code = str(req.get("pairingCode") or "").strip()
+            alias_ids = req.get("aliasIds") or [child_id]
             cmd = str(req.get("command") or req.get("action") or "")
             payload = str(req.get("payload") or "")
             if cmd == "LOCK_DEVICE":
                 cmd = "LOCK"
             elif cmd == "UNLOCK_DEVICE":
                 cmd = "UNLOCK"
-            elif cmd == "PLAY_SIREN":
-                cmd = "SIREN"
+            elif cmd in ("PLAY_SIREN", "SIREN"):
+                cmd = "LOUD_RING"
             elif cmd == "SCAN_APPS":
                 cmd = "REQUEST_APPS"
 
@@ -622,8 +627,8 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
                         "timestamp": now_ms,
                         "ts": now_ms
                     }
-                    publish_mqtt(f"{TOPIC_V34}/lock/{int(aid)}", lock_pkt, retain=True)
-                    publish_mqtt(f"{TOPIC_V33}/lock/{int(aid)}", lock_pkt, retain=True)
+                    publish_mqtt(f"{TOPIC_V34}/lock/{int(aid)}", lock_pkt, retain=False)
+                    publish_mqtt(f"{TOPIC_V33}/lock/{int(aid)}", lock_pkt, retain=False)
 
             if cmd == "SOS_EMERGENCY":
                 child_name = str(req.get("childName") or "Ребёнок")
@@ -644,7 +649,7 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
                 with LIVE_LOCK:
                     LIVE_STATE["alerts"].insert(0, alert_pkt)
                 for aid in set(alias_ids):
-                    publish_mqtt(f"{TOPIC_V34}/data/{int(aid)}", alert_pkt, retain=True)
+                    publish_mqtt(f"{TOPIC_V34}/data/{int(aid)}", alert_pkt, retain=False)
                 return self._send_json(200, {"ok": True, "alert": alert_pkt})
 
             if cmd in ("CHILD_PATCH", "GRANT_BONUS_TIME", "UPDATE_SCREEN_LIMIT", "UPDATE_BEDTIME"):
@@ -660,7 +665,7 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
                 for aid in set(alias_ids):
                     patch_pkt = {"type": "CHILD_PATCH", "id": int(aid), "pairingCode": pairing_code, "ts": now_ms}
                     patch_pkt.update(fields)
-                    publish_mqtt(f"{TOPIC_V34}/state/{int(aid)}", patch_pkt, retain=True)
+                    publish_mqtt(f"{TOPIC_V34}/state/{int(aid)}", patch_pkt, retain=False)
                 return self._send_json(200, {"ok": True})
 
             if cmd in ("CHAT_SEND", "CHAT_MESSAGE"):
@@ -680,8 +685,8 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
                 with LIVE_LOCK:
                     LIVE_STATE["chats"].append(chat_pkt)
                 for aid in set(alias_ids):
-                    publish_mqtt(f"{TOPIC_V34}/data/{int(aid)}", chat_pkt, retain=True)
-                    publish_mqtt(f"{TOPIC_V34}/data/chat_{int(aid)}", chat_pkt, retain=True)
+                    publish_mqtt(f"{TOPIC_V34}/data/{int(aid)}", chat_pkt, retain=False)
+                    publish_mqtt(f"{TOPIC_V34}/data/chat_{int(aid)}", chat_pkt, retain=False)
                 return self._send_json(200, {"ok": True, "chat": chat_pkt})
 
             for aid in set(alias_ids):
@@ -830,14 +835,15 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
                 return
 
         if path.endswith('.apk'):
+            safe_apk_name = os.path.basename(path)
             candidates = [
                 os.path.join(DIRECTORY, 'app/build/outputs/apk/debug/app-debug.apk'),
-                os.path.join(DIRECTORY, path.lstrip('/')),
+                os.path.join(PUBLIC_DIR, safe_apk_name),
                 os.path.join(DIRECTORY, 'KidsGuard-latest.apk'),
                 os.path.join(DIRECTORY, '.build-outputs/app-debug.apk'),
             ]
             file_path = next((p for p in candidates if os.path.exists(p)), candidates[0])
-            filename = os.path.basename(path) if path.endswith('.apk') else "KidsGuard-v3.3.36-Pro.99.apk"
+            filename = safe_apk_name if safe_apk_name.endswith('.apk') else "KidsGuard-v3.3.37-Pro.28.apk"
             if self._serve_custom_file(file_path, 'application/vnd.android.package-archive', filename, head_only=head_only):
                 return
 
@@ -863,6 +869,6 @@ class ReusableThreadingTCPServer(socketserver.ThreadingTCPServer):
 if __name__ == "__main__":
     t = threading.Thread(target=mqtt_bridge_worker, daemon=True)
     t.start()
-    with ReusableThreadingTCPServer(("0.0.0.0", PORT), CustomHandler) as httpd:
-        print(f"Serving at http://0.0.0.0:{PORT}", flush=True)
+    with ReusableThreadingTCPServer((BIND_HOST, PORT), CustomHandler) as httpd:
+        print(f"Serving at http://{BIND_HOST}:{PORT}", flush=True)
         httpd.serve_forever()

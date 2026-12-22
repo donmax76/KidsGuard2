@@ -19,13 +19,17 @@ import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.ListenerRegistration
 import com.google.firebase.firestore.Query
+import com.google.firebase.firestore.SetOptions
 import com.google.firebase.firestore.Source
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
@@ -278,22 +282,38 @@ object FirestoreCloudBridge {
     "NETWORK_LOC_ON", "NETWORK_LOC_OFF",
     "TOGGLE_SYSTEM_LOCATION", "PROTECT_SETTINGS_ON", "PROTECT_SETTINGS_OFF",
     "ALLOW_PIN_UNLOCK_ON", "ALLOW_PIN_UNLOCK_OFF",
-    "A11Y_TAMPER_SHIELD_ON", "A11Y_TAMPER_SHIELD_OFF"
+    "A11Y_TAMPER_SHIELD_ON", "A11Y_TAMPER_SHIELD_OFF",
+    "CLEAR_DEBUG_LOGS", "SET_REMOTE_LOGGING"
   )
 
   @Volatile private var consecutivePulseFailures: Int = 0
   @Volatile private var lastNetworkChannelResetMs: Long = 0L
   private val networkResetInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
 
+  /**
+   * Pro 28 (Bug #2): Проверяем, является ли исключение отменой корутины (НЕ сетевым сбоем).
+   */
+  internal fun isPulseCancellationError(error: Throwable): Boolean {
+    return error is CancellationException ||
+      error.cause is CancellationException ||
+      shouldIgnoreFirestoreLogError(error)
+  }
+
   internal fun shouldResetFirestoreNetworkChannel(
     networkSwitched: Boolean,
     consecutiveFailures: Int,
     nowMs: Long,
     lastResetMs: Long,
-    cooldownMs: Long = 25_000L
+    cooldownMs: Long = 25_000L,
+    lastConfirmedPulseMs: Long = 0L,
+    recentHealthyWindowMs: Long = 30_000L
   ): Boolean {
     if (!networkSwitched && consecutiveFailures < 2) return false
     if (lastResetMs > 0L && (nowMs - lastResetMs) < cooldownMs) return false
+    // Pro 28 (Bug #2): Не сносим живой gRPC-канал на ложных сбоях, если свежий пульс прошёл < 30с назад
+    if (!networkSwitched && lastConfirmedPulseMs > 0L && (nowMs - lastConfirmedPulseMs) in 0L until recentHealthyWindowMs) {
+      return false
+    }
     return true
   }
 
@@ -474,7 +494,8 @@ object FirestoreCloudBridge {
         networkSwitched = false,
         consecutiveFailures = consecutivePulseFailures,
         nowMs = now,
-        lastResetMs = lastNetworkChannelResetMs
+        lastResetMs = lastNetworkChannelResetMs,
+        lastConfirmedPulseMs = lastConfirmedCloudPulseMs
       )
     ) {
       return false
@@ -496,6 +517,8 @@ object FirestoreCloudBridge {
         source = role
       )
       true
+    } catch (ce: CancellationException) {
+      throw ce
     } catch (e: Exception) {
       Log.w(TAG, "resetNetworkChannelIfNeeded($reason) error: ${e.message}")
       false
@@ -522,7 +545,8 @@ object FirestoreCloudBridge {
             networkSwitched = networkSwitched,
             consecutiveFailures = consecutivePulseFailures,
             nowMs = now,
-            lastResetMs = lastNetworkChannelResetMs
+            lastResetMs = lastNetworkChannelResetMs,
+            lastConfirmedPulseMs = lastConfirmedCloudPulseMs
           )
         ) {
           resetNetworkChannelIfNeeded(appCtx, reason, force = true)
@@ -530,7 +554,7 @@ object FirestoreCloudBridge {
         verifyOrRetryConnection(appCtx, force = networkSwitched)
         val normCode = normalizePairingCode(rawPairingCode.ifBlank { BootPrefs.getPairingCode(appCtx) })
         if (childId > 0L && normCode.isNotBlank() && DirectP2pSocketEngine.currentRole == "CHILD") {
-          startChildCommandListener(appCtx, childId, normCode, forceRestart = true)
+          startChildCommandListener(appCtx, childId, normCode, forceRestart = networkSwitched)
           if (DirectP2pSocketEngine.isChildNetworkAllowedNow()) {
             publishConfirmedChildPulse(
               context = appCtx,
@@ -540,6 +564,8 @@ object FirestoreCloudBridge {
             )
           }
         }
+      } catch (ce: CancellationException) {
+        throw ce
       } catch (e: Exception) {
         Log.w(TAG, "onNetworkChangedForRecovery($reason) error: ${e.message}")
       }
@@ -571,6 +597,8 @@ object FirestoreCloudBridge {
       } else {
         Log.w(TAG, "Firestore connection probe failed: $label")
       }
+    } catch (ce: CancellationException) {
+      throw ce
     } catch (e: Exception) {
       val msg = e.message.orEmpty()
       val (ok, label) = shouldMarkCloudConnectedAfterProbe(timedOut = false, errorMessage = msg)
@@ -664,8 +692,8 @@ object FirestoreCloudBridge {
     val (drainTimeoutMs, writeTimeoutMs) = computePulseTimeoutBudgetMs(fastWatchdogMode)
 
     // Pro 19 / Pro 26: В обычном режиме разбираем очередь команд ДО записи пульса (чтобы не перетереть LOCK).
-    // В fastWatchdogMode (8.5с WakeLock) пишем пульс ПЕРВЫМ, чтобы Watchdog гарантированно успел обновить онлайн-статус,
-    // а очередь команд разбираем сразу следом в оставшемся бюджете!
+    // В fastWatchdogMode (8.5с WakeLock) пишем пульс ПЕРВЫМ через SetOptions.merge() без перезаписи
+    // родительских тумблеров, а очередь команд разбираем сразу следом в оставшемся бюджете!
     if (!skipCommandDrain && !fastWatchdogMode) {
       drainPendingCommandsOnce(appCtx, childId, normCode, timeoutMs = drainTimeoutMs)
     }
@@ -698,7 +726,9 @@ object FirestoreCloudBridge {
     val lockUpdatedByRole = BootPrefs.getDeviceLockUpdatedByRole(appCtx)
     val gpsEnabledNow = com.example.location.LiveLocationTracker.isGpsTrackingAllowed
     val netLocEnabledNow = com.example.location.LiveLocationTracker.isNetworkLocationAllowed
-    val geoUpdatedAtMs = BootPrefs.getGeoConfigUpdatedAtMs(appCtx).takeIf { it > 0L } ?: nowClientMs
+    // Pro 28: Не подставляем nowClientMs при 0L — иначе устаревшие дефолтные тумблеры ребёнка
+    // могут перетереть более свежие переключатели родителя!
+    val geoUpdatedAtMs = BootPrefs.getGeoConfigUpdatedAtMs(appCtx).coerceAtLeast(0L)
     val gpsDiagCodeNow = com.example.location.LiveLocationTracker.lastGpsDiagCode.take(48)
     val gpsDiagLabelNow = com.example.location.LiveLocationTracker.lastGpsDiagLabel.take(160)
 
@@ -729,12 +759,6 @@ object FirestoreCloudBridge {
       "networkType" to health.networkType,
       "activeAppName" to activeApp,
       "standbyText" to standbyDesc,
-      "isDeviceLocked" to BootPrefs.isDeviceLocked(appCtx),
-      "lockUpdatedAtMs" to lockUpdatedAtMs,
-      "lockUpdatedByRole" to lockUpdatedByRole,
-      "gpsTrackingEnabled" to gpsEnabledNow,
-      "networkLocationEnabled" to netLocEnabledNow,
-      "geoConfigUpdatedAtMs" to geoUpdatedAtMs,
       "gpsDiagCode" to gpsDiagCodeNow,
       "gpsDiagLabel" to gpsDiagLabelNow,
       "activeBroker" to activeBroker,
@@ -753,6 +777,17 @@ object FirestoreCloudBridge {
       "lastExitAtMs" to health.lastExitAtMs,
       "pulseSource" to pulseSource.take(48)
     )
+    // Pro 28: В fastWatchdogMode (до разбора команд) НЕ перезаписываем родительские тумблеры LOCK/GPS!
+    if (!fastWatchdogMode && lockUpdatedAtMs > 0L) {
+      payload["isDeviceLocked"] = BootPrefs.isDeviceLocked(appCtx)
+      payload["lockUpdatedAtMs"] = lockUpdatedAtMs
+      payload["lockUpdatedByRole"] = lockUpdatedByRole
+    }
+    if (!fastWatchdogMode && geoUpdatedAtMs > 0L) {
+      payload["gpsTrackingEnabled"] = gpsEnabledNow
+      payload["networkLocationEnabled"] = netLocEnabledNow
+      payload["geoConfigUpdatedAtMs"] = geoUpdatedAtMs
+    }
     if (hasValidLastLoc) {
       payload["lastLat"] = lastLat
       payload["lastLng"] = lastLng
@@ -767,7 +802,7 @@ object FirestoreCloudBridge {
       val res = withTimeoutOrNull(writeTimeoutMs) {
         db.collection(COLLECTION_DEVICES)
           .document(normCode)
-          .set(payload)
+          .set(payload, SetOptions.merge())
           .awaitResult()
         true
       }
@@ -775,7 +810,13 @@ object FirestoreCloudBridge {
         writeFailReason = "таймаут ${writeTimeoutMs}мс"
       }
       res == true
+    } catch (ce: CancellationException) {
+      // Pro 28 (Bug #2): Отмена корутины — НЕ сетевой сбой! Не инкрементируем consecutivePulseFailures и не сносим gRPC!
+      throw ce
     } catch (e: Exception) {
+      if (isPulseCancellationError(e)) {
+        throw CancellationException("Firestore pulse cancelled", e)
+      }
       writeFailReason = "${e.javaClass.simpleName}: ${e.message?.take(80) ?: "error"}"
       logStructuredFirestoreError(e, OperationType.WRITE, path)
       false
@@ -824,7 +865,8 @@ object FirestoreCloudBridge {
           networkSwitched = false,
           consecutiveFailures = consecutivePulseFailures,
           nowMs = System.currentTimeMillis(),
-          lastResetMs = lastNetworkChannelResetMs
+          lastResetMs = lastNetworkChannelResetMs,
+          lastConfirmedPulseMs = lastConfirmedCloudPulseMs
         )
       ) {
         bridgeScope.launch {
@@ -935,6 +977,8 @@ object FirestoreCloudBridge {
         if (!ok) return false
       }
       true
+    } catch (ce: CancellationException) {
+      throw ce
     } catch (e: Exception) {
       logStructuredFirestoreError(e, OperationType.CREATE, path)
       false
@@ -963,15 +1007,20 @@ object FirestoreCloudBridge {
       "createdAt" to FieldValue.serverTimestamp()
     )
     try {
-      withTimeoutOrNull(6_000L) {
+      val committed = withTimeoutOrNull(6_000L) {
         db.collection(COLLECTION_DEVICES)
           .document(normCode)
           .collection(SUBCOL_DIAGNOSTICS)
           .document(eventId)
           .set(doc)
           .awaitResult()
+        true
+      } == true
+      if (committed) {
+        XiaomiDiagnosticsHelper.markDiagnosticEventUploaded(context, health.lastExitAtMs)
       }
-      XiaomiDiagnosticsHelper.markDiagnosticEventUploaded(context, health.lastExitAtMs)
+    } catch (ce: CancellationException) {
+      throw ce
     } catch (e: Exception) {
       logStructuredFirestoreError(e, OperationType.CREATE, path)
     }
@@ -1008,12 +1057,14 @@ object FirestoreCloudBridge {
           status = "WARNING",
           source = "CHILD"
         )
-        // Pro 19: При ошибке Firestore SDK навсегда закрывает SnapshotListener —
-        // сбрасываем ссылку и автоматически переподписываемся после короткой паузы!
+        // Pro 19 / Pro 28: При ошибке Firestore SDK навсегда закрывает SnapshotListener —
+        // сбрасываем ссылку и автоматически переподписываемся после паузы (учитываем permanentHardwareRole!).
         stopChildCommandListener()
         bridgeScope.launch {
           kotlinx.coroutines.delay(5_000L)
-          if (BootPrefs.load(appCtx).role == "CHILD" && DirectP2pSocketEngine.isChildNetworkAllowedNow()) {
+          val bootNow = BootPrefs.load(appCtx)
+          val isChildNow = bootNow.role == "CHILD" || bootNow.permanentHardwareRole == "CHILD"
+          if (isChildNow && DirectP2pSocketEngine.isChildNetworkAllowedNow()) {
             startChildCommandListener(appCtx, childId, normCode, forceRestart = true)
             drainPendingCommandsOnce(appCtx, childId, normCode)
           }
@@ -1104,6 +1155,8 @@ object FirestoreCloudBridge {
         }
       }
       executed
+    } catch (ce: CancellationException) {
+      throw ce
     } catch (e: Exception) {
       logStructuredFirestoreError(e, OperationType.LIST, path)
       0
@@ -1119,6 +1172,9 @@ object FirestoreCloudBridge {
     data: Map<String, Any>,
     superseded: Boolean = false
   ): Boolean {
+    if (processedCommandIds.size > 500) {
+      processedCommandIds.clear()
+    }
     if (!processedCommandIds.add(cmdId)) return false
     val command = (data["command"] as? String)?.trim().orEmpty()
     val payload = (data["payload"] as? String).orEmpty()
@@ -1358,15 +1414,14 @@ object FirestoreCloudBridge {
           val createdMs = latest.getLong("createdClientMs") ?: System.currentTimeMillis()
           val note = latest.getString("resultNote").orEmpty()
           if (cmd.isNotBlank() && status.isNotBlank()) {
-            val updatedMap = HashMap(_queuedCommandByChildFlow.value)
-            updatedMap[childId] = QueuedCommandUiState(
+            val newUiState = QueuedCommandUiState(
               commandId = latest.id,
               command = cmd,
               status = status,
               updatedAtMs = createdMs,
               labelRu = formatCommandStatusRu(cmd, status, note)
             )
-            _queuedCommandByChildFlow.value = updatedMap
+            _queuedCommandByChildFlow.update { it + (childId to newUiState) }
             val cmdFingerprint = "${latest.id}|$status"
             if (lastLoggedParentCmdStatusByChild[childId] != cmdFingerprint) {
               lastLoggedParentCmdStatusByChild[childId] = cmdFingerprint
@@ -1391,6 +1446,7 @@ object FirestoreCloudBridge {
         .addSnapshotListener { snap, err ->
           if (err != null) {
             Log.w(TAG, "Parent location history listener notice ($locPath): ${err.message}")
+            parentLocListeners.remove(listenerKey)?.let { try { it.remove() } catch (_: Exception) {} }
             return@addSnapshotListener
           }
           if (snap == null || snap.isEmpty) return@addSnapshotListener
@@ -1859,15 +1915,14 @@ object FirestoreCloudBridge {
       connectionVerified = true
       _cloudConnectedFlow.value = true
       _cloudDiagnosticStatusFlow.value = "OK"
-      val updatedMap = HashMap(_queuedCommandByChildFlow.value)
-      updatedMap[childId] = QueuedCommandUiState(
+      val queuedState = QueuedCommandUiState(
         commandId = cmdId,
         command = cleanCmd,
         status = "PENDING",
         updatedAtMs = now,
         labelRu = formatCommandStatusRu(cleanCmd, "PENDING", "")
       )
-      _queuedCommandByChildFlow.value = updatedMap
+      _queuedCommandByChildFlow.update { it + (childId to queuedState) }
     }
     return ok
   }
@@ -1910,6 +1965,31 @@ object FirestoreCloudBridge {
       "EXPIRED" -> "⌛ $cmdRu — срок ожидания истёк"
       else -> "$cmdRu ($status)"
     }
+  }
+
+  /**
+   * Pro 28: Снимает все 3 активных слушателя Firestore для удалённого ребёнка, чтобы они не утекали.
+   */
+  fun stopParentListenersForChild(childId: Long) {
+    val prefix = "${childId}_"
+    for (key in parentPresenceListeners.keys.toList()) {
+      if (key.startsWith(prefix)) {
+        parentPresenceListeners.remove(key)?.let { try { it.remove() } catch (_: Exception) {} }
+      }
+    }
+    for (key in parentCmdListeners.keys.toList()) {
+      if (key.startsWith(prefix)) {
+        parentCmdListeners.remove(key)?.let { try { it.remove() } catch (_: Exception) {} }
+      }
+    }
+    for (key in parentLocListeners.keys.toList()) {
+      if (key.startsWith(prefix)) {
+        parentLocListeners.remove(key)?.let { try { it.remove() } catch (_: Exception) {} }
+      }
+    }
+    _xiaomiHealthByChildFlow.update { it - childId }
+    _queuedCommandByChildFlow.update { it - childId }
+    _brokerRendezvousByChildFlow.update { it - childId }
   }
 
   fun stopAllListeners() {

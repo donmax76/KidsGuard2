@@ -32,6 +32,8 @@ class KidsGuardApplication : Application() {
       val isChild = boot.permanentHardwareRole == "CHILD" || boot.role == "CHILD"
       if (!isChild) return
 
+      com.example.util.XiaomiDiagnosticsHelper.logLatestExitReasonToDebuggerOnce(appCtx)
+
       val childId = boot.childId.takeIf { it > 0L } ?: 1L
       DirectP2pSocketEngine.setAllowMobileData(boot.allowMobileData, "APP_BOOT")
       if (boot.pairingCode.length >= 6) {

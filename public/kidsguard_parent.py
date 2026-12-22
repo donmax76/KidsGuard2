@@ -45,7 +45,7 @@ import webbrowser
 from datetime import datetime
 
 APP_NAME = "KidsGuard Родитель"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 COMPAT_VERSION = "3.3.35 Pro.81"
 
 TOPIC_V34 = "kidsguard/eb6ecfcf/v34_p2p"
@@ -78,7 +78,7 @@ DB_FILE = os.path.join(DATA_DIR, "history.db")
 
 DEFAULT_CONFIG = {
     "parent_name": "Родитель",
-    "phone_pairing_code": "838-597",
+    "phone_pairing_code": "",
     "pc_pairing_code": "101-701",
     "pc_lan_ip": "",
     "pc_lan_port": 8765,
@@ -230,6 +230,22 @@ class LocalHistoryArchive:
                 ).fetchall()
                 items = [dict(r) for r in reversed(rows)]
                 return items
+            finally:
+                conn.close()
+
+    def clear_chats(self, source=None, before_ts=0):
+        with self.lock:
+            conn = self._connect()
+            try:
+                if source and before_ts > 0:
+                    conn.execute("DELETE FROM chat_messages WHERE UPPER(source)=UPPER(?) AND ts <= ?", (source, int(before_ts)))
+                elif source:
+                    conn.execute("DELETE FROM chat_messages WHERE UPPER(source)=UPPER(?)", (source,))
+                elif before_ts > 0:
+                    conn.execute("DELETE FROM chat_messages WHERE ts <= ?", (int(before_ts),))
+                else:
+                    conn.execute("DELETE FROM chat_messages")
+                conn.commit()
             finally:
                 conn.close()
 
@@ -862,6 +878,8 @@ class ParentSyncEngine:
         self.pc_chat_tray_override = None
         self.pc_chat_tray_override_until = 0.0
         self.pc_chat_messages = []
+        self.pc_chat_cleared_at = 0
+        self.phone_chat_cleared_at = 0
 
     def get_config(self):
         with self.cfg_lock:
@@ -1005,14 +1023,18 @@ class ParentSyncEngine:
 
         # --- PC_STATE ---
         if mtype == "PC_STATE" or "/pc_state/" in topic:
-            if want_pc_code and code and code.replace("-", "") != want_pc_code.replace("-", ""):
+            topic_room = topic.rsplit("/", 1)[-1].strip() if "/pc_state/" in topic else ""
+            eff_code = code or topic_room
+            if want_pc_code and eff_code and eff_code.replace("-", "") != want_pc_code.replace("-", ""):
                 return
             self._ingest_pc_state(msg, now_ms)
             return
 
         # --- PC_SCREEN ---
         if mtype == "PC_SCREEN" or "/pc_screen/" in topic:
-            if want_pc_code and code and code.replace("-", "") != want_pc_code.replace("-", ""):
+            topic_room = topic.rsplit("/", 1)[-1].strip() if "/pc_screen/" in topic else ""
+            eff_code = code or topic_room
+            if want_pc_code and eff_code and eff_code.replace("-", "") != want_pc_code.replace("-", ""):
                 return
             b64 = str(msg.get("screen_b64") or msg.get("b64") or "")
             if b64:
@@ -1039,6 +1061,18 @@ class ParentSyncEngine:
                     self.pc_stream_fps = round(len(self.pc_stream_frame_times) / 5.0, 1)
             return
 
+        # --- PC_CHAT_CLEAR ---
+        if mtype == "PC_CHAT_CLEAR":
+            if want_pc_code and code and code.replace("-", "") != want_pc_code.replace("-", ""):
+                return
+            clr_ts = int(msg.get("cleared_at") or msg.get("clearedAt") or msg.get("ts") or now_ms)
+            with self.state_lock:
+                if clr_ts > self.pc_chat_cleared_at:
+                    self.pc_chat_cleared_at = clr_ts
+                self.pc_chat_messages = [m for m in self.pc_chat_messages if int(m.get("ts") or 0) > self.pc_chat_cleared_at]
+            self.archive.clear_chats(source="PC", before_ts=clr_ts)
+            return
+
         # --- PC_CHAT ---
         if mtype == "PC_CHAT" or "/pc_chat/" in topic:
             if want_pc_code and code and code.replace("-", "") != want_pc_code.replace("-", ""):
@@ -1049,6 +1083,8 @@ class ParentSyncEngine:
             win_user = str(cm.get("user") or "").strip()
             mid = str(cm.get("id") or f"pc_{cm.get('ts') or now_ms}")
             ts = int(cm.get("ts") or now_ms)
+            if self.pc_chat_cleared_at > 0 and ts <= self.pc_chat_cleared_at:
+                return
             if txt:
                 role = "PARENT" if sender == "PARENT" else "CHILD"
                 sname = "Родитель → ПК" if role == "PARENT" else (f"ПК · {win_user}" if win_user else "ПК ребёнка")
@@ -1066,6 +1102,28 @@ class ParentSyncEngine:
                 if is_new and role == "CHILD" and ts >= self.started_at_ms - 10_000:
                     self._notify_user(f"Сообщение с ПК ({win_user or 'Ребёнок'})", txt, is_urgent=False)
             return
+
+        # --- PHONE PACKET CODE FILTER ---
+        want_phone_norm = re.sub(r"[^A-Za-z0-9]", "", str(cfg.get("phone_pairing_code") or "")).upper()
+        pkt_code_norm = re.sub(r"[^A-Za-z0-9]", "", code).upper()
+        if len(want_phone_norm) >= 6:
+            if pkt_code_norm:
+                if pkt_code_norm != want_phone_norm:
+                    return
+            else:
+                pkt_cid = int(msg.get("childId") or msg.get("id") or 0)
+                if mtype in ("CHILD_STATE", "CHILD_PATCH") or topic.startswith(f"{TOPIC_V34}/state/"):
+                    return
+                if pkt_cid > 0:
+                    with self.state_lock:
+                        known_ch = self.children_by_id.get(pkt_cid)
+                    if not known_ch:
+                        return
+                    known_norm = re.sub(r"[^A-Za-z0-9]", "", str(known_ch.get("pairingCode") or "")).upper()
+                    if known_norm != want_phone_norm:
+                        return
+                elif mtype in ("APPS_LIST", "RULES_LIST", "CHAT", "CHAT_CLEAR", "ALERT"):
+                    return
 
         # --- LOCK_STATE ---
         if mtype == "LOCK_STATE" or topic.startswith(f"{TOPIC_V34}/lock/"):
@@ -1184,6 +1242,19 @@ class ParentSyncEngine:
                     self.rules = rules
             return
 
+        # --- CHAT_CLEAR ---
+        if mtype == "CHAT_CLEAR":
+            clr_ts = int(msg.get("clearedAt") or msg.get("cleared_at") or msg.get("timestamp") or now_ms)
+            clear_pc = bool(msg.get("clearPc", False))
+            with self.state_lock:
+                if clr_ts > self.phone_chat_cleared_at:
+                    self.phone_chat_cleared_at = clr_ts
+                if clear_pc and clr_ts > self.pc_chat_cleared_at:
+                    self.pc_chat_cleared_at = clr_ts
+                    self.pc_chat_messages = [m for m in self.pc_chat_messages if int(m.get("ts") or 0) > self.pc_chat_cleared_at]
+            self.archive.clear_chats(source=None if clear_pc else "PHONE", before_ts=clr_ts)
+            return
+
         # --- CHAT ---
         if mtype == "CHAT":
             txt = str(msg.get("messageText") or msg.get("text") or "").strip()
@@ -1193,6 +1264,10 @@ class ParentSyncEngine:
             mid = str(msg.get("id") or f"chat_{ts}")
             is_att = bool(msg.get("isAttentionSignal") or msg.get("isAttentionGrabber", False))
             src = "PC" if ("ПК" in sname or "💻" in sname) else "PHONE"
+            if src == "PHONE" and self.phone_chat_cleared_at > 0 and ts <= self.phone_chat_cleared_at:
+                return
+            if src == "PC" and self.pc_chat_cleared_at > 0 and ts <= self.pc_chat_cleared_at:
+                return
             is_new = self.archive.add_chat(mid, src, role, sname, txt, ts, is_att)
             if is_new and role == "CHILD" and ts >= self.started_at_ms - 10_000:
                 self._notify_user(f"Новое сообщение: {sname}", txt, is_urgent=is_att)
@@ -1269,8 +1344,13 @@ class ParentSyncEngine:
                     if conv:
                         self.archive.upsert_pc_daily_activity(str(d_str), conv)
 
-        # Sync PC chat history included in PC_STATE
-        raw_chat = ps.get("chat_messages") or []
+        # Sync PC chat history and cleared_at included in PC_STATE
+        remote_cleared_at = int(ps.get("chat_cleared_at") or 0)
+        if remote_cleared_at > self.pc_chat_cleared_at:
+            self.pc_chat_cleared_at = remote_cleared_at
+            self.archive.clear_chats(source="PC", before_ts=remote_cleared_at)
+
+        raw_chat = ps.get("chat_messages")
         if isinstance(raw_chat, list):
             for cm in raw_chat:
                 if not isinstance(cm, dict):
@@ -1281,6 +1361,8 @@ class ParentSyncEngine:
                 sender = str(cm.get("sender") or "PC").upper()
                 win_user = str(cm.get("user") or "").strip()
                 ts = int(cm.get("ts") or now_ms)
+                if self.pc_chat_cleared_at > 0 and ts <= self.pc_chat_cleared_at:
+                    continue
                 mid = str(cm.get("id") or f"pc_{ts}_{hashlib.md5(txt.encode('utf-8')).hexdigest()[:6]}")
                 role = "PARENT" if sender == "PARENT" else "CHILD"
                 sname = "Родитель → ПК" if role == "PARENT" else (f"ПК · {win_user}" if win_user else "ПК ребёнка")
@@ -1295,19 +1377,28 @@ class ParentSyncEngine:
                 ps_copy["chat_tray_enabled"] = self.pc_chat_tray_override
             self.pc_state = ps_copy
             self.pc_state_ts = now_ms
-            if isinstance(raw_chat, list) and raw_chat:
-                seen = {m["id"]: m for m in self.pc_chat_messages}
-                for cm in raw_chat:
-                    if isinstance(cm, dict) and cm.get("text"):
-                        mid = str(cm.get("id") or f"pc_{cm.get('ts') or now_ms}")
-                        seen[mid] = {
-                            "id": mid,
-                            "sender": str(cm.get("sender") or "PC").upper(),
-                            "user": str(cm.get("user") or ""),
-                            "text": str(cm.get("text") or ""),
-                            "ts": int(cm.get("ts") or now_ms),
-                        }
-                self.pc_chat_messages = sorted(seen.values(), key=lambda x: x["ts"])[-60:]
+            if isinstance(raw_chat, list):
+                if not raw_chat and remote_cleared_at >= self.pc_chat_cleared_at and remote_cleared_at > 0:
+                    self.pc_chat_messages = []
+                else:
+                    seen = {
+                        m["id"]: m for m in self.pc_chat_messages
+                        if int(m.get("ts") or 0) > self.pc_chat_cleared_at
+                    }
+                    for cm in raw_chat:
+                        if isinstance(cm, dict) and cm.get("text"):
+                            c_ts = int(cm.get("ts") or now_ms)
+                            if self.pc_chat_cleared_at > 0 and c_ts <= self.pc_chat_cleared_at:
+                                continue
+                            mid = str(cm.get("id") or f"pc_{c_ts}")
+                            seen[mid] = {
+                                "id": mid,
+                                "sender": str(cm.get("sender") or "PC").upper(),
+                                "user": str(cm.get("user") or ""),
+                                "text": str(cm.get("text") or ""),
+                                "ts": c_ts,
+                            }
+                    self.pc_chat_messages = sorted(seen.values(), key=lambda x: x["ts"])[-60:]
 
             # Remember PC local IP automatically if not set
             lip = str(ps.get("local_ip") or "").strip()
@@ -1498,6 +1589,7 @@ class ParentSyncEngine:
         if self.pc_lan_cookie:
             headers["Cookie"] = self.pc_lan_cookie
         if self.pc_lan_csrf:
+            headers["X-CSRF"] = self.pc_lan_csrf
             headers["X-CSRF-Token"] = self.pc_lan_csrf
         body = None
         if data_obj is not None:
@@ -1515,6 +1607,7 @@ class ParentSyncEngine:
                 if self._pc_lan_login(base):
                     headers["Cookie"] = self.pc_lan_cookie
                     if self.pc_lan_csrf:
+                        headers["X-CSRF"] = self.pc_lan_csrf
                         headers["X-CSRF-Token"] = self.pc_lan_csrf
                     try:
                         req2 = urllib.request.Request(f"{base}{path}", data=body, headers=headers, method=method)
@@ -1588,7 +1681,7 @@ class ParentSyncEngine:
         # 2. Always also publish over P2P/VPS for critical mutations or if LAN didn't confirm
         if not lan_res or action in (
             "/api/sync", "/api/stream_start", "/api/stream_stop",
-            "/api/chat/send", "/api/chat/config",
+            "/api/chat/send", "/api/chat/config", "/api/chat/clear",
             "/api/add", "/api/toggle", "/api/delete", "/api/fulllock", "/api/full_lock",
             "/api/fulllock_schedule", "/api/close_tab", "/api/block_tab", "/api/kill_proc"
         ):
@@ -1597,6 +1690,7 @@ class ParentSyncEngine:
                 "pairing_code": code,
                 "action": action,
                 "data": data_obj,
+                "cmd_id": f"win_{now_ms}_{secrets.token_hex(4)}",
                 "ts": now_ms,
             }
             if pwd:
@@ -1613,7 +1707,7 @@ class ParentSyncEngine:
         now_ms = int(time.time() * 1000)
         cfg = self.get_config()
         cid = int(child_id or 8)
-        pcode = str(extra.get("pairingCode") or cfg.get("phone_pairing_code") or "838-597").strip()
+        pcode = str(extra.get("pairingCode") or cfg.get("phone_pairing_code") or "").strip()
         alias_ids = sorted(set([cid] + list(extra.get("aliasIds") or [])))
         if not alias_ids:
             alias_ids = [cid]
@@ -1719,7 +1813,7 @@ class ParentSyncEngine:
 
         if tgt in ("PHONE", "BOTH"):
             cid = int(child_id or 8)
-            pcode = str(pairing_code or cfg.get("phone_pairing_code") or "838-597").strip()
+            pcode = str(pairing_code or cfg.get("phone_pairing_code") or "").strip()
             aids = sorted(set([cid] + list(alias_ids or [])))
             mid = f"win_ph_{now_ms}"
             pkt = {
@@ -1736,8 +1830,10 @@ class ParentSyncEngine:
             }
             self.archive.add_chat(mid, "PHONE", "PARENT", parent_name, txt, now_ms, bool(attention))
             for aid in aids:
-                self.publish_all(f"{TOPIC_V34}/data/{aid}", pkt, retain=True)
-                self.publish_all(f"{TOPIC_V34}/data/chat_{aid}", pkt, retain=True)
+                self.publish_all(f"{TOPIC_V34}/data/chat_{aid}", pkt, retain=False)
+            clean_code = "".join(ch for ch in pcode if ch.isdigit())
+            if len(clean_code) >= 4:
+                self.publish_all(f"{TOPIC_V34}/data/chat_code_{clean_code}", pkt, retain=False)
 
         if tgt in ("PC", "BOTH"):
             mid = f"win_pc_{now_ms}"
@@ -1746,39 +1842,101 @@ class ParentSyncEngine:
                 self.pc_chat_messages.append({
                     "id": mid,
                     "sender": "PARENT",
-                    "user": "",
+                    "user": parent_name,
                     "text": txt,
                     "ts": now_ms,
                 })
                 self.pc_chat_messages = self.pc_chat_messages[-60:]
-            self.send_pc_cmd("/api/chat/send", {"text": txt, "sender": parent_name})
+            self.send_pc_cmd("/api/chat/send", {
+                "id": mid,
+                "text": txt,
+                "sender_name": parent_name,
+                "ts": now_ms,
+            })
 
         return {"ok": True}
+
+    def clear_chat(self, scope="ALL", child_id=8, pairing_code="", alias_ids=None):
+        """Полная синхронная очистка чата у родителя, на телефоне ребёнка и на детском ПК."""
+        cfg = self.get_config()
+        now_ms = int(time.time() * 1000)
+        sc = str(scope or "ALL").upper()  # ALL | PC | PHONE
+
+        if sc in ("PHONE", "ALL"):
+            cid = int(child_id or 8)
+            pcode = str(pairing_code or cfg.get("phone_pairing_code") or "").strip()
+            aids = sorted(set([cid] + list(alias_ids or [])))
+            with self.state_lock:
+                self.phone_chat_cleared_at = max(self.phone_chat_cleared_at, now_ms)
+            self.archive.clear_chats(source="PHONE")
+            clr_pkt = {
+                "type": "CHAT_CLEAR",
+                "childId": cid,
+                "pairingCode": pcode,
+                "clearedAt": now_ms,
+                "clearPc": (sc == "ALL"),
+                "timestamp": now_ms,
+            }
+            for aid in aids:
+                # Затираем возможные старые retained-пакеты и рассылаем CHAT_CLEAR
+                self.publish_all(f"{TOPIC_V34}/data/chat_{aid}", "", retain=True)
+                self.publish_all(f"{TOPIC_V34}/data/chat_{aid}", clr_pkt, retain=False)
+            clean_code = "".join(ch for ch in pcode if ch.isdigit())
+            if len(clean_code) >= 4:
+                self.publish_all(f"{TOPIC_V34}/data/chat_code_{clean_code}", "", retain=True)
+                self.publish_all(f"{TOPIC_V34}/data/chat_code_{clean_code}", clr_pkt, retain=False)
+
+        if sc in ("PC", "ALL"):
+            with self.state_lock:
+                self.pc_chat_cleared_at = max(self.pc_chat_cleared_at, now_ms)
+                self.pc_chat_messages = []
+            self.archive.clear_chats(source="PC")
+            self.send_pc_cmd("/api/chat/clear", {"cleared_at": now_ms})
+
+        if sc == "ALL":
+            self.archive.clear_chats()
+
+        return {"ok": True, "cleared_at": now_ms}
 
     def build_snapshot(self):
         now_ms = int(time.time() * 1000)
         cfg = self.get_config()
+        want_phone_norm = re.sub(r"[^A-Za-z0-9]", "", str(cfg.get("phone_pairing_code") or "")).upper()
         with self.state_lock:
-            # Deduplicate children by pairingCode or normalized custom name
+            # Deduplicate children strictly by pairingCode (only fallback to name if no real code exists)
             groups = []
             for cid, ch in self.children_by_id.items():
-                code = str(ch.get("pairingCode") or f"id_{cid}").strip()
+                raw_code = str(ch.get("pairingCode") or "").strip()
+                norm_code = re.sub(r"[^A-Za-z0-9]", "", raw_code).upper()
+                if len(want_phone_norm) >= 6 and norm_code != want_phone_norm:
+                    continue
+                code = raw_code or f"id_{cid}"
+                has_real_code = len(norm_code) >= 6
                 norm_name = str(ch.get("name") or "").strip().lower()
                 is_custom = len(norm_name) >= 2 and norm_name not in ("ребёнок", "ребенок", "child", "test")
                 matched = None
                 for g in groups:
-                    if code in g["codes"] or (is_custom and norm_name in g["names"]):
+                    if has_real_code and g["has_real_code"]:
+                        if norm_code in g["norm_codes"]:
+                            matched = g
+                            break
+                    elif code in g["codes"] or (not has_real_code and not g["has_real_code"] and is_custom and norm_name in g["names"]):
                         matched = g
                         break
                 if not matched:
                     groups.append({
                         "codes": {code},
+                        "norm_codes": {norm_code} if has_real_code else set(),
+                        "has_real_code": has_real_code,
                         "names": {norm_name} if is_custom else set(),
                         "ids": [cid],
                         "best": dict(ch),
                     })
                 else:
                     matched["codes"].add(code)
+                    if has_real_code:
+                        matched["norm_codes"].add(norm_code)
+                        matched["has_real_code"] = True
                     if is_custom:
                         matched["names"].add(norm_name)
                     matched["ids"].append(cid)
@@ -1874,7 +2032,7 @@ class ParentSyncEngine:
             "pinEnabled": bool(cfg.get("pin_enabled", True)),
             "configPublic": {
                 "parent_name": cfg.get("parent_name", "Родитель"),
-                "phone_pairing_code": cfg.get("phone_pairing_code", "838-597"),
+                "phone_pairing_code": cfg.get("phone_pairing_code", ""),
                 "pc_pairing_code": cfg.get("pc_pairing_code", "101-701"),
                 "pc_lan_ip": cfg.get("pc_lan_ip", ""),
                 "pc_lan_port": cfg.get("pc_lan_port", 8765),
@@ -2647,6 +2805,21 @@ PARENT_UI_HTML = r"""<!DOCTYPE html>
       }
     }
 
+    async function clearChatHistory(scope = "ALL") {
+      ui.confirmClearChat = null;
+      const ch = getActiveChild();
+      const res = await api("/api/chat/clear", "POST", {
+        scope,
+        childId: ch ? ch.id : 8,
+        pairingCode: ch ? ch.pairingCode : "",
+        aliasIds: ch ? (ch.aliasIds || [ch.id]) : [8],
+      });
+      if (res.ok) {
+        toast(scope === "PC" ? "Чат с ПК очищен у вас и на компьютере" : "Чат очищен у вас, на телефоне ребёнка и на ПК");
+        await pollState();
+      }
+    }
+
     async function addPcRule() {
       const name = document.getElementById("pc-rule-name").value.trim();
       const domains = document.getElementById("pc-rule-domains").value.split(/[\s,;]+/).map(s => s.trim()).filter(Boolean);
@@ -2731,7 +2904,7 @@ PARENT_UI_HTML = r"""<!DOCTYPE html>
     async function saveSettingsForm() {
       const patch = {
         parent_name: document.getElementById("cfg-parent-name").value.trim() || "Родитель",
-        phone_pairing_code: document.getElementById("cfg-phone-code").value.trim() || "838-597",
+        phone_pairing_code: document.getElementById("cfg-phone-code").value.trim(),
         pc_pairing_code: document.getElementById("cfg-pc-code").value.trim() || "101-701",
         pc_lan_ip: document.getElementById("cfg-pc-ip").value.trim(),
         pc_lan_port: parseInt(document.getElementById("cfg-pc-port").value || "8765", 10) || 8765,
@@ -3230,11 +3403,17 @@ PARENT_UI_HTML = r"""<!DOCTYPE html>
                   <div class="chat-sender">${m.sender === "PARENT" ? "Вы → ПК" : esc("ПК · " + (m.user || "Ребёнок"))} · <span class="mono">${fmtTime(m.ts)}</span></div>
                   <div class="chat-body">${esc(m.text)}</div>
                 </div>
-              `).join("") : `<div style="color:var(--text-muted); font-size:12.5px;">Напишите сообщение — на компьютере поверх окон откроется окно со звуковым сигналом.</div>`}
+              `).join("") : `<div style="color:var(--text-muted); font-size:12.5px;">Напишите сообщение — на компьютере поверх окон откроется окно со звуковым сигналом и кнопками быстрого ответа.</div>`}
             </div>
             <div class="chat-compose">
               <input id="pc-quick-chat-input" class="text-input" placeholder="Написать сообщение на компьютер ребёнка..." onkeydown="if(event.key==='Enter') sendChatMessage('PC','pc-quick-chat-input')" />
               <button class="btn btn-sm btn-primary" onclick="sendChatMessage('PC','pc-quick-chat-input')">Отправить</button>
+              ${pcChats.length ? (ui.confirmClearChat === "PC" ? `
+                <button class="btn btn-sm btn-danger" onclick="clearChatHistory('PC')">Точно очистить?</button>
+                <button class="btn btn-sm" onclick="ui.confirmClearChat=null; renderView(true);">Отмена</button>
+              ` : `
+                <button class="btn btn-sm btn-danger" onclick="ui.confirmClearChat='PC'; renderView(true);">Очистить</button>
+              `) : ""}
             </div>
           </div>
         </div>
@@ -3481,10 +3660,18 @@ PARENT_UI_HTML = r"""<!DOCTYPE html>
                 <span>Выберите адресата: телефон ребёнка, компьютер Windows или оба устройства сразу</span>
               </div>
             </div>
-            <div class="segmented">
-              <button class="seg-btn ${ui.chatTarget === "PHONE" ? "active" : ""}" onclick="ui.chatTarget='PHONE'; renderView(true);">Телефон</button>
-              <button class="seg-btn ${ui.chatTarget === "PC" ? "active" : ""}" onclick="ui.chatTarget='PC'; renderView(true);">ПК ${pcOnline ? "· онлайн" : ""}</button>
-              <button class="seg-btn ${ui.chatTarget === "BOTH" ? "active" : ""}" onclick="ui.chatTarget='BOTH'; renderView(true);">Оба</button>
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+              <div class="segmented">
+                <button class="seg-btn ${ui.chatTarget === "PHONE" ? "active" : ""}" onclick="ui.chatTarget='PHONE'; renderView(true);">Телефон</button>
+                <button class="seg-btn ${ui.chatTarget === "PC" ? "active" : ""}" onclick="ui.chatTarget='PC'; renderView(true);">ПК ${pcOnline ? "· онлайн" : ""}</button>
+                <button class="seg-btn ${ui.chatTarget === "BOTH" ? "active" : ""}" onclick="ui.chatTarget='BOTH'; renderView(true);">Оба</button>
+              </div>
+              ${chats.length ? (ui.confirmClearChat === "ALL" ? `
+                <button class="btn btn-sm btn-danger" onclick="clearChatHistory('ALL')">Очистить везде</button>
+                <button class="btn btn-sm" onclick="ui.confirmClearChat=null; renderView(true);">Отмена</button>
+              ` : `
+                <button class="btn btn-sm btn-danger" onclick="ui.confirmClearChat='ALL'; renderView(true);">Очистить чат</button>
+              `) : ""}
             </div>
           </div>
 
@@ -3620,7 +3807,7 @@ PARENT_UI_HTML = r"""<!DOCTYPE html>
             <div class="grid-2">
               <div>
                 <label class="field-label">Код привязки телефона</label>
-                <input id="cfg-phone-code" class="text-input mono" value="${esc(c.phone_pairing_code || "838-597")}" />
+                <input id="cfg-phone-code" class="text-input mono" placeholder="Введите код ребёнка" value="${esc(c.phone_pairing_code || "")}" />
               </div>
               <div>
                 <label class="field-label">Код привязки ПК</label>
@@ -3978,6 +4165,15 @@ def make_http_handler(engine: ParentSyncEngine, session_token: str):
                     pairing_code=body.get("pairingCode", ""),
                     alias_ids=body.get("aliasIds") or [],
                     attention=bool(body.get("attention", False)),
+                )
+                return self._send_json(200, res)
+
+            if parsed.path == "/api/chat/clear":
+                res = engine.clear_chat(
+                    scope=body.get("scope", "ALL"),
+                    child_id=body.get("childId", 8),
+                    pairing_code=body.get("pairingCode", ""),
+                    alias_ids=body.get("aliasIds") or [],
                 )
                 return self._send_json(200, res)
 

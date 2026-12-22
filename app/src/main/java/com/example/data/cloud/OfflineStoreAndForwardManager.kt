@@ -43,7 +43,9 @@ data class OfflineSyncStats(
  * 3) При появлении связи ребёнок автоматически перебрасывает пакет `OFFLINE_HISTORY_BUNDLE` родителю по P2P.
  */
 object OfflineStoreAndForwardManager {
-  private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+  private val scopeExceptionHandler = kotlinx.coroutines.CoroutineExceptionHandler { _, _ -> }
+  private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob() + scopeExceptionHandler)
+  private val flushInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
 
   private val _syncStats = MutableStateFlow(OfflineSyncStats())
   val syncStats: StateFlow<OfflineSyncStats> = _syncStats.asStateFlow()
@@ -285,6 +287,7 @@ object OfflineStoreAndForwardManager {
   fun flushUnsyncedHistoryToParent(context: Context, childId: Long) {
     if (childId <= 0L) return
     if (!DirectP2pSocketEngine.childNetworkAllowed()) return
+    if (!flushInFlight.compareAndSet(false, true)) return
     scope.launch {
       try {
         val appCtx = context.applicationContext
@@ -399,7 +402,7 @@ object OfflineStoreAndForwardManager {
         // 2. Быстрая P2P-доставка логов активности (и точек маршрута, если облако ещё не подтвердило)
         val status = DirectP2pSocketEngine.status.value
         val hasP2p = status.isLanSocketConnected || status.isGlobalTcpSocketConnected
-        if (hasP2p && (unsyncedLogs.isNotEmpty() || (!cloudLocsUploaded && unsyncedLocs.isNotEmpty()))) {
+        if (hasP2p && (unsyncedLogs.isNotEmpty() || (!cloudLocsUploaded && resolvedLocs.isNotEmpty()))) {
           val logsArr = JSONArray()
           for (l in unsyncedLogs) {
             logsArr.put(JSONObject().apply {
@@ -415,15 +418,18 @@ object OfflineStoreAndForwardManager {
           }
 
           val locsArr = JSONArray()
-          for (p in unsyncedLocs) {
-            locsArr.put(JSONObject().apply {
-              put("lat", p.latitude)
-              put("lng", p.longitude)
-              put("address", p.address)
-              put("speed", p.speedKmh.toDouble())
-              put("acc", p.accuracyMeters.toDouble())
-              put("ts", p.timestamp)
-            })
+          if (!cloudLocsUploaded) {
+            for (p in resolvedLocs) {
+              if (p.latitude == 0.0 && p.longitude == 0.0) continue
+              locsArr.put(JSONObject().apply {
+                put("lat", p.latitude)
+                put("lng", p.longitude)
+                put("address", p.address)
+                put("speed", p.speedKmh.toDouble())
+                put("acc", p.accuracyMeters.toDouble())
+                put("ts", p.timestamp)
+              })
+            }
           }
 
           val packet = JSONObject().apply {
@@ -449,10 +455,13 @@ object OfflineStoreAndForwardManager {
         if (cloudLocsUploaded) {
           _syncStats.value = _syncStats.value.copy(
             lastSyncTimestampMs = System.currentTimeMillis(),
-            statusMessage = "Маршрут (${unsyncedLocs.size} точек) выгружен в Firebase для всех родителей"
+            statusMessage = "Маршрут (${resolvedLocs.size} точек) выгружен в Firebase для всех родителей"
           )
         }
-      } catch (_: Exception) {}
+      } catch (_: Exception) {
+      } finally {
+        flushInFlight.set(false)
+      }
     }
   }
 

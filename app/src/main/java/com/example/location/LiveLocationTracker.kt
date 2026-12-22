@@ -126,9 +126,10 @@ class LiveLocationTracker(
 
     fun isEmulatorSyntheticUsLocation(lat: Double, lng: Double): Boolean {
       if (lat == 0.0 && lng == 0.0) return true
-      // Western Hemisphere longitude (USA / Americas: lng < -10.0) comes from the cloud emulator
-      if (lng < -10.0) return true
-      if (lat in 36.0..39.0 && lng in -124.0..-120.0) return true
+      // Reject Android Emulator default Mountain View / Googleplex coordinates (37.422, -122.084)
+      if (lat in 37.35..37.50 && lng in -122.20..-121.95) return true
+      // On actual emulators also reject any synthetic US coordinates
+      if (isEmulator() && lng < -10.0) return true
       // Also reject the legacy hardcoded 4-decimal demo seed (40.4093, 49.8671)
       if (kotlin.math.abs(lat - 40.4093) < 0.00015 && kotlin.math.abs(lng - 49.8671) < 0.00015) return true
       return false
@@ -340,7 +341,13 @@ class LiveLocationTracker(
             try {
               if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 val cs = android.os.CancellationSignal()
-                cancellationSignals.add(cs)
+                val alreadyDone = synchronized(activeListeners) {
+                  if (completed) true else {
+                    cancellationSignals.add(cs)
+                    false
+                  }
+                }
+                if (alreadyDone) break
                 lm.getCurrentLocation(provider, cs, context.applicationContext.mainExecutor) { loc ->
                   if (loc != null) completeWith(loc)
                 }
@@ -353,7 +360,13 @@ class LiveLocationTracker(
                   override fun onProviderEnabled(p: String) {}
                   override fun onProviderDisabled(p: String) {}
                 }
-                activeListeners.add(listener)
+                val alreadyDone = synchronized(activeListeners) {
+                  if (completed) true else {
+                    activeListeners.add(listener)
+                    false
+                  }
+                }
+                if (alreadyDone) break
                 @Suppress("DEPRECATION")
                 lm.requestSingleUpdate(provider, listener, Looper.getMainLooper())
               }
@@ -1220,7 +1233,7 @@ class LiveLocationTracker(
     null
   }
   private var fusedLocationCallback: com.google.android.gms.location.LocationCallback? = null
-  private val scope = CoroutineScope(Dispatchers.Default)
+  private val scope = CoroutineScope(Dispatchers.Default + kotlinx.coroutines.SupervisorJob())
 
   private var activeZones: List<GeofenceZoneEntity> = emptyList()
   private var lastDetectedZone: String? = null
@@ -1238,11 +1251,21 @@ class LiveLocationTracker(
   private var lastGeocodeAddress: String = ""
   @Volatile
   private var lastGeocodeMs: Long = 0L
+  @Volatile
   private var lastPersistMs: Long = 0L
 
   init {
     activeInstances.add(this)
     readRealDeviceBattery()
+  }
+
+  /** Pro 28: Полное освобождение ресурсов трекера (вызывается из ViewModel.onCleared()). */
+  fun destroy() {
+    stopLocationUpdates()
+    activeInstances.remove(this)
+    try {
+      scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+    } catch (_: Exception) {}
   }
 
   fun stopLocationUpdates() {
@@ -1403,7 +1426,7 @@ class LiveLocationTracker(
             val intervalMs = if (parentViewing) 60_000L else 300_000L
             val minUpdateMs = if (parentViewing) 30_000L else 120_000L
             val minDistanceM = ADAPTIVE_MOVEMENT_THRESHOLD_METERS.toFloat()
-            val priority = if (parentViewing) Priority.PRIORITY_BALANCED_POWER_ACCURACY else Priority.PRIORITY_BALANCED_POWER_ACCURACY
+            val priority = if (parentViewing) Priority.PRIORITY_HIGH_ACCURACY else Priority.PRIORITY_BALANCED_POWER_ACCURACY
             val fusedReq = com.google.android.gms.location.LocationRequest.Builder(
               priority,
               intervalMs
@@ -1462,6 +1485,7 @@ class LiveLocationTracker(
     }
     if (loc.latitude == 0.0 && loc.longitude == 0.0) return
     val nowMs = System.currentTimeMillis()
+    val effectiveFixTimeMs = if (loc.time > 0L) loc.time else nowMs
     val prev = lastAcceptedLocation
     val speedKmh = (loc.speed * 3.6f).coerceAtLeast(0f)
     val decision = evaluateAdaptiveLocationUpdate(
@@ -1469,7 +1493,7 @@ class LiveLocationTracker(
       candidateLng = loc.longitude,
       candidateAccuracyMeters = loc.accuracy,
       candidateSpeedKmh = speedKmh,
-      candidateTimeMs = nowMs,
+      candidateTimeMs = effectiveFixTimeMs,
       anchorLat = prev?.latitude ?: 0.0,
       anchorLng = prev?.longitude ?: 0.0,
       anchorAccuracyMeters = prev?.accuracy ?: 0f,
@@ -1481,6 +1505,9 @@ class LiveLocationTracker(
       return
     }
     val movedMeters = decision.movedMeters
+    // Pro 28: Обновляем lastPersistMs синхронно ДО асинхронного геокодинга,
+    // чтобы серия стартовых фиксов за 1-4 секунды не обходила 50м-фильтр!
+    lastPersistMs = effectiveFixTimeMs
     lastAcceptedLocation = loc
     latestHardwareFix = loc
     if (loc.accuracy in 0.1f..80f) {
@@ -1515,36 +1542,37 @@ class LiveLocationTracker(
       val zoneName = checkGeofenceTransition(effectiveLat, effectiveLng)
 
       val cutoff24h = nowMs - 24L * 3600L * 1000L
-      val updatedBreadcrumbs = if (decision.shouldRecordHistory) {
-        val newCrumb = LocationBreadcrumb(
+      synchronized(this@LiveLocationTracker) {
+        val cur = _locationState.value
+        val updatedBreadcrumbs = if (decision.shouldRecordHistory) {
+          val newCrumb = LocationBreadcrumb(
+            latitude = effectiveLat,
+            longitude = effectiveLng,
+            timestamp = effectiveFixTimeMs,
+            title = realAddress.substringBefore(","),
+            speedKmh = speedKmh
+          )
+          (cur.breadcrumbs + newCrumb)
+            .filter { it.timestamp >= cutoff24h }
+            .takeLast(200)
+        } else {
+          cur.breadcrumbs.filter { it.timestamp >= cutoff24h }
+        }
+
+        _locationState.value = cur.copy(
           latitude = effectiveLat,
           longitude = effectiveLng,
-          timestamp = nowMs,
-          title = realAddress.substringBefore(","),
-          speedKmh = speedKmh
+          accuracyMeters = accuracy,
+          speedKmh = speedKmh,
+          currentAddress = realAddress,
+          isGpsActive = true,
+          hasGpsFix = true,
+          activeGeofenceName = zoneName,
+          breadcrumbs = updatedBreadcrumbs,
+          batteryLevel = batt,
+          isMoving = decision.nextPhase == MotionPhase.MOVING
         )
-        (_locationState.value.breadcrumbs + newCrumb)
-          .filter { it.timestamp >= cutoff24h }
-          .takeLast(200)
-      } else {
-        _locationState.value.breadcrumbs.filter { it.timestamp >= cutoff24h }
       }
-
-      _locationState.value = _locationState.value.copy(
-        latitude = effectiveLat,
-        longitude = effectiveLng,
-        accuracyMeters = accuracy,
-        speedKmh = speedKmh,
-        currentAddress = realAddress,
-        isGpsActive = true,
-        hasGpsFix = true,
-        activeGeofenceName = zoneName,
-        breadcrumbs = updatedBreadcrumbs,
-        batteryLevel = batt,
-        isMoving = decision.nextPhase == MotionPhase.MOVING
-      )
-
-      lastPersistMs = nowMs
 
       // Directly sync real physical device coordinates ONLY on initial fix or >= 50m real movement
       try {

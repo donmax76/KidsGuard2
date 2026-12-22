@@ -136,10 +136,8 @@ class FloatingChatOverlayService : Service() {
 
     fun dismissOverlay(context: Context) {
       try {
-        val intent = Intent(context.applicationContext, FloatingChatOverlayService::class.java).apply {
-          action = ACTION_DISMISS_POPUP
-        }
-        context.applicationContext.startService(intent)
+        val intent = Intent(context.applicationContext, FloatingChatOverlayService::class.java)
+        context.applicationContext.stopService(intent)
       } catch (_: Exception) {}
     }
 
@@ -256,12 +254,12 @@ class FloatingChatOverlayService : Service() {
   private var messagesScrollView: ScrollView? = null
   private var replyInput: EditText? = null
 
-  private var activeChildId: Long = 1L
-  private var currentSenderName: String = "Семейный чат"
-  private var currentDeviceRole: String = "PARENT"
-  private var unreadCount: Int = 0
-  private var isSosMode: Boolean = false
-  private var isExpanded: Boolean = true
+  @Volatile private var activeChildId: Long = 1L
+  @Volatile private var currentSenderName: String = "Семейный чат"
+  @Volatile private var currentDeviceRole: String = "PARENT"
+  @Volatile private var unreadCount: Int = 0
+  @Volatile private var isSosMode: Boolean = false
+  @Volatile private var isExpanded: Boolean = true
   private var messagesCollectJob: Job? = null
 
   override fun onBind(intent: Intent?): IBinder? = null
@@ -299,10 +297,17 @@ class FloatingChatOverlayService : Service() {
     vibrateAndChime(incomingSos)
 
     serviceScope.launch(Dispatchers.IO) {
-      val dao = KidsGuardDatabase.getDatabase(applicationContext).kidsGuardDao()
-      val cfg = dao.getFamilyConfigOnce()
+      if (!com.example.util.DeviceSecurityPermissionHelper.isUserUnlockedNow(applicationContext)) {
+        return@launch
+      }
+      val dao = try {
+        KidsGuardDatabase.getDatabase(applicationContext).kidsGuardDao()
+      } catch (_: Exception) {
+        return@launch
+      }
+      val cfg = try { dao.getFamilyConfigOnce() } catch (_: Exception) { null }
       currentDeviceRole = if (cfg?.selectedRole == "CHILD") "CHILD" else "PARENT"
-      val childProfile = dao.getChildByIdOnce(activeChildId)
+      val childProfile = try { dao.getChildByIdOnce(activeChildId) } catch (_: Exception) { null }
       if (currentDeviceRole == "PARENT" && childProfile != null && childProfile.name.isNotBlank()) {
         currentSenderName = childProfile.name
       }
@@ -809,11 +814,11 @@ class FloatingChatOverlayService : Service() {
           val hasUnreadFromOther = messages.any { !it.isRead && !it.senderRole.equals(currentDeviceRole, ignoreCase = true) }
           if (hasUnreadFromOther) {
             dao.markChatMessagesRead(childId = childId, role = currentDeviceRole)
+            com.example.data.cloud.RealtimeCloudRelay.publishChatReadReceipt(
+              childId = childId,
+              readerRole = currentDeviceRole
+            )
           }
-          com.example.data.cloud.RealtimeCloudRelay.publishChatReadReceipt(
-            childId = childId,
-            readerRole = currentDeviceRole
-          )
         }
         val recent = messages.takeLast(15)
         launch(Dispatchers.Main) {
@@ -965,6 +970,9 @@ class FloatingChatOverlayService : Service() {
 
   override fun onDestroy() {
     removeOverlayViews()
+    try {
+      serviceScope.cancel()
+    } catch (_: Exception) {}
     super.onDestroy()
   }
 }

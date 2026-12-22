@@ -230,7 +230,10 @@ class ParentalControlRepository(private val context: Context) {
 
   init {
     if (backgroundSyncStarted.compareAndSet(false, true)) {
-      CoroutineScope(Dispatchers.IO).launch {
+      val repoExceptionHandler = kotlinx.coroutines.CoroutineExceptionHandler { _, throwable ->
+        android.util.Log.e("ParentalRepo", "Recovered uncaught repository sync error: ${throwable.message}", throwable)
+      }
+      CoroutineScope(Dispatchers.IO + kotlinx.coroutines.SupervisorJob() + repoExceptionHandler).launch {
         val existingConfig = dao.getFamilyConfigOnce()
         if (existingConfig == null) {
           database.openHelper.writableDatabase // trigger onCreate
@@ -1502,7 +1505,8 @@ class ParentalControlRepository(private val context: Context) {
   }
 
   suspend fun deleteChild(child: ChildProfileEntity) {
-    // 1. Delete immediately from Local Room DB
+    // 1. Delete immediately from Local Room DB & stop Firestore listeners
+    com.example.data.cloud.FirestoreCloudBridge.stopParentListenersForChild(child.id)
     dao.deleteChildById(child.id)
     dao.deleteAppsForChild(child.id)
     dao.deleteGeofencesForChild(child.id)
@@ -2224,9 +2228,14 @@ class ParentalControlRepository(private val context: Context) {
       )
     )
 
-    // 4. Удалить приложения, чат и сам профиль локально и в P2P-канале
+    // 4. Удалить приложения, чат, офлайн-историю, слушатели Firebase и сам профиль
+    com.example.data.cloud.FirestoreCloudBridge.stopParentListenersForChild(childId)
+    com.example.util.ScreenShotManager.clearForChild(childId)
     dao.deleteAppsForChild(childId)
     dao.deleteChatMessagesForChild(childId)
+    dao.deleteOfflineActivityLogsForChild(childId)
+    dao.deleteOfflineLocationPointsForChild(childId)
+    dao.deleteOfflineScreenshotsForChild(childId)
     dao.deleteChildById(childId)
     cloudSync.deleteChildFromCloud(childId)
 

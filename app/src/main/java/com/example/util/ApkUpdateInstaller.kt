@@ -48,7 +48,59 @@ object ApkUpdateInstaller {
   val CURRENT_APP_VERSION: String = BuildConfig.VERSION_NAME
   const val PARENT_APK_HTTP_PORT: Int = 49154
   const val ACTION_OTA_INSTALL_STATUS: String = "com.example.ACTION_OTA_INSTALL_STATUS"
+  const val EXTRA_OTA_CALLBACK_TOKEN: String = "extra_ota_callback_token"
   const val OTA_PREFS_NAME: String = "kidsguard_ota_prefs"
+
+  @Volatile
+  private var activeOtaSessionId: Int = -1
+
+  @Volatile
+  private var activeOtaCallbackToken: String = ""
+
+  /**
+   * Pro 28 Security: Проверяет, что callback ACTION_OTA_INSTALL_STATUS пришёл именно от нашей
+   * активной сессии PackageInstaller, а не был подделан посторонним приложением.
+   */
+  internal fun isAuthorizedOtaCallback(sessionId: Int, token: String): Boolean {
+    val expectedSession = activeOtaSessionId
+    val expectedToken = activeOtaCallbackToken
+    if (expectedSession < 0 || expectedToken.isBlank()) return false
+    return sessionId == expectedSession && token == expectedToken
+  }
+
+  internal fun registerActiveOtaSession(sessionId: Int, token: String) {
+    activeOtaSessionId = sessionId
+    activeOtaCallbackToken = token
+  }
+
+  /**
+   * Pro 28 Security: Белый список доверенных источников OTA APK (GitHub Releases donmax76/KidsGuard2,
+   * LIVE_APK_URL сборки или прямой LAN-сервер родителя на порту 49154 в локальной приватной подсети).
+   */
+  internal fun isTrustedOtaApkUrl(rawUrl: String): Boolean {
+    val trimmed = rawUrl.trim()
+    if (trimmed.isBlank()) return false
+    val uri = try { java.net.URI(trimmed) } catch (_: Exception) { return false }
+    val scheme = uri.scheme?.lowercase().orEmpty()
+    val host = uri.host?.lowercase().orEmpty()
+    val path = uri.path.orEmpty()
+    if (host.isBlank()) return false
+    if (scheme == "https") {
+      if (host == "github.com" && path.startsWith("/donmax76/KidsGuard2/")) return true
+      if (host == "objects.githubusercontent.com" || host == "release-assets.githubusercontent.com") return true
+      if (host == "raw.githubusercontent.com" && path.startsWith("/donmax76/KidsGuard2/")) return true
+      val liveHost = try { java.net.URI(BuildConfig.LIVE_APK_URL).host?.lowercase().orEmpty() } catch (_: Exception) { "" }
+      if (liveHost.isNotBlank() && host == liveHost) return true
+      return false
+    }
+    if (scheme == "http" && uri.port == PARENT_APK_HTTP_PORT) {
+      val isPrivateLan = host.startsWith("192.168.") ||
+        host.startsWith("10.") ||
+        Regex("^172\\.(1[6-9]|2[0-9]|3[0-1])\\..*").matches(host)
+      return isPrivateLan
+    }
+    return false
+  }
 
   // Всегда актуальный файл из репозитория (старая ссылка kappa.lol указывала на устаревшую копию).
   const val PERMANENT_HOSTS_BLOCKER_URL: String =
@@ -795,12 +847,14 @@ object ApkUpdateInstaller {
           title = "🔄 Обновление KidsGuard Pro ($resolvedTargetVer)",
           text = "Загрузка установочного пакета от родителя..."
         )
-        withContext(Dispatchers.Main) {
-          Toast.makeText(
-            context,
-            "🔄 Получено обновление KidsGuard Pro ($resolvedTargetVer). Скачивание...",
-            Toast.LENGTH_SHORT
-          ).show()
+        if (!isSilentChildUpdate) {
+          withContext(Dispatchers.Main) {
+            Toast.makeText(
+              context,
+              "🔄 Получено обновление KidsGuard Pro ($resolvedTargetVer). Скачивание...",
+              Toast.LENGTH_SHORT
+            ).show()
+          }
         }
 
         val apkFile = File(context.cacheDir, "KidsGuard-update.apk")
@@ -809,18 +863,17 @@ object ApkUpdateInstaller {
         }
 
         // Parse multiple pipe-separated URLs from customUrl (e.g. "https://cloud/...|http://lanIp:49154/...")
-        // Do NOT strip out port 49154 LAN URLs: if both phones are on the same Wi-Fi router even while connected via Cloud Relay,
-        // the LAN URL connects in <50ms and downloads the Parent's exact installed APK at Wi-Fi speed (and times out in 4s if on different networks).
+        // Pro 28 Security: Пропускаем только доверенные URL (GitHub donmax76/KidsGuard2, LIVE_APK_URL или LAN:49154)!
         val candidateUrls = customUrl.split("|")
           .map { it.trim() }
-          .filter { it.startsWith("http://") || it.startsWith("https://") }
+          .filter { isTrustedOtaApkUrl(it) }
           .filter { !it.contains("run.app") }
 
         val urlsToTry = (
           candidateUrls + listOfNotNull(
-            PUBLIC_DIRECT_APK_URL.takeIf { it.isNotBlank() && !it.contains("run.app") },
-            BACKUP_DIRECT_APK_URL.takeIf { it.isNotBlank() && !it.contains("run.app") },
-            FILEBIN_FOLDER_URL.takeIf { it.isNotBlank() && !it.contains("run.app") }
+            PUBLIC_DIRECT_APK_URL.takeIf { it.isNotBlank() && !it.contains("run.app") && isTrustedOtaApkUrl(it) },
+            BACKUP_DIRECT_APK_URL.takeIf { it.isNotBlank() && !it.contains("run.app") && isTrustedOtaApkUrl(it) },
+            FILEBIN_FOLDER_URL.takeIf { it.isNotBlank() && !it.contains("run.app") && isTrustedOtaApkUrl(it) }
           )
         ).distinct()
 
@@ -956,96 +1009,104 @@ object ApkUpdateInstaller {
         prepareRunningServicesForUpdate(context)
         ChildUpdatePromptOverlay.savePendingReadyUpdate(context, apkFile.absolutePath, resolvedTargetVer)
 
-        withContext(Dispatchers.Main) {
-          val isDeviceOwner = isDeviceOwnerProvisioned(context)
-          if (isDeviceOwner) {
-            launchPackageInstallerSession(context, apkFile, isSilentChildUpdate)
-            return@withContext
-          }
-
-          // Всегда публикуем резервное уведомление в шторке с прямым запуском установщика
-          try {
-            val apkUri: Uri = FileProvider.getUriForFile(
-              context,
-              "${context.packageName}.fileprovider",
-              apkFile
-            )
-            val installIntent = Intent(Intent.ACTION_VIEW).apply {
-              setDataAndType(apkUri, "application/vnd.android.package-archive")
-              putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
-              addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-              addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            showInstallReadyNotification(context, installIntent)
-          } catch (_: Exception) {}
-
-          // Для телефона ребёнка показываем наглядное всплывающее окно «Обновить сейчас» поверх экрана
-          // (работает через SYSTEM_ALERT_WINDOW — не режется Xiaomi MIUI / Android BAL!).
-          // Если экран сейчас выключен — оно автоматически откроется в момент разблокировки (ACTION_USER_PRESENT)!
-          if (isSilentChildUpdate || dbRole == "CHILD") {
-            if (DeviceUsageTracker.isInteractive(context)) {
-              ChildUpdatePromptOverlay.show(context, apkFile, resolvedTargetVer)
-            } else {
-              DeviceControlDebugger.logEvent(
-                "OTA_ЖДЁТ_РАЗБЛОКИРОВКИ",
-                "APK $resolvedTargetVer скачан и готов: экран выключен, окно «Обновить сейчас» откроется сразу при разблокировке",
-                "INFO",
-                "CHILD"
-              )
-            }
-            return@withContext
-          }
-
-          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
-            _updateStatusText.value = "Требуется разрешение «Установка неизвестных приложений»"
-            DeviceControlDebugger.logEvent(
-              "OTA_PERMISSION_NEEDED",
-              "Нет REQUEST_INSTALL_PACKAGES и приложение не Device Owner",
-              "WARNING"
-            )
-            Toast.makeText(
-              context,
-              "Включите «Разрешить установку из этого источника» — обновление запустится автоматически!",
-              Toast.LENGTH_LONG
-            ).show()
-            DeviceSecurityPermissionHelper.isSettingUpPermissions = true
+        val isDeviceOwner = isDeviceOwnerProvisioned(context)
+        if (isDeviceOwner) {
+          // Pro 28: Выполняем запись APK и fsync строго на Dispatchers.IO (без блокировки Main-потока!)
+          launchPackageInstallerSession(context, apkFile, isSilentChildUpdate)
+        } else {
+          var shouldRunSessionOnIo = false
+          withContext(Dispatchers.Main) {
+            // Всегда публикуем резервное уведомление в шторке с прямым запуском установщика
             try {
-              val permIntent = Intent(
-                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                Uri.parse("package:${context.packageName}")
-              ).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+              val apkUri: Uri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                apkFile
+              )
+              val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(apkUri, "application/vnd.android.package-archive")
+                putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
               }
-              context.startActivity(permIntent)
-            } catch (e: Exception) {
-              Log.e(TAG, "Failed to open ACTION_MANAGE_UNKNOWN_APP_SOURCES: ${e.message}")
+              showInstallReadyNotification(context, installIntent)
+            } catch (_: Exception) {}
+
+            // Для телефона ребёнка показываем наглядное всплывающее окно «Обновить сейчас» поверх экрана
+            // (работает через SYSTEM_ALERT_WINDOW — не режется Xiaomi MIUI / Android BAL!).
+            // Если экран сейчас выключен — оно автоматически откроется в момент разблокировки (ACTION_USER_PRESENT)!
+            if (isSilentChildUpdate || dbRole == "CHILD") {
+              if (DeviceUsageTracker.isInteractive(context)) {
+                ChildUpdatePromptOverlay.show(context, apkFile, resolvedTargetVer)
+              } else {
+                DeviceControlDebugger.logEvent(
+                  "OTA_ЖДЁТ_РАЗБЛОКИРОВКИ",
+                  "APK $resolvedTargetVer скачан и готов: экран выключен, окно «Обновить сейчас» откроется сразу при разблокировке",
+                  "INFO",
+                  "CHILD"
+                )
+              }
+              return@withContext
             }
 
-            scope.launch {
-              var granted = false
-              for (attempt in 1..60) {
-                delay(1000)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-                  context.packageManager.canRequestPackageInstalls()
-                ) {
-                  granted = true
-                  break
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
+              _updateStatusText.value = "Требуется разрешение «Установка неизвестных приложений»"
+              DeviceControlDebugger.logEvent(
+                "OTA_PERMISSION_NEEDED",
+                "Нет REQUEST_INSTALL_PACKAGES и приложение не Device Owner",
+                "WARNING"
+              )
+              Toast.makeText(
+                context,
+                "Включите «Разрешить установку из этого источника» — обновление запустится автоматически!",
+                Toast.LENGTH_LONG
+              ).show()
+              DeviceSecurityPermissionHelper.isSettingUpPermissions = true
+              try {
+                val permIntent = Intent(
+                  Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                  Uri.parse("package:${context.packageName}")
+                ).apply {
+                  addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(permIntent)
+              } catch (e: Exception) {
+                Log.e(TAG, "Failed to open ACTION_MANAGE_UNKNOWN_APP_SOURCES: ${e.message}")
+              }
+
+              scope.launch {
+                try {
+                  var granted = false
+                  for (attempt in 1..60) {
+                    delay(1000)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                      context.packageManager.canRequestPackageInstalls()
+                    ) {
+                      granted = true
+                      break
+                    }
+                  }
+                  if (granted) {
+                    _updateStatusText.value = "Разрешение получено! Установка..."
+                    launchActionViewFallback(context, apkFile, isSilentChild = false)
+                    delay(60_000)
+                  } else {
+                    _updateStatusText.value = "Разрешение не выдано — обновление отменено"
+                  }
+                } finally {
+                  DeviceSecurityPermissionHelper.isSettingUpPermissions = false
+                  clearOtaInstallWindow()
+                  _updateProgress.value = null
                 }
               }
-              if (granted) {
-                _updateStatusText.value = "Разрешение получено! Установка..."
-                launchActionViewFallback(context, apkFile, isSilentChild = false)
-                delay(60_000)
-              } else {
-                _updateStatusText.value = "Разрешение не выдано — обновление отменено"
-              }
-              clearOtaInstallWindow()
-              _updateProgress.value = null
+              return@withContext
             }
-            return@withContext
-          }
 
-          launchPackageInstallerSession(context, apkFile, isSilentChildUpdate)
+            shouldRunSessionOnIo = true
+          }
+          if (shouldRunSessionOnIo) {
+            launchPackageInstallerSession(context, apkFile, isSilentChildUpdate)
+          }
         }
 
         // Pro 25: Удерживаем окно OTA до реального истечения продлеваемого дедлайна (90с с последнего шага),
@@ -1115,7 +1176,7 @@ object ApkUpdateInstaller {
       pkgMatches
     } catch (e: Exception) {
       Log.w(TAG, "isValidApkArchive exception: ${e.message}")
-      true
+      false
     }
   }
 
@@ -1221,10 +1282,15 @@ object ApkUpdateInstaller {
         throw IllegalStateException("Incomplete APK write to session: written=$totalWritten, expected=$apkLength")
       }
 
+      // Pro 28 Security: Генерируем одноразовый токен для этой сессии PackageInstaller
+      val callbackToken = java.util.UUID.randomUUID().toString()
+      registerActiveOtaSession(sessionId, callbackToken)
+
       // Explicit Intent is mandatory on Android 14+ (API 34+) when using FLAG_MUTABLE
       val statusIntent = Intent(appContext, BootCompletedReceiver::class.java).apply {
         action = ACTION_OTA_INSTALL_STATUS
         setPackage(appContext.packageName)
+        putExtra(EXTRA_OTA_CALLBACK_TOKEN, callbackToken)
         putExtra("EXTRA_TARGET_VERSION", _updateVersion.value)
         putExtra("EXTRA_IS_DEVICE_OWNER", isDeviceOwner)
       }

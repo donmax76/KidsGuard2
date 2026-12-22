@@ -65,7 +65,7 @@ class NetworkConnectivityObserver(private val context: Context) {
       }
 
       override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
-        trySend(resolveCapabilities(capabilities))
+        trySend(getCurrentNetworkState())
       }
     }
 
@@ -93,24 +93,27 @@ class NetworkConnectivityObserver(private val context: Context) {
   fun getCurrentNetworkState(): NetworkState {
     return try {
       val activeNetwork = connectivityManager.activeNetwork ?: return NetworkState(
-        transportType = NetworkTransportType.WIFI,
-        isConnected = true,
-        isWifi = true,
-        displayName = "Wi-Fi (Сеть подключена)"
+        transportType = NetworkTransportType.NONE,
+        isConnected = false,
+        isWifi = false,
+        isCellular = false,
+        displayName = "Нет подключения"
       )
       val capabilities = connectivityManager.getNetworkCapabilities(activeNetwork) ?: return NetworkState(
-        transportType = NetworkTransportType.WIFI,
-        isConnected = true,
-        isWifi = true,
-        displayName = "Wi-Fi (Сеть подключена)"
+        transportType = NetworkTransportType.NONE,
+        isConnected = false,
+        isWifi = false,
+        isCellular = false,
+        displayName = "Нет подключения"
       )
       resolveCapabilities(capabilities)
     } catch (_: Exception) {
       NetworkState(
-        transportType = NetworkTransportType.WIFI,
-        isConnected = true,
-        isWifi = true,
-        displayName = "Wi-Fi (Сеть подключена)"
+        transportType = NetworkTransportType.NONE,
+        isConnected = false,
+        isWifi = false,
+        isCellular = false,
+        displayName = "Нет подключения"
       )
     }
   }

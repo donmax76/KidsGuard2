@@ -16,10 +16,13 @@ import com.example.service.KidsGuardBackgroundService
 import com.example.service.LockOverlayService
 import com.example.util.BootPrefs
 import com.example.util.DeviceTotalLockManager
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 private const val TAG = "KidsGuardWatchdog"
 
@@ -27,7 +30,7 @@ private const val TAG = "KidsGuardWatchdog"
  * Непробиваемый Doze-устойчивый сторож (AlarmManager setAndAllowWhileIdle каждые 3 минуты).
  * Работает как при включённом, так и при выключенном экране:
  * 1) Поднимает фоновую службу и P2P/WSS-сокеты, если OEM (Xiaomi/Samsung/Honor/Realme) выгрузил процесс.
- * 2) Кратковременно (до 4 с) берёт Partial WakeLock, отправляет живой CHILD_PONG родителю.
+ * 2) Кратковременно (до 8с) берёт Partial WakeLock, отправляет подтверждённый пульс в Firebase и живой CHILD_PONG.
  * 3) Проверяет BootPrefs.isDeviceLocked — если замок должен быть активен, но оверлей пропал, мгновенно восстанавливает его!
  */
 class KidsGuardWatchdogReceiver : BroadcastReceiver() {
@@ -38,9 +41,9 @@ class KidsGuardWatchdogReceiver : BroadcastReceiver() {
     val isChild = boot.permanentHardwareRole == "CHILD" || boot.role == "CHILD"
     if (!isChild) return
 
+    com.example.util.XiaomiDiagnosticsHelper.logLatestExitReasonToDebuggerOnce(appContext)
+
     val screenInteractive = com.example.util.DeviceUsageTracker.isInteractive(appContext)
-    // v3.3.37 Pro 14: Doze-устойчивый системный пульс каждые 90с (при MQTT keepalive=240с -> разрыв на брокере только через 360с).
-    // Даже если MIUI задержит будильник в 2-3 раза, PINGREQ гарантированно уйдёт до закрытия сессии на EMQX/HiveMQ!
     scheduleWatchdog(appContext, if (screenInteractive) INTERVAL_SCREEN_ON_MS else INTERVAL_SCREEN_OFF_MS)
 
     DirectP2pSocketEngine.appContext = appContext
@@ -60,13 +63,14 @@ class KidsGuardWatchdogReceiver : BroadcastReceiver() {
     )
     val lockNeedsRepair = BootPrefs.isDeviceLocked(appContext) &&
       !DeviceTotalLockManager.isAnyTotalLockScreenActive()
-    val bgServiceRunning = KidsGuardBackgroundService.isRunning
+    // Pro 28 (Bug #5): Проверяем не только isRunning, но и живость serviceScope, чтобы не доверять «зомби-службе»!
+    val bgServiceAlive = KidsGuardBackgroundService.isScopeActive()
 
     if (!hasNet) {
       // Если интернета сейчас нет — всегда держим взведённым системный триггер ожидания возврата сети.
       com.example.util.DeviceControlDebugger.logEvent(
         action = "СТОРОЖ_ПРОБУЖДЕНИЕ",
-        details = "Watchdog: сеть недоступна/запрещена (тип=${DirectP2pSocketEngine.getActiveNetworkTypeLabel()}, allow4G=${boot.allowMobileData}, FGS=$bgServiceRunning, экран=$screenInteractive)",
+        details = "Watchdog: сеть недоступна/запрещена (тип=${DirectP2pSocketEngine.getActiveNetworkTypeLabel()}, allow4G=${boot.allowMobileData}, FGS=$bgServiceAlive, экран=$screenInteractive)",
         status = "WARNING",
         source = "CHILD"
       )
@@ -74,21 +78,32 @@ class KidsGuardWatchdogReceiver : BroadcastReceiver() {
         appContext,
         wifiOnly = !boot.allowMobileData
       )
-      if (bgServiceRunning && !lockNeedsRepair) {
+      if (bgServiceAlive && !lockNeedsRepair) {
         return
       }
-    } else if (shouldSkipWatchdogWakeWork(bgServiceRunning, socketsAlive, lockNeedsRepair, wanHealthy, pongFresh)) {
+    } else if (shouldSkipWatchdogWakeWork(bgServiceAlive, socketsAlive, lockNeedsRepair, wanHealthy, pongFresh)) {
+      val nowSkipMs = System.currentTimeMillis()
+      if (nowSkipMs - lastWatchdogSkipLogMs >= 30L * 60_000L) {
+        lastWatchdogSkipLogMs = nowSkipMs
+        com.example.util.DeviceControlDebugger.logEvent(
+          action = "СТОРОЖ_ПРОБУЖДЕНИЕ",
+          details = "Watchdog: все каналы здоровы (FGS=$bgServiceAlive, Firebase=OK, MQTT=OK, экран=$screenInteractive, ${com.example.util.XiaomiDiagnosticsHelper.collectRuntimeResourceSummary()})",
+          status = "INFO",
+          source = "CHILD"
+        )
+      }
       return
     }
 
     val childId = boot.childId.takeIf { it > 0L } ?: 1L
-    // Pro 15: Основной путь — немедленная передача пульса в Foreground-службу (без 10-секундного лимита BroadcastReceiver!).
-    if (bgServiceRunning && KidsGuardBackgroundService.instance != null) {
-      KidsGuardBackgroundService.triggerKeepalivePulse(appContext, childId, lockNeedsRepair = lockNeedsRepair)
-      return
+    // Pro 15 / Pro 28: Передаём пульс в Foreground-службу ТОЛЬКО если её serviceScope реально жив!
+    if (bgServiceAlive && KidsGuardBackgroundService.instance != null) {
+      if (KidsGuardBackgroundService.triggerKeepalivePulse(appContext, childId, lockNeedsRepair = lockNeedsRepair)) {
+        return
+      }
     }
 
-    // Если MIUI выгрузила службу/процесс — запускаем FGS с флагом KEEPALIVE_PULSE и подстраховываем коротким goAsync()
+    // Если MIUI выгрузила службу/процесс (или её scope мёртв) — запускаем FGS и подстраховываем коротким goAsync()
     val fgsStarted = KidsGuardBackgroundService.start(
       context = appContext,
       childId = childId,
@@ -99,13 +114,13 @@ class KidsGuardWatchdogReceiver : BroadcastReceiver() {
     if (!fgsStarted) {
       com.example.service.KidsGuardBootJobService.scheduleExpeditedNetworkWake(appContext)
     }
-    if (fgsStarted && bgServiceRunning && !lockNeedsRepair && cloudFresh) {
+    if (fgsStarted && bgServiceAlive && !lockNeedsRepair && cloudFresh) {
       com.example.service.KidsGuardBootJobService.schedulePeriodic(appContext)
       return
     }
 
     val pendingResult = goAsync()
-    CoroutineScope(Dispatchers.IO).launch {
+    watchdogScope.launch {
       var wakeLock: PowerManager.WakeLock? = null
       try {
         val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
@@ -115,105 +130,111 @@ class KidsGuardWatchdogReceiver : BroadcastReceiver() {
           acquire(8_500L)
         }
 
-        DirectP2pSocketEngine.appContext = appContext
-        DirectP2pSocketEngine.setAllowMobileData(boot.allowMobileData, "WATCHDOG_ASYNC")
-        if (boot.pairingCode.length >= 6) {
-          DirectP2pSocketEngine.updateBoundPairingCode(boot.pairingCode)
-        }
-        DirectP2pSocketEngine.startEngine("CHILD", childId)
-        com.example.data.cloud.FirestoreCloudBridge.startChildCommandListener(
-          context = appContext,
-          childId = childId,
-          rawPairingCode = boot.pairingCode,
-          forceRestart = !cloudFresh
-        )
-
-        // Держим персистентный JobScheduler всегда активным (переживает разряд до 0% и долгий офлайн)
-        com.example.service.KidsGuardBootJobService.schedulePeriodic(appContext)
-
-        // Проверяем целостность полной блокировки экрана
-        if (lockNeedsRepair) {
-          RealtimeCloudRelay.setLocalAuthoritativeLock(childId, true)
-          Log.w(TAG, "Watchdog detected missing total lock overlay! Re-enforcing immediately.")
-          DeviceTotalLockManager.enforceTotalLock(
-            appContext,
-            BootPrefs.getDeviceLockReason(appContext),
-            persistToBootPrefs = false
-          )
-        }
-
-        var cloudOk = false
-        var wanReady = false
-        if (DirectP2pSocketEngine.isChildNetworkAllowedNow()) {
-          // Pro 26: Поднимаем LAN TCP-сервер + UDP-маяк прямо из Watchdog (даже если FGS был отклонён Android 12+)
-          DirectP2pSocketEngine.ensureChildLanServerRunning()
-          // Pro 26: fastWatchdogMode=true пишет пульс ПЕРВЫМ (4.5с) и разбирает команды следом (2.5с) — строго внутри 8.5с WakeLock!
-          cloudOk = com.example.data.cloud.FirestoreCloudBridge.publishConfirmedChildPulse(
+        // Жёсткий общий лимит 8.0с на весь goAsync-блок (гарантированная защита от BroadcastQueue ANR 10с!)
+        withTimeoutOrNull(8_000L) {
+          DirectP2pSocketEngine.appContext = appContext
+          DirectP2pSocketEngine.setAllowMobileData(boot.allowMobileData, "WATCHDOG_ASYNC")
+          if (boot.pairingCode.length >= 6) {
+            DirectP2pSocketEngine.updateBoundPairingCode(boot.pairingCode)
+          }
+          DirectP2pSocketEngine.startEngine("CHILD", childId)
+          com.example.data.cloud.FirestoreCloudBridge.startChildCommandListener(
             context = appContext,
             childId = childId,
             rawPairingCode = boot.pairingCode,
-            pulseSource = "WATCHDOG_DOZE",
-            fastWatchdogMode = true
+            forceRestart = !cloudFresh
           )
-          // 2) Резервный быстрый канал MQTT
-          wanReady = DirectP2pSocketEngine.performDozeKeepalivePulse(
-            maxProbeWaitMs = 1_500L,
-            maxReconnectWaitMs = 2_500L
-          )
-          if (wanReady) {
-            RealtimeCloudRelay.publishChildPong(childId)
-          } else if (!cloudOk) {
+
+          // Держим персистентный JobScheduler всегда активным (переживает разряд до 0% и долгий офлайн)
+          com.example.service.KidsGuardBootJobService.schedulePeriodic(appContext)
+
+          // Проверяем целостность полной блокировки экрана
+          if (lockNeedsRepair) {
+            RealtimeCloudRelay.setLocalAuthoritativeLock(childId, true)
+            Log.w(TAG, "Watchdog detected missing total lock overlay! Re-enforcing immediately.")
+            DeviceTotalLockManager.enforceTotalLock(
+              appContext,
+              BootPrefs.getDeviceLockReason(appContext),
+              persistToBootPrefs = false
+            )
+          }
+
+          var cloudOk = false
+          var wanReady = false
+          if (DirectP2pSocketEngine.isChildNetworkAllowedNow()) {
+            DirectP2pSocketEngine.ensureChildLanServerRunning()
+            val tStart = SystemClock.elapsedRealtime()
+            cloudOk = com.example.data.cloud.FirestoreCloudBridge.publishConfirmedChildPulse(
+              context = appContext,
+              childId = childId,
+              rawPairingCode = boot.pairingCode,
+              pulseSource = "WATCHDOG_DOZE",
+              fastWatchdogMode = true
+            )
+            // Резервный MQTT запускаем только в оставшемся бюджете времени (< 7.2с с начала goAsync)
+            val elapsedMs = SystemClock.elapsedRealtime() - tStart
+            val remainingForMqttMs = (7_200L - elapsedMs).coerceAtLeast(0L)
+            if (remainingForMqttMs >= 1_200L) {
+              wanReady = DirectP2pSocketEngine.performDozeKeepalivePulse(
+                maxProbeWaitMs = remainingForMqttMs.coerceAtMost(1_500L),
+                maxReconnectWaitMs = (remainingForMqttMs - 500L).coerceIn(700L, 2_200L)
+              )
+            }
+            if (wanReady) {
+              RealtimeCloudRelay.publishChildPong(childId)
+            } else if (!cloudOk) {
+              com.example.service.KidsGuardBootJobService.scheduleWaitForNetworkReturn(
+                appContext,
+                wifiOnly = !boot.allowMobileData
+              )
+            }
+          } else {
             com.example.service.KidsGuardBootJobService.scheduleWaitForNetworkReturn(
               appContext,
               wifiOnly = !boot.allowMobileData
             )
           }
-        } else {
-          com.example.service.KidsGuardBootJobService.scheduleWaitForNetworkReturn(
-            appContext,
-            wifiOnly = !boot.allowMobileData
-          )
-        }
 
-        val lanUp = DirectP2pSocketEngine.isChildLanServerActive()
-        val resSummary = com.example.util.XiaomiDiagnosticsHelper.collectRuntimeResourceSummary()
-        com.example.util.DeviceControlDebugger.logEventImmediate(
-          action = "СТОРОЖ_ПРОБУЖДЕНИЕ",
-          details = "Watchdog восстановление: FGSбыл=$bgServiceRunning, FGSстарт=$fgsStarted, Firebase=${if (cloudOk) "OK" else "СБОЙ"}, MQTT=${if (wanReady) "OK" else "СБОЙ"}, LAN=$lanUp, сеть=${DirectP2pSocketEngine.getActiveNetworkTypeLabel()}, 4G=${boot.allowMobileData}, экран=$screenInteractive, $resSummary",
-          status = if (cloudOk || wanReady) "SUCCESS" else "WARNING",
-          source = "CHILD"
-        )
-
-        if (KidsGuardAccessibilityService.instance == null) {
-          com.example.util.DeviceSecurityPermissionHelper.restoreAccessibilityServiceAfterOta(appContext)
-          val nowCheckMs = System.currentTimeMillis()
-          val a11ySettingNow = com.example.util.DeviceSecurityPermissionHelper.isAccessibilityServiceInSecureSettings(appContext)
-          val (a11yOkNow, _) = com.example.util.DeviceSecurityPermissionHelper.resolveA11yPermissionStatus(
-            a11yLive = KidsGuardAccessibilityService.instance != null,
-            a11ySettingInSecure = a11ySettingNow,
-            isUserUnlocked = com.example.util.DeviceSecurityPermissionHelper.isUserUnlockedNow(appContext),
-            msSinceFirstUnlock = com.example.util.DeviceSecurityPermissionHelper.markAndGetMsSinceFirstUnlock(appContext, nowCheckMs),
-            processUptimeMs = com.example.util.DeviceSecurityPermissionHelper.getProcessUptimeMs(nowCheckMs)
+          val lanUp = DirectP2pSocketEngine.isChildLanServerActive()
+          val resSummary = com.example.util.XiaomiDiagnosticsHelper.collectRuntimeResourceSummary()
+          com.example.util.DeviceControlDebugger.logEventImmediate(
+            action = "СТОРОЖ_ПРОБУЖДЕНИЕ",
+            details = "Watchdog восстановление: FGSбыл=$bgServiceAlive, FGSстарт=$fgsStarted, Firebase=${if (cloudOk) "OK" else "СБОЙ"}, MQTT=${if (wanReady) "OK" else "СБОЙ"}, LAN=$lanUp, сеть=${DirectP2pSocketEngine.getActiveNetworkTypeLabel()}, 4G=${boot.allowMobileData}, экран=$screenInteractive, $resSummary",
+            status = if (cloudOk || wanReady) "SUCCESS" else "WARNING",
+            source = "CHILD"
           )
-          if (!a11yOkNow && screenInteractive) {
-            val oemHint = if (com.example.util.DeviceSecurityPermissionHelper.isXiaomiDevice()) {
-              "На Xiaomi/MIUI проверьте «Автозапуск в фоне» и «Контроль активности → Нет ограничений»."
-            } else {
-              "Включите «Спец. возможности» для KidsGuard."
-            }
-            com.example.util.SosEmergencySender.sendTamperAlert(
-              context = appContext,
-              alertType = "TAMPER_A11Y_RESET_AFTER_BOOT",
-              title = "⚠️ У ребёнка отключены «Спец. возможности»",
-              message = "Служба «Спец. возможности» не запущена на телефоне ребёнка. $oemHint",
-              minIntervalMs = 20L * 60L * 1000L
+
+          if (KidsGuardAccessibilityService.instance == null) {
+            com.example.util.DeviceSecurityPermissionHelper.restoreAccessibilityServiceAfterOta(appContext)
+            val nowCheckMs = System.currentTimeMillis()
+            val a11ySettingNow = com.example.util.DeviceSecurityPermissionHelper.isAccessibilityServiceInSecureSettings(appContext)
+            val (a11yOkNow, _) = com.example.util.DeviceSecurityPermissionHelper.resolveA11yPermissionStatus(
+              a11yLive = KidsGuardAccessibilityService.instance != null,
+              a11ySettingInSecure = a11ySettingNow,
+              isUserUnlocked = com.example.util.DeviceSecurityPermissionHelper.isUserUnlockedNow(appContext),
+              msSinceFirstUnlock = com.example.util.DeviceSecurityPermissionHelper.markAndGetMsSinceFirstUnlock(appContext, nowCheckMs),
+              processUptimeMs = com.example.util.DeviceSecurityPermissionHelper.getProcessUptimeMs(nowCheckMs)
             )
+            if (!a11yOkNow && screenInteractive) {
+              val oemHint = if (com.example.util.DeviceSecurityPermissionHelper.isXiaomiDevice()) {
+                "На Xiaomi/MIUI проверьте «Автозапуск в фоне» и «Контроль активности → Нет ограничений»."
+              } else {
+                "Включите «Спец. возможности» для KidsGuard."
+              }
+              com.example.util.SosEmergencySender.sendTamperAlert(
+                context = appContext,
+                alertType = "TAMPER_A11Y_RESET_AFTER_BOOT",
+                title = "⚠️ У ребёнка отключены «Спец. возможности»",
+                message = "Служба «Спец. возможности» не запущена на телефоне ребёнка. $oemHint",
+                minIntervalMs = 20L * 60L * 1000L
+              )
+            }
           }
+          Log.d(
+            TAG,
+            "Watchdog Pro28 recovery complete for childId=$childId (cloudOk=$cloudOk, wanReady=$wanReady, bgAlive=$bgServiceAlive)"
+          )
         }
-        Log.d(
-          TAG,
-          "Watchdog Pro15 recovery complete for childId=$childId (cloudOk=$cloudOk, wanReady=$wanReady, bgRunning=$bgServiceRunning)"
-        )
       } catch (e: Exception) {
         Log.e(TAG, "Watchdog pulse error: ${e.message}")
       } finally {
@@ -233,6 +254,15 @@ class KidsGuardWatchdogReceiver : BroadcastReceiver() {
     internal const val INTERVAL_SCREEN_ON_MS = 180_000L  // 3 минуты при активном экране
     internal const val INTERVAL_SCREEN_OFF_MS = 540_000L // 9 минут в Doze (идеально согласовано с лимитом Android Doze + MIUI PowerKeeper!)
     private const val INTERVAL_MS = INTERVAL_SCREEN_OFF_MS
+
+    private val watchdogExceptionHandler = CoroutineExceptionHandler { _, t ->
+      Log.e(TAG, "Recovered Watchdog coroutine error: ${t.message}", t)
+    }
+    private val watchdogScope = CoroutineScope(
+      SupervisorJob() + Dispatchers.IO.limitedParallelism(2) + watchdogExceptionHandler
+    )
+    @Volatile
+    private var lastWatchdogSkipLogMs: Long = 0L
 
     internal fun shouldSkipWatchdogWakeWork(
       bgServiceRunning: Boolean,
@@ -257,7 +287,7 @@ class KidsGuardWatchdogReceiver : BroadcastReceiver() {
           PendingIntent.FLAG_UPDATE_CURRENT
         }
         val pi = PendingIntent.getBroadcast(appContext, REQUEST_CODE, intent, flags)
-        val triggerAt = SystemClock.elapsedRealtime() + delayMs.coerceAtLeast(30_000L)
+        val triggerAt = SystemClock.elapsedRealtime() + delayMs.coerceAtLeast(15_000L)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
           if (am.canScheduleExactAlarms()) {
             am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
@@ -276,7 +306,7 @@ class KidsGuardWatchdogReceiver : BroadcastReceiver() {
           val intent = Intent(appContext, KidsGuardWatchdogReceiver::class.java).apply { action = ACTION_WATCHDOG_PULSE }
           val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE else PendingIntent.FLAG_UPDATE_CURRENT
           val pi = PendingIntent.getBroadcast(appContext, REQUEST_CODE, intent, flags)
-          val triggerAt = SystemClock.elapsedRealtime() + delayMs.coerceAtLeast(30_000L)
+          val triggerAt = SystemClock.elapsedRealtime() + delayMs.coerceAtLeast(15_000L)
           if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
           } else {

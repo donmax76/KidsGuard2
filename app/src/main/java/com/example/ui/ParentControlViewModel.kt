@@ -448,8 +448,11 @@ class ParentControlViewModel(application: Application) : AndroidViewModel(applic
       }
     }
 
-    // Start embedded LAN HTTP APK server so Child phones on Wi-Fi/Hotspot can download Parent's exact installed APK directly
-    com.example.util.ApkUpdateInstaller.startParentLanApkServer(getApplication())
+    // Pro 28: Поднимаем встроенный LAN HTTP APK-сервер (порт 49154) ТОЛЬКО на телефоне родителя, не на ребёнке!
+    val initBoot = com.example.util.BootPrefs.load(getApplication())
+    if (initBoot.permanentHardwareRole != "CHILD" && initBoot.role != "CHILD") {
+      com.example.util.ApkUpdateInstaller.startParentLanApkServer(getApplication())
+    }
 
     // Publish current build version & live APK URL to Firestore and check for updates
     com.example.util.ApkUpdateInstaller.publishLatestUpdateToCloud(
@@ -573,19 +576,26 @@ class ParentControlViewModel(application: Application) : AndroidViewModel(applic
             else -> AppRole.UNCONFIGURED
           }
           _deviceRole.value = role
-          val gpsAllowed = child?.gpsTrackingEnabled == true
-          val netAllowed = child?.networkLocationEnabled ?: true
-          com.example.location.LiveLocationTracker.setGpsTrackingAllowed(gpsAllowed)
-          com.example.location.LiveLocationTracker.setNetworkLocationAllowed(netAllowed)
-          val bgServiceOwnsGps = com.example.service.KidsGuardBackgroundService.isRunning
-          if ((role == AppRole.CHILD || permanentChild) && !com.example.location.LiveLocationTracker.isEmulator() && gpsAllowed && !bgServiceOwnsGps) {
-            locationTracker.startRealLocationUpdates()
-          } else {
-            locationTracker.stopLocationUpdates()
+          if (child != null) {
+            val gpsAllowed = child.gpsTrackingEnabled
+            val netAllowed = child.networkLocationEnabled
+            com.example.location.LiveLocationTracker.setGpsTrackingAllowed(gpsAllowed)
+            com.example.location.LiveLocationTracker.setNetworkLocationAllowed(netAllowed)
+            val bgServiceOwnsGps = com.example.service.KidsGuardBackgroundService.isRunning
+            if ((role == AppRole.CHILD || permanentChild) && !com.example.location.LiveLocationTracker.isEmulator() && gpsAllowed && !bgServiceOwnsGps) {
+              locationTracker.startRealLocationUpdates()
+            } else {
+              locationTracker.stopLocationUpdates()
+            }
           }
         }
       }
     }
+  }
+
+  override fun onCleared() {
+    locationTracker.destroy()
+    super.onCleared()
   }
 
   fun restoreChildModeIfTemporarySession() {

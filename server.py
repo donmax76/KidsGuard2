@@ -33,10 +33,11 @@ def _resolve_port():
 
 
 def _bind_server(listen_port):
+    bind_host = os.environ.get("HOST") or "127.0.0.1"
     last_err = None
     for attempt in range(10):
         try:
-            return ReusableThreadingTCPServer(("0.0.0.0", listen_port), CustomHandler)
+            return ReusableThreadingTCPServer((bind_host, listen_port), CustomHandler)
         except OSError as exc:
             last_err = exc
             if exc.errno == errno.EADDRINUSE and attempt < 9:
@@ -49,6 +50,7 @@ def _bind_server(listen_port):
 if __name__ == "__main__":
     os.chdir(os.path.dirname(os.path.abspath(__file__)) or ".")
     listen_port = _resolve_port()
+    bind_host = os.environ.get("HOST") or "127.0.0.1"
     httpd = _bind_server(listen_port)
 
     t = threading.Thread(target=_safe_mqtt_worker, daemon=True)
@@ -61,7 +63,7 @@ if __name__ == "__main__":
     signal.signal(signal.SIGINT, _handle_shutdown)
 
     try:
-        print(f"Serving at http://0.0.0.0:{listen_port}", flush=True)
+        print(f"Serving at http://{bind_host}:{listen_port}", flush=True)
         httpd.serve_forever(poll_interval=0.1)
     finally:
         httpd.server_close()

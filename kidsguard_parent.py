@@ -1103,6 +1103,28 @@ class ParentSyncEngine:
                     self._notify_user(f"Сообщение с ПК ({win_user or 'Ребёнок'})", txt, is_urgent=False)
             return
 
+        # --- PHONE PACKET CODE FILTER ---
+        want_phone_norm = re.sub(r"[^A-Za-z0-9]", "", str(cfg.get("phone_pairing_code") or "")).upper()
+        pkt_code_norm = re.sub(r"[^A-Za-z0-9]", "", code).upper()
+        if len(want_phone_norm) >= 6:
+            if pkt_code_norm:
+                if pkt_code_norm != want_phone_norm:
+                    return
+            else:
+                pkt_cid = int(msg.get("childId") or msg.get("id") or 0)
+                if mtype in ("CHILD_STATE", "CHILD_PATCH") or topic.startswith(f"{TOPIC_V34}/state/"):
+                    return
+                if pkt_cid > 0:
+                    with self.state_lock:
+                        known_ch = self.children_by_id.get(pkt_cid)
+                    if not known_ch:
+                        return
+                    known_norm = re.sub(r"[^A-Za-z0-9]", "", str(known_ch.get("pairingCode") or "")).upper()
+                    if known_norm != want_phone_norm:
+                        return
+                elif mtype in ("APPS_LIST", "RULES_LIST", "CHAT", "CHAT_CLEAR", "ALERT"):
+                    return
+
         # --- LOCK_STATE ---
         if mtype == "LOCK_STATE" or topic.startswith(f"{TOPIC_V34}/lock/"):
             cid = int(msg.get("childId") or msg.get("id") or 0)
@@ -1567,6 +1589,7 @@ class ParentSyncEngine:
         if self.pc_lan_cookie:
             headers["Cookie"] = self.pc_lan_cookie
         if self.pc_lan_csrf:
+            headers["X-CSRF"] = self.pc_lan_csrf
             headers["X-CSRF-Token"] = self.pc_lan_csrf
         body = None
         if data_obj is not None:
@@ -1584,6 +1607,7 @@ class ParentSyncEngine:
                 if self._pc_lan_login(base):
                     headers["Cookie"] = self.pc_lan_cookie
                     if self.pc_lan_csrf:
+                        headers["X-CSRF"] = self.pc_lan_csrf
                         headers["X-CSRF-Token"] = self.pc_lan_csrf
                     try:
                         req2 = urllib.request.Request(f"{base}{path}", data=body, headers=headers, method=method)
@@ -1666,6 +1690,7 @@ class ParentSyncEngine:
                 "pairing_code": code,
                 "action": action,
                 "data": data_obj,
+                "cmd_id": f"win_{now_ms}_{secrets.token_hex(4)}",
                 "ts": now_ms,
             }
             if pwd:
@@ -1876,27 +1901,42 @@ class ParentSyncEngine:
     def build_snapshot(self):
         now_ms = int(time.time() * 1000)
         cfg = self.get_config()
+        want_phone_norm = re.sub(r"[^A-Za-z0-9]", "", str(cfg.get("phone_pairing_code") or "")).upper()
         with self.state_lock:
-            # Deduplicate children by pairingCode or normalized custom name
+            # Deduplicate children strictly by pairingCode (only fallback to name if no real code exists)
             groups = []
             for cid, ch in self.children_by_id.items():
-                code = str(ch.get("pairingCode") or f"id_{cid}").strip()
+                raw_code = str(ch.get("pairingCode") or "").strip()
+                norm_code = re.sub(r"[^A-Za-z0-9]", "", raw_code).upper()
+                if len(want_phone_norm) >= 6 and norm_code != want_phone_norm:
+                    continue
+                code = raw_code or f"id_{cid}"
+                has_real_code = len(norm_code) >= 6
                 norm_name = str(ch.get("name") or "").strip().lower()
                 is_custom = len(norm_name) >= 2 and norm_name not in ("ребёнок", "ребенок", "child", "test")
                 matched = None
                 for g in groups:
-                    if code in g["codes"] or (is_custom and norm_name in g["names"]):
+                    if has_real_code and g["has_real_code"]:
+                        if norm_code in g["norm_codes"]:
+                            matched = g
+                            break
+                    elif code in g["codes"] or (not has_real_code and not g["has_real_code"] and is_custom and norm_name in g["names"]):
                         matched = g
                         break
                 if not matched:
                     groups.append({
                         "codes": {code},
+                        "norm_codes": {norm_code} if has_real_code else set(),
+                        "has_real_code": has_real_code,
                         "names": {norm_name} if is_custom else set(),
                         "ids": [cid],
                         "best": dict(ch),
                     })
                 else:
                     matched["codes"].add(code)
+                    if has_real_code:
+                        matched["norm_codes"].add(norm_code)
+                        matched["has_real_code"] = True
                     if is_custom:
                         matched["names"].add(norm_name)
                     matched["ids"].append(cid)

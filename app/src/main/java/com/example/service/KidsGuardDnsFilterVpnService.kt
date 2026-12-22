@@ -95,7 +95,11 @@ class KidsGuardDnsFilterVpnService : VpnService() {
         .setOngoing(true)
         .setPriority(NotificationCompat.PRIORITY_LOW)
         .build()
-      startForeground(44095, notif)
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        startForeground(44095, notif, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+      } else {
+        startForeground(44095, notif)
+      }
     } catch (_: Exception) {}
   }
 
@@ -257,23 +261,27 @@ class KidsGuardDnsFilterVpnService : VpnService() {
     }
 
     // Разрешённый домен — асинхронно проксируем DNS-запрос в 1.1.1.1 / 8.8.8.8 через protect(socket)
-    dnsExecutor.execute {
-      val upstreamReply = forwardDnsQueryToUpstream(dnsQuery) ?: return@execute
-      if (domain.isNotBlank() && upstreamReply.size >= 12) {
-        putCachedDnsResponse(domain, qtype, upstreamReply)
+    try {
+      dnsExecutor.execute {
+        val upstreamReply = forwardDnsQueryToUpstream(dnsQuery) ?: return@execute
+        if (domain.isNotBlank() && upstreamReply.size >= 12) {
+          putCachedDnsResponse(domain, qtype, upstreamReply)
+        }
+        val replyIpPacket = buildIpv4UdpPacket(
+          srcIp = dstIp,
+          dstIp = srcIp,
+          srcPort = dstPort,
+          dstPort = srcPort,
+          udpPayload = upstreamReply
+        )
+        synchronized(tunWriteLock) {
+          try {
+            tunOut.write(replyIpPacket)
+          } catch (_: Exception) {}
+        }
       }
-      val replyIpPacket = buildIpv4UdpPacket(
-        srcIp = dstIp,
-        dstIp = srcIp,
-        srcPort = dstPort,
-        dstPort = srcPort,
-        udpPayload = upstreamReply
-      )
-      synchronized(tunWriteLock) {
-        try {
-          tunOut.write(replyIpPacket)
-        } catch (_: Exception) {}
-      }
+    } catch (_: java.util.concurrent.RejectedExecutionException) {
+      // Сервис уже останавливается
     }
   }
 
@@ -412,6 +420,15 @@ class KidsGuardDnsFilterVpnService : VpnService() {
 
   override fun onRevoke() {
     stopVpnInternal()
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+        stopForeground(STOP_FOREGROUND_REMOVE)
+      } else {
+        @Suppress("DEPRECATION")
+        stopForeground(true)
+      }
+    } catch (_: Exception) {}
+    stopSelf()
     super.onRevoke()
   }
 
@@ -448,8 +465,8 @@ class KidsGuardDnsFilterVpnService : VpnService() {
     private val dnsResponseCache = ConcurrentHashMap<String, DnsCacheEntry>()
     @Volatile private var pendingVpnStopJob: kotlinx.coroutines.Job? = null
 
-    private val blockedDomainsCache = ConcurrentHashMap.newKeySet<String>()
-    private val blockedCategoriesCache = ConcurrentHashMap.newKeySet<String>()
+    @Volatile private var blockedDomainsCache: Set<String> = emptySet()
+    @Volatile private var blockedCategoriesCache: Set<String> = emptySet()
     private val lastDnsBlockLogByDomain = ConcurrentHashMap<String, Long>()
     private val lastDnsVisitLogByDomain = ConcurrentHashMap<String, Long>()
 
@@ -705,11 +722,9 @@ class KidsGuardDnsFilterVpnService : VpnService() {
         expanded.add(norm)
         RELATED_DOMAIN_ALIASES[norm]?.forEach { expanded.add(it) }
       }
-      blockedDomainsCache.clear()
-      blockedDomainsCache.addAll(expanded)
+      blockedDomainsCache = expanded
       if (categories != null) {
-        blockedCategoriesCache.clear()
-        blockedCategoriesCache.addAll(categories.map { it.trim().uppercase() })
+        blockedCategoriesCache = categories.map { it.trim().uppercase() }.toSet()
       }
     }
 
@@ -886,10 +901,8 @@ class KidsGuardDnsFilterVpnService : VpnService() {
     fun stopFilter(context: Context) {
       try {
         val appCtx = context.applicationContext
-        val intent = Intent(appCtx, KidsGuardDnsFilterVpnService::class.java).apply {
-          action = ACTION_STOP
-        }
-        appCtx.startService(intent)
+        val intent = Intent(appCtx, KidsGuardDnsFilterVpnService::class.java)
+        appCtx.stopService(intent)
       } catch (_: Exception) {}
       isRunning = false
     }

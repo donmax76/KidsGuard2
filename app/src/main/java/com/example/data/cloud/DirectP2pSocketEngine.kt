@@ -163,7 +163,14 @@ object DirectP2pSocketEngine {
   @Volatile
   private var preferredRelayHost = 0
 
-  private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+  private val engineExceptionHandler = kotlinx.coroutines.CoroutineExceptionHandler { _, throwable ->
+    Log.e(TAG, "Recovered DirectP2pSocketEngine coroutine error: ${throwable.message}", throwable)
+  }
+  // Pro 28 (Bug #3): Ограничиваем параллелизм рабочих задач (вместо голого Dispatchers.IO на 64 потока),
+  // чтобы на Xiaomi ребёнка количество JVM-потоков оставалось в безопасных 25–40 и не вызывало onLowMemory!
+  private val scope = CoroutineScope(
+    Dispatchers.IO.limitedParallelism(8) + SupervisorJob() + engineExceptionHandler
+  )
 
   private val _status = MutableStateFlow(P2pConnectionStatus(localDeviceIp = getLocalIpv4Address()))
   val status: StateFlow<P2pConnectionStatus> = _status.asStateFlow()
@@ -225,7 +232,7 @@ object DirectP2pSocketEngine {
   @Volatile private var vpsConnAckTimeoutJob: kotlinx.coroutines.Job? = null
 
   internal fun computeOkHttpMaxRequestsForRole(role: String): Pair<Int, Int> {
-    return if (role == "CHILD") 24 to 8 else 48 to 12
+    return if (role == "CHILD") 12 to 4 else 32 to 8
   }
 
   internal fun shouldRebindUdpBeaconSocket(boundIp: String?, currentWifiIp: String?): Boolean {
@@ -234,21 +241,48 @@ object DirectP2pSocketEngine {
     return boundIp?.trim() != cleanCurrent
   }
 
-  private fun shutdownOkHttpClientSafely(client: OkHttpClient?) {
-    if (client == null) return
-    try { client.connectionPool.evictAll() } catch (_: Exception) {}
-    try { client.dispatcher.cancelAll() } catch (_: Exception) {}
-    try { client.dispatcher.executorService.shutdown() } catch (_: Exception) {}
-  }
-
-  private fun buildResilientOkHttpClient(wifiBoundNetwork: Network? = null): OkHttpClient {
+  // Pro 28 (Bug #3): Единый общий Dispatcher + ConnectionPool для всех OkHttp-клиентов,
+  // чтобы каждый клиент (VPS, Public WSS, Network-bound) не создавал собственный пул из 15–24 потоков!
+  private val sharedOkHttpDispatcher: okhttp3.Dispatcher by lazy {
     val (maxReq, maxPerHost) = computeOkHttpMaxRequestsForRole(currentRole)
-    val dispatcher = okhttp3.Dispatcher().apply {
+    okhttp3.Dispatcher().apply {
       maxRequests = maxReq
       maxRequestsPerHost = maxPerHost
     }
+  }
+  private val sharedOkHttpConnectionPool: okhttp3.ConnectionPool by lazy {
+    okhttp3.ConnectionPool(4, 2, java.util.concurrent.TimeUnit.MINUTES)
+  }
+
+  private fun syncSharedOkHttpDispatcherLimits() {
+    val (maxReq, maxPerHost) = computeOkHttpMaxRequestsForRole(currentRole)
+    sharedOkHttpDispatcher.maxRequests = maxReq
+    sharedOkHttpDispatcher.maxRequestsPerHost = maxPerHost
+  }
+
+  private fun shutdownOkHttpClientSafely(client: OkHttpClient?) {
+    if (client == null) return
+    try {
+      if (client.connectionPool !== sharedOkHttpConnectionPool) {
+        client.connectionPool.evictAll()
+      }
+    } catch (_: Exception) {}
+    try {
+      if (client.dispatcher !== sharedOkHttpDispatcher) {
+        client.dispatcher.cancelAll()
+        client.dispatcher.executorService.shutdown()
+      }
+    } catch (_: Exception) {}
+  }
+
+  private fun buildResilientOkHttpClient(
+    wifiBoundNetwork: Network? = null,
+    allowCustomSelfSignedTls: Boolean = false
+  ): OkHttpClient {
+    syncSharedOkHttpDispatcherLimits()
     val builder = OkHttpClient.Builder()
-      .dispatcher(dispatcher)
+      .dispatcher(sharedOkHttpDispatcher)
+      .connectionPool(sharedOkHttpConnectionPool)
       .connectTimeout(9, java.util.concurrent.TimeUnit.SECONDS)
       .readTimeout(0, java.util.concurrent.TimeUnit.MILLISECONDS)
       .pingInterval(45, java.util.concurrent.TimeUnit.SECONDS)
@@ -262,24 +296,28 @@ object DirectP2pSocketEngine {
         })
       } catch (_: Exception) {}
     }
-    try {
-      val trustAllCerts = arrayOf<javax.net.ssl.TrustManager>(
-        object : javax.net.ssl.X509TrustManager {
-          override fun checkClientTrusted(chain: Array<java.security.cert.X509Certificate>, authType: String) {}
-          override fun checkServerTrusted(chain: Array<java.security.cert.X509Certificate>, authType: String) {}
-          override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> = emptyArray()
-        }
-      )
-      val sslContext = javax.net.ssl.SSLContext.getInstance("TLS")
-      sslContext.init(null, trustAllCerts, java.security.SecureRandom())
-      builder.sslSocketFactory(sslContext.socketFactory, trustAllCerts[0] as javax.net.ssl.X509TrustManager)
-      builder.hostnameVerifier { _, _ -> true }
-    } catch (_: Exception) {}
+    // Pro 28: Для публичных WSS-брокеров (EMQX/HiveMQ) используем штатную проверку сертификатов Android CA!
+    // Обход self-signed сертификатов оставляем ТОЛЬКО для пользовательского VPS-сервера.
+    if (allowCustomSelfSignedTls) {
+      try {
+        val trustAllCerts = arrayOf<javax.net.ssl.TrustManager>(
+          object : javax.net.ssl.X509TrustManager {
+            override fun checkClientTrusted(chain: Array<java.security.cert.X509Certificate>, authType: String) {}
+            override fun checkServerTrusted(chain: Array<java.security.cert.X509Certificate>, authType: String) {}
+            override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> = emptyArray()
+          }
+        )
+        val sslContext = javax.net.ssl.SSLContext.getInstance("TLS")
+        sslContext.init(null, trustAllCerts, java.security.SecureRandom())
+        builder.sslSocketFactory(sslContext.socketFactory, trustAllCerts[0] as javax.net.ssl.X509TrustManager)
+        builder.hostnameVerifier { _, _ -> true }
+      } catch (_: Exception) {}
+    }
     return builder.build()
   }
 
-  private val vpsHttpClient: OkHttpClient by lazy { buildResilientOkHttpClient(null) }
-  private val publicWssDefaultClient: OkHttpClient by lazy { buildResilientOkHttpClient(null) }
+  private val vpsHttpClient: OkHttpClient by lazy { buildResilientOkHttpClient(null, allowCustomSelfSignedTls = true) }
+  private val publicWssDefaultClient: OkHttpClient by lazy { buildResilientOkHttpClient(null, allowCustomSelfSignedTls = false) }
   @Volatile private var cachedNetworkBoundClientHandle: Long = -1L
   @Volatile private var cachedNetworkBoundClient: OkHttpClient? = null
   private val networkBoundClientLock = Any()
@@ -293,7 +331,7 @@ object DirectP2pSocketEngine {
         return existing
       }
       shutdownOkHttpClientSafely(existing)
-      val fresh = buildResilientOkHttpClient(targetNetwork)
+      val fresh = buildResilientOkHttpClient(targetNetwork, allowCustomSelfSignedTls = false)
       cachedNetworkBoundClientHandle = handle
       cachedNetworkBoundClient = fresh
       return fresh
@@ -301,8 +339,7 @@ object DirectP2pSocketEngine {
   }
 
   private fun evictAllHttpConnectionPools() {
-    try { publicWssDefaultClient.connectionPool.evictAll() } catch (_: Exception) {}
-    try { vpsHttpClient.connectionPool.evictAll() } catch (_: Exception) {}
+    try { sharedOkHttpConnectionPool.evictAll() } catch (_: Exception) {}
     synchronized(networkBoundClientLock) {
       shutdownOkHttpClientSafely(cachedNetworkBoundClient)
       cachedNetworkBoundClientHandle = -1L
@@ -1014,13 +1051,43 @@ object DirectP2pSocketEngine {
     return elapsed in 0L until ttlMs
   }
 
+  internal fun shouldDebounceTransportReset(
+    reason: String,
+    nowMs: Long,
+    lastResetMs: Long,
+    hasHealthyWan: Boolean,
+    cooldownMs: Long = 3_500L
+  ): Boolean {
+    if (lastResetMs <= 0L) return false
+    val elapsed = nowMs - lastResetMs
+    if (elapsed !in 0L until cooldownMs) return false
+    val lower = reason.trim().lowercase()
+    // Никогда не подавляем потерю сети, ручной сброс или явную смену режима 4G
+    if (lower.contains("lost") || lower == "manual" || lower.startsWith("allowmobiledata=")) {
+      return false
+    }
+    // Подавляем каскад net_avail -> default_net -> validated_transition -> link_ip_changed в пределах 3.5с
+    val isCascadeEvent = lower.startsWith("net_avail") ||
+      lower.startsWith("default_net") ||
+      lower == "validated_transition" ||
+      lower == "link_ip_changed"
+    return isCascadeEvent || (hasHealthyWan && lower == "validated_transition")
+  }
+
   /**
    * Полный чистый сброс транспортов (TCP:1883, WSS:443/8084/8884, VPS и при смене Wi-Fi — LAN).
    * Pro 20: Живой проверенный LAN-сокет в текущей Wi-Fi подсети НЕ рвётся при обычном переподключении WAN/MQTT!
+   * Pro 28 (Bug #3): Расширенный анти-дребезг (3.5с) гасит каскадные сбросы net_avail/default_net/validated_transition.
    */
   fun forceResetAllTransports(reason: String = "manual") {
     val now = System.currentTimeMillis()
-    if (reason == "validated_transition" && (now - lastForceResetAtMs) < 2_500L && hasHealthyLiveWan()) {
+    if (shouldDebounceTransportReset(
+        reason = reason,
+        nowMs = now,
+        lastResetMs = lastForceResetAtMs,
+        hasHealthyWan = hasHealthyLiveWan()
+      )
+    ) {
       signalNetworkWake()
       return
     }
@@ -2059,6 +2126,7 @@ object DirectP2pSocketEngine {
       appContext?.let { com.example.util.DeviceControlDebugger.init(it) }
     } catch (_: Exception) {}
     currentRole = role
+    syncSharedOkHttpDispatcherLimits()
     if (boundChildId > 0L) {
       thisDeviceBoundChildId = boundChildId
     }

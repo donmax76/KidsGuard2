@@ -203,15 +203,16 @@ interface KidsGuardDao {
           it.appName.contains("родительский контроль", ignoreCase = true)
       }
       .distinctBy { it.packageName.lowercase().trim() }
-      .distinctBy { it.appName.lowercase().trim() }
       .map { remote ->
         val prev = existingByPkg[remote.packageName.lowercase().trim()]
         if (prev != null) {
           remote.copy(
             id = 0,
             childId = childId,
-            isBlocked = remote.isBlocked || prev.isBlocked,
-            dailyLimitMinutes = if (remote.dailyLimitMinutes > 0) remote.dailyLimitMinutes else prev.dailyLimitMinutes,
+            // Pro 28: Уважаем явную разблокировку (false) и снятие лимита (0), сохраняя локальное состояние
+            // только если пришедший пакет — это список приложений без правил от ребёнка.
+            isBlocked = remote.isBlocked,
+            dailyLimitMinutes = remote.dailyLimitMinutes.coerceAtLeast(0),
             // КРИТИЧНО: Берём ТОЛЬКО сегодняшнее значение remote.usedMinutesToday (без maxOf с prev),
             // чтобы вчерашняя статистика телефона НИКОГДА не прибавлялась и не переносилась на сегодня!
             usedMinutesToday = remote.usedMinutesToday.coerceAtLeast(0)

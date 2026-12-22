@@ -18,8 +18,10 @@ import com.example.ui.screens.ChildLockScreenActivity
 import com.example.util.ApkUpdateInstaller
 import com.example.util.DeviceBatteryUtil
 import com.example.util.DeviceControlDebugger
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 
 private const val TAG = "KidsGuardBootReceiver"
@@ -34,7 +36,14 @@ class BootCompletedReceiver : BroadcastReceiver() {
       val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
       val statusMessage = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: "no message"
       val sessionId = intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1)
+      val callbackToken = intent.getStringExtra(ApkUpdateInstaller.EXTRA_OTA_CALLBACK_TOKEN).orEmpty()
       val otherPkg = intent.getStringExtra(PackageInstaller.EXTRA_OTHER_PACKAGE_NAME) ?: ""
+
+      // Pro 28 Security: Отклоняем любые поддельные внешние широковещательные пакеты ACTION_OTA_INSTALL_STATUS!
+      if (!ApkUpdateInstaller.isAuthorizedOtaCallback(sessionId, callbackToken)) {
+        Log.w(TAG, "Rejected unauthorized ACTION_OTA_INSTALL_STATUS broadcast (sessionId=$sessionId)")
+        return
+      }
       val statusName = decodePackageInstallerStatus(status)
 
       Log.i(TAG, "OTA PackageInstaller callback: sessionId=$sessionId, status=$status ($statusName), message='$statusMessage', otherPkg='$otherPkg'")
@@ -82,7 +91,12 @@ class BootCompletedReceiver : BroadcastReceiver() {
           ApkUpdateInstaller.clearOtaInstallWindow()
           com.example.util.ChildUpdatePromptOverlay.clearPendingReadyUpdate(appContext)
           Log.i(TAG, "OTA PackageInstaller STATUS_SUCCESS! Restoring child services & reporting new version.")
-          restoreServicesAndNotifyParentAfterUpdate(appContext, isPackageReplacedOrSuccess = true)
+          val pendingResult = goAsync()
+          restoreServicesAndNotifyParentAfterUpdate(
+            appContext = appContext,
+            isPackageReplacedOrSuccess = true,
+            pendingResult = pendingResult
+          )
         }
         else -> {
           ApkUpdateInstaller.clearOtaInstallWindow()
@@ -92,7 +106,8 @@ class BootCompletedReceiver : BroadcastReceiver() {
             TAG,
             "OTA PackageInstaller FAILED: status=$status ($statusName), msg='$statusMessage' (allowFallback=$allowAutoFallback, verifyAbort=$isVerifyAbort)"
           )
-          notifyParentOfOtaError(appContext, status, statusName, statusMessage)
+          val pendingResult = goAsync()
+          notifyParentOfOtaError(appContext, status, statusName, statusMessage, pendingResult)
           if (allowAutoFallback) {
             ApkUpdateInstaller.launchActionViewFallback(appContext)
           } else {
@@ -156,9 +171,9 @@ class BootCompletedReceiver : BroadcastReceiver() {
         }
       }
 
-      // LOCKED_BOOT_COMPLETED приходит ДО ввода ПИН-кода: Room ещё недоступен.
-      // Поднимаем только то, что читается из Device Protected Storage, удерживая процесс через goAsync().
-      if (action == Intent.ACTION_LOCKED_BOOT_COMPLETED) {
+      // Pro 28 Direct Boot Barrier: Любое событие ДО разблокировки хранилища (LOCKED_BOOT_COMPLETED,
+      // POWER_CONNECTED, BATTERY_LOW и т.д.) НЕ имеет права обращаться к Room SQLite или CE SharedPreferences!
+      if (!isStorageUnlockedNow) {
         val pendingResult = goAsync()
         startChildFromProtectedStorage(appContext, pendingResult)
         return
@@ -190,7 +205,7 @@ class BootCompletedReceiver : BroadcastReceiver() {
     appContext: Context,
     pendingResult: PendingResult? = null
   ) {
-    CoroutineScope(Dispatchers.IO).launch {
+    receiverScope.launch {
       var wl: android.os.PowerManager.WakeLock? = null
       try {
         val pm = appContext.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
@@ -247,34 +262,39 @@ class BootCompletedReceiver : BroadcastReceiver() {
     appContext: Context,
     status: Int,
     statusName: String,
-    statusMessage: String
+    statusMessage: String,
+    pendingResult: PendingResult? = null
   ) {
-    CoroutineScope(Dispatchers.IO).launch {
+    receiverScope.launch {
       try {
-        val dao = KidsGuardDatabase.getDatabase(appContext).kidsGuardDao()
-        val cfg = dao.getFamilyConfigOnce()
-        val cid = cfg?.thisDeviceChildId?.takeIf { it > 0L }
-          ?: cfg?.currentActiveChildId?.takeIf { it > 0L }
-          ?: 1L
-        dao.setChildUpdatePending(cid, false)
-        val isVerifyAbort = ApkUpdateInstaller.isPlayProtectVerificationAbort(status, statusMessage)
-        val humanMsg = if (isVerifyAbort) {
-          "Google Play Защита прервала проверку установки ($statusName). На телефоне ребёнка показана карточка «Повторить установку» с подсказкой («Подробнее» → «Всё равно установить»). Подробности: $statusMessage"
-        } else {
-          "При установке APK через PackageInstaller получен статус $statusName: $statusMessage"
+        kotlinx.coroutines.withTimeoutOrNull(MAX_RECEIVER_GO_ASYNC_MS) {
+          val dao = KidsGuardDatabase.getDatabase(appContext).kidsGuardDao()
+          val cfg = dao.getFamilyConfigOnce()
+          val cid = cfg?.thisDeviceChildId?.takeIf { it > 0L }
+            ?: cfg?.currentActiveChildId?.takeIf { it > 0L }
+            ?: 1L
+          dao.setChildUpdatePending(cid, false)
+          val isVerifyAbort = ApkUpdateInstaller.isPlayProtectVerificationAbort(status, statusMessage)
+          val humanMsg = if (isVerifyAbort) {
+            "Google Play Защита прервала проверку установки ($statusName). На телефоне ребёнка показана карточка «Повторить установку» с подсказкой («Подробнее» → «Всё равно установить»). Подробности: $statusMessage"
+          } else {
+            "При установке APK через PackageInstaller получен статус $statusName: $statusMessage"
+          }
+          val alert = AlertNotificationEntity(
+            childId = cid,
+            type = "OTA_INSTALL_ERROR",
+            title = if (isVerifyAbort) "⚠️ Play Защита прервала обновление" else "⚠️ Диагностика OTA ($statusName)",
+            message = humanMsg,
+            extraPayload = BuildConfig.VERSION_NAME,
+            timestamp = System.currentTimeMillis()
+          )
+          dao.insertAlert(alert)
+          CloudSyncManager(appContext).sendAlert(alert)
         }
-        val alert = AlertNotificationEntity(
-          childId = cid,
-          type = "OTA_INSTALL_ERROR",
-          title = if (isVerifyAbort) "⚠️ Play Защита прервала обновление" else "⚠️ Диагностика OTA ($statusName)",
-          message = humanMsg,
-          extraPayload = BuildConfig.VERSION_NAME,
-          timestamp = System.currentTimeMillis()
-        )
-        dao.insertAlert(alert)
-        CloudSyncManager(appContext).sendAlert(alert)
       } catch (e: Exception) {
         Log.w(TAG, "notifyParentOfOtaError failed: ${e.message}")
+      } finally {
+        try { pendingResult?.finish() } catch (_: Exception) {}
       }
     }
   }
@@ -311,7 +331,7 @@ class BootCompletedReceiver : BroadcastReceiver() {
       com.example.service.KidsGuardBootJobService.scheduleAll(appContext)
     }
 
-    CoroutineScope(Dispatchers.IO).launch {
+    receiverScope.launch {
       var wl: android.os.PowerManager.WakeLock? = null
       try {
         val pm = appContext.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
@@ -353,12 +373,13 @@ class BootCompletedReceiver : BroadcastReceiver() {
               com.example.util.BootPrefs.consumePro20EnableMobileDataMigrationOnce(appContext) ||
               com.example.util.BootPrefs.consumePro22MobileDataMigrationOnce(appContext, "CHILD") ||
               com.example.util.BootPrefs.consumePro24MobileDataMigrationOnce(appContext, "CHILD")
-            val effectiveAllowMobile = com.example.util.BootPrefs.resolveEffectiveAllowMobileDataForPro20(
-              migratedPro20Now = migratedMobile,
-              persistedAllowMobile = bootChild?.allowMobileData ?: bootCfg.allowMobileData
+            // Pro 28: BootPrefs авторитетен для allowMobileData на ребёнке (не даём устаревшей Room откатить его!)
+            val effectiveAllowMobile = com.example.util.BootPrefs.resolveAuthoritativeChildAllowMobileData(
+              bootPrefsAllowMobile = bootCfg.allowMobileData,
+              migratedForceEnableNow = migratedMobile
             )
-            if (migratedMobile && bootChild != null && !bootChild.allowMobileData) {
-              try { dao.updateChild(bootChild.copy(allowMobileData = true)) } catch (_: Exception) {}
+            if (bootChild != null && bootChild.allowMobileData != effectiveAllowMobile) {
+              try { dao.updateChild(bootChild.copy(allowMobileData = effectiveAllowMobile)) } catch (_: Exception) {}
             }
             if (bootChild != null) {
               com.example.data.cloud.RealtimeCloudRelay.replaceCachedChildProfile(
@@ -389,7 +410,7 @@ class BootCompletedReceiver : BroadcastReceiver() {
             DirectP2pSocketEngine.setAllowMobileData(effectiveAllowMobile, "BOOT_RESTORE")
             if (resolvedCode.length >= 6) {
               DirectP2pSocketEngine.updateBoundPairingCode(resolvedCode)
-              com.example.data.cloud.FirestoreCloudBridge.startChildCommandListener(appContext, childId, resolvedCode, forceRestart = true)
+              com.example.data.cloud.FirestoreCloudBridge.startChildCommandListener(appContext, childId, resolvedCode, forceRestart = false)
               com.example.data.cloud.FirestoreCloudBridge.verifyOrRetryConnection(appContext, force = true)
             }
             DirectP2pSocketEngine.startEngine("CHILD", childId)
@@ -446,6 +467,13 @@ class BootCompletedReceiver : BroadcastReceiver() {
 
   companion object {
     internal const val MAX_RECEIVER_GO_ASYNC_MS = 3_800L
+
+    private val receiverExceptionHandler = CoroutineExceptionHandler { _, t ->
+      Log.e(TAG, "Recovered BootCompletedReceiver coroutine error: ${t.message}", t)
+    }
+    private val receiverScope = CoroutineScope(
+      SupervisorJob() + Dispatchers.IO.limitedParallelism(2) + receiverExceptionHandler
+    )
 
     /**
      * На Android 14–16 после замены APK (MY_PACKAGE_REPLACED) или перезагрузки токен MediaProjection

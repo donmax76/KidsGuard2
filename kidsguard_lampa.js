@@ -1,6 +1,6 @@
 /**
  * KidsGuard Parent Plugin for Lampa TV (Universal: Android TV, Samsung Tizen, LG WebOS, Web)
- * Version: 1.2.0 (Firebase Firestore REST Cloud Sync + MQTT WSS Hybrid, GPS & Network/Cell Toggles,
+ * Version: 1.2.2 (Firebase Firestore REST Cloud Sync + MQTT WSS Hybrid, GPS & Network/Cell Toggles,
  *                 4G/Wi-Fi Mode, Remote Offline Master PIN, Xiaomi Diagnostics, 50m Stay Clustering,
  *                 Full-screen 100%, All Phone & PC Apps + Time Limits, Interactive Map, Session PIN)
  *
@@ -14,7 +14,7 @@
 (function (root) {
     'use strict';
 
-    var PLUGIN_VERSION = '1.2.1';
+    var PLUGIN_VERSION = '1.2.2';
     var PLUGIN_ID = 'kidsguard_lampa_parent';
 
     var TOPIC_V34 = 'kidsguard/eb6ecfcf/v34_p2p';
@@ -1562,7 +1562,7 @@
     function fsFetchLocations24h() {
         var normCode = fsNormalizeCode(getConfiguredChildCode());
         if (!normCode) return;
-        var url = FIREBASE_CFG.baseUrl + '/kg_devices/' + encodeURIComponent(normCode) + '/locations?pageSize=120&key=' + encodeURIComponent(FIREBASE_CFG.apiKey);
+        var url = FIREBASE_CFG.baseUrl + '/kg_devices/' + encodeURIComponent(normCode) + '/locations?pageSize=120&orderBy=recordedAtMs%20desc&key=' + encodeURIComponent(FIREBASE_CFG.apiKey);
         fsXhr('GET', url, null, 9500, function (err, status, data) {
             if (err || !data || !data.documents) return;
             var i, doc, ts;
@@ -1583,7 +1583,7 @@
     function fsFetchDiagnostics() {
         var normCode = fsNormalizeCode(getConfiguredChildCode());
         if (!normCode) return;
-        var url = FIREBASE_CFG.baseUrl + '/kg_devices/' + encodeURIComponent(normCode) + '/diagnostics?pageSize=10&key=' + encodeURIComponent(FIREBASE_CFG.apiKey);
+        var url = FIREBASE_CFG.baseUrl + '/kg_devices/' + encodeURIComponent(normCode) + '/diagnostics?pageSize=10&orderBy=exitTimestampMs%20desc&key=' + encodeURIComponent(FIREBASE_CFG.apiKey);
         fsXhr('GET', url, null, 8500, function (err, status, data) {
             if (err || !data || !data.documents) return;
             var list = [];
@@ -1609,7 +1609,7 @@
     function fsFetchCommands() {
         var normCode = fsNormalizeCode(getConfiguredChildCode());
         if (!normCode) return;
-        var url = FIREBASE_CFG.baseUrl + '/kg_devices/' + encodeURIComponent(normCode) + '/commands?pageSize=15&key=' + encodeURIComponent(FIREBASE_CFG.apiKey);
+        var url = FIREBASE_CFG.baseUrl + '/kg_devices/' + encodeURIComponent(normCode) + '/commands?pageSize=15&orderBy=createdClientMs%20desc&key=' + encodeURIComponent(FIREBASE_CFG.apiKey);
         fsXhr('GET', url, null, 8500, function (err, status, data) {
             if (err || !data || !data.documents) return;
             var list = [];
@@ -4000,8 +4000,16 @@
             px = Math.round(pxy.x - topLeftX);
             py = Math.round(pxy.y - topLeftY);
             if (px < -20 || px > w + 20 || py < -20 || py > h + 20) continue;
-            var isSel = i === state.map.selectedIdx;
-            svg += '<circle cx="' + px + '" cy="' + py + '" r="' + (isSel ? 9 : 5) + '" fill="' + (isSel ? '#F59E0B' : '#38BDF8') + '" stroke="#0F172A" stroke-width="2" />';
+            svg += '<circle cx="' + px + '" cy="' + py + '" r="5" fill="#38BDF8" stroke="#0F172A" stroke-width="2" />';
+        }
+        if (state.map.selectedIdx >= 0 && isValidGpsCoord(state.map.selectedLat, state.map.selectedLng)) {
+            var selPx = MapMath.latLngToWorldPx(state.map.selectedLat, state.map.selectedLng, z);
+            var sx = Math.round(selPx.x - topLeftX);
+            var sy = Math.round(selPx.y - topLeftY);
+            if (sx >= -30 && sx <= w + 30 && sy >= -30 && sy <= h + 30) {
+                svg += '<circle cx="' + sx + '" cy="' + sy + '" r="15" fill="rgba(245,158,11,0.28)" />';
+                svg += '<circle cx="' + sx + '" cy="' + sy + '" r="9" fill="#F59E0B" stroke="#FFFFFF" stroke-width="2.5" />';
+            }
         }
         if (isValidGpsCoord(ch.lat, ch.lng)) {
             var livePx = MapMath.latLngToWorldPx(ch.lat, ch.lng, z);
@@ -4076,6 +4084,8 @@
                 state.map.centerLat = state.child.lat;
                 state.map.centerLng = state.child.lng;
                 state.map.selectedIdx = -1;
+                state.map.selectedLat = null;
+                state.map.selectedLng = null;
                 renderDashboard('[data-focus-key="btn-map-center"]');
             }
         });
@@ -4131,6 +4141,8 @@
                     state.map.centerLat = entry.lat;
                     state.map.centerLng = entry.lng;
                     state.map.selectedIdx = idx;
+                    state.map.selectedLat = entry.lat;
+                    state.map.selectedLng = entry.lng;
                     renderDashboard('[data-focus-key="' + fKey + '"]');
                 };
                 row.kgAction = act;
@@ -5110,8 +5122,14 @@
             if (firebasePollTimer) { clearInterval(firebasePollTimer); firebasePollTimer = null; }
             var si;
             for (si = 0; si < sockets.length; si++) {
-                if (sockets[si] && sockets[si].ws) {
-                    try { sockets[si].ws.close(); } catch (e2) {}
+                if (sockets[si]) {
+                    try {
+                        if (typeof sockets[si].stop === 'function') {
+                            sockets[si].stop();
+                        } else if (sockets[si].ws) {
+                            sockets[si].ws.close();
+                        }
+                    } catch (e2) {}
                 }
             }
             sockets = [];
@@ -5144,7 +5162,7 @@
 
     if (typeof window !== 'undefined' && root.Lampa) {
         var existingVer = trimStr(window.__KG_LAMPA_ACTIVE_VERSION__ || (window.KidsGuardLampa && window.KidsGuardLampa.VERSION) || '');
-        var canTakeOver = !window[PLUGIN_ID] || !existingVer || compareSemver(PLUGIN_VERSION, existingVer) > 0;
+        var canTakeOver = !window[PLUGIN_ID] || !existingVer || compareSemver(PLUGIN_VERSION, existingVer) >= 0;
 
         if (canTakeOver) {
             // Tear down any older version (e.g., cached v1.0.0 / v1.0.1 left in Lampa Extensions)

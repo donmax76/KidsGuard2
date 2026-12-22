@@ -408,7 +408,12 @@ object PcBlockerClient {
     loadPersistedPcIdentity()
     val incomingClean = normalizePcCode(code)
     val expectedClean = normalizePcCode(configuredCode.ifBlank { "101-701" })
-    if (incomingClean.isNotBlank() && incomingClean != expectedClean) {
+    if (incomingClean.isBlank() || incomingClean != expectedClean) {
+      return false
+    }
+    val incomingPc = pcId.trim()
+    val expectedPc = configuredPcId.trim()
+    if (expectedPc.isNotBlank() && incomingPc.isNotBlank() && !incomingPc.equals(expectedPc, ignoreCase = true)) {
       return false
     }
     return true
@@ -420,18 +425,11 @@ object PcBlockerClient {
     if (code.isNotBlank() && normalizePcCode(code) != normalizePcCode(configuredCode)) {
       return
     }
-    if (pcId.isNotBlank()) {
-      if (configuredPcId.isBlank()) {
-        // Опознали конкретный ПК в нашей комнате — фиксируем его pc_id.
-        configuredPcId = pcId.trim()
-        codeExplicitlySet = true
-        changed = true
-      } else if (configuredPcId != pcId.trim()) {
-        // Тот же код, но другой pc_id (ПК переустановлен/пересоздан) — ТИХО обновляем id,
-        // НЕ стирая только что полученное состояние.
-        configuredPcId = pcId.trim()
-        changed = true
-      }
+    if (pcId.isNotBlank() && configuredPcId.isBlank()) {
+      // Фиксируем pc_id только при первой привязке; чужие ПК с тем же дефолтным кодом 101-701 не перехватывают сессию!
+      configuredPcId = pcId.trim()
+      codeExplicitlySet = true
+      changed = true
     }
     if (changed) persistPcIdentity()
   }
@@ -1556,6 +1554,11 @@ object PcBlockerClient {
           readMjpegStream(source)
         }
       } catch (e: Exception) {
+        // Pro 28: Если поток закрыт намеренно (performStop -> streamRequested == false),
+        // НЕ сбрасываем авторизованную LAN HTTP-сессию!
+        if (!streamRequested || e is kotlinx.coroutines.CancellationException) {
+          return@launch
+        }
         // Вышли из домашнего Wi-Fi на 4G/другую сеть — мгновенно сбрасываем зависший LAN-флаг
         // и сразу отправляем P2P-запрос потока без ожидания следующего цикла аренды!
         lastLanFrameReceivedMs = 0L
@@ -1668,6 +1671,10 @@ object PcBlockerClient {
           inPreferredConfig = Bitmap.Config.RGB_565
         }
         val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return@launch
+        if (!streamRequested) {
+          try { bmp.recycle() } catch (_: Exception) {}
+          return@launch
+        }
         val now = System.currentTimeMillis()
         _liveFrame.value = PcLiveFrame(bitmap = bmp, timestampMs = now)
         updateStreamStats(now, transport)
