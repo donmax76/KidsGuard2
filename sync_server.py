@@ -515,6 +515,12 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
+    def guess_type(self, path):
+        ctype = super().guess_type(path)
+        if ctype and (ctype.startswith('text/') or ctype in ('application/javascript', 'application/json')) and 'charset=' not in ctype.lower():
+            return f'{ctype}; charset=utf-8'
+        return ctype
+
     def end_headers(self):
         self.send_header('Access-Control-Allow-Origin', '*')
         self.send_header('Access-Control-Allow-Methods', 'GET, POST, HEAD, OPTIONS')

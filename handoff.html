@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>KidsGuard 2 — Файл для миграции (PROJECT_HANDOFF_FOR_AI.md)</title>
+  <style>
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #0f172a;
+      color: #e2e8f0;
+      line-height: 1.55;
+    }
+    .bar {
+      position: sticky;
+      top: 0;
+      z-index: 10;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 16px;
+      background: #1e293b;
+      border-bottom: 1px solid #334155;
+    }
+    .title {
+      font-weight: 700;
+      font-size: 15px;
+      color: #f8fafc;
+    }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    button, a.btn {
+      appearance: none;
+      border: 0;
+      border-radius: 8px;
+      padding: 10px 14px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .btn-primary {
+      background: #2563eb;
+      color: #ffffff;
+    }
+    .btn-secondary {
+      background: #334155;
+      color: #f8fafc;
+    }
+    .status {
+      font-size: 13px;
+      color: #93c5fd;
+    }
+    main {
+      max-width: 960px;
+      margin: 0 auto;
+      padding: 16px;
+    }
+    pre {
+      white-space: pre-wrap;
+      word-break: break-word;
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 12px;
+      padding: 16px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 13px;
+      color: #f1f5f9;
+      margin: 0;
+    }
+  </style>
+</head>
+<body>
+  <div class="bar">
+    <div>
+      <div class="title">PROJECT_HANDOFF_FOR_AI.md</div>
+      <div class="status" id="status">Загрузка файла в UTF-8...</div>
+    </div>
+    <div class="actions">
+      <button class="btn-primary" id="downloadBtn" type="button">Скачать .md файл</button>
+      <button class="btn-secondary" id="copyBtn" type="button">Скопировать весь текст</button>
+    </div>
+  </div>
+  <main>
+    <pre id="content">Загрузка...</pre>
+  </main>
+  <script>
+    let rawMarkdown = '';
+    const statusEl = document.getElementById('status');
+    const contentEl = document.getElementById('content');
+    const downloadBtn = document.getElementById('downloadBtn');
+    const copyBtn = document.getElementById('copyBtn');
+
+    async function loadDoc() {
+      try {
+        const res = await fetch('/PROJECT_HANDOFF_FOR_AI.md?t=' + Date.now());
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const buf = await res.arrayBuffer();
+        rawMarkdown = new TextDecoder('utf-8').decode(buf);
+        contentEl.textContent = rawMarkdown;
+        statusEl.textContent = 'Готово • UTF-8 • ' + Math.round(buf.byteLength / 1024) + ' КБ';
+      } catch (e) {
+        statusEl.textContent = 'Ошибка загрузки: ' + e.message;
+        contentEl.textContent = 'Не удалось загрузить файл: ' + e.message;
+      }
+    }
+
+    downloadBtn.addEventListener('click', () => {
+      if (!rawMarkdown) return;
+      const blob = new Blob([rawMarkdown], { type: 'text/markdown;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'PROJECT_HANDOFF_FOR_AI.md';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      statusEl.textContent = 'Файл PROJECT_HANDOFF_FOR_AI.md отправлен на скачивание';
+    });
+
+    copyBtn.addEventListener('click', async () => {
+      if (!rawMarkdown) return;
+      try {
+        await navigator.clipboard.writeText(rawMarkdown);
+        statusEl.textContent = 'Весь текст скопирован в буфер обмена';
+      } catch (_) {
+        const ta = document.createElement('textarea');
+        ta.value = rawMarkdown;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        ta.remove();
+        statusEl.textContent = 'Весь текст скопирован в буфер обмена';
+      }
+    });
+
+    loadDoc();
+  </script>
+</body>
+</html>
