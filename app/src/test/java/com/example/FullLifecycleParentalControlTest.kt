@@ -204,6 +204,8 @@ class FullLifecycleParentalControlTest {
     val deleteChild2Packet = org.json.JSONObject().apply {
       put("type", "CHILD_DELETE")
       put("id", 2L)
+      put("pairingCode", child2.pairingCode)
+      put("ts", System.currentTimeMillis())
     }
     com.example.data.cloud.RealtimeCloudRelay.ingestImmediateStateJson(deleteChild2Packet)
     assertEquals(null, com.example.data.cloud.RealtimeCloudRelay.getCachedChild(2L))
