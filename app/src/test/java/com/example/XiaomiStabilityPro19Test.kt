@@ -1,6 +1,7 @@
 package com.example
 
 import com.example.data.cloud.FirestoreCloudBridge
+import com.example.service.KidsGuardAccessibilityService
 import com.example.service.KidsGuardBackgroundService
 import com.example.util.DeviceSecurityPermissionHelper
 import org.junit.Assert.assertEquals
