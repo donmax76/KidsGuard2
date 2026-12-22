@@ -813,10 +813,7 @@ object FirestoreCloudBridge {
         val encKey = java.net.URLEncoder.encode(cfg.apiKey, "UTF-8")
         val urlStr = "https://firestore.googleapis.com/v1/projects/${cfg.projectId}/databases/$encDb/documents:commit?key=$encKey"
         val url = java.net.URL(urlStr)
-        val activeNet = if (DirectP2pSocketEngine.currentRole == "CHILD" && !DirectP2pSocketEngine.isMobileDataAllowed()) {
-          null // keep default routing or Wi-Fi
-        } else null
-        conn = (if (activeNet != null) activeNet.openConnection(url) else url.openConnection()) as java.net.HttpURLConnection
+        conn = url.openConnection() as java.net.HttpURLConnection
         conn.requestMethod = "POST"
         conn.connectTimeout = timeoutMs.coerceIn(2_000, 6_000)
         conn.readTimeout = timeoutMs.coerceIn(2_000, 6_000)
