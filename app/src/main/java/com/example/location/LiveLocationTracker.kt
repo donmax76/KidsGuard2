@@ -144,10 +144,12 @@ class LiveLocationTracker(
     @Volatile
     private var cachedGeoAddress: String = ""
 
-    private val geocodeHttpClient = OkHttpClient.Builder()
-      .connectTimeout(4, TimeUnit.SECONDS)
-      .readTimeout(4, TimeUnit.SECONDS)
-      .build()
+    private val geocodeHttpClient: OkHttpClient by lazy {
+      com.example.data.cloud.DirectP2pSocketEngine.newSharedOkHttpBuilder()
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(4, TimeUnit.SECONDS)
+        .build()
+    }
 
     fun isEmulator(): Boolean {
       val fp = (Build.FINGERPRINT ?: "").lowercase()

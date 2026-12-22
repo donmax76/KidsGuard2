@@ -92,7 +92,12 @@ object FirestoreCloudBridge {
     val recordedAtMs: Long
   )
 
-  private val bridgeScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+  private val bridgeExceptionHandler = CoroutineExceptionHandler { _, e ->
+    Log.w(TAG, "FirestoreCloudBridge coroutine exception: ${e.message}")
+  }
+  @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+  private val bridgeScope = CoroutineScope(Dispatchers.IO.limitedParallelism(4) + SupervisorJob() + bridgeExceptionHandler)
+  private val pulseInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
 
   @Volatile
   private var firestoreInstance: FirebaseFirestore? = null
@@ -490,6 +495,10 @@ object FirestoreCloudBridge {
   ): Boolean {
     val appCtx = context.applicationContext
     val now = System.currentTimeMillis()
+    // Pro 29: Никогда не сносим gRPC-канал прямо во время активного исходящего пульса
+    // или на самом первом холодном старте (пока ещё не было ни одного сбоя!) — иначе net_avail убивает JOB_NET_WAKE!
+    if (pulseInFlight.get()) return false
+    if (firestoreInstance == null) return false
     if (!force && !shouldResetFirestoreNetworkChannel(
         networkSwitched = false,
         consecutiveFailures = consecutivePulseFailures,
@@ -502,7 +511,7 @@ object FirestoreCloudBridge {
     }
     if (!networkResetInFlight.compareAndSet(false, true)) return false
     return try {
-      val db = firestoreInstance ?: getDb(appCtx) ?: return false
+      val db = firestoreInstance ?: return false
       lastNetworkChannelResetMs = System.currentTimeMillis()
       connectionVerified = false
       _cloudDiagnosticStatusFlow.value = "сброс gRPC ($reason)..."
@@ -528,7 +537,7 @@ object FirestoreCloudBridge {
   }
 
   /**
-   * Pro 26: Единая точка восстановления Firebase при смене Wi-Fi/сети или возврате из офлайна.
+   * Pro 26 / Pro 29: Единая точка восстановления Firebase при смене Wi-Fi/сети или возврате из офлайна.
    */
   fun onNetworkChangedForRecovery(
     context: Context,
@@ -541,7 +550,9 @@ object FirestoreCloudBridge {
     bridgeScope.launch {
       try {
         val now = System.currentTimeMillis()
-        if (shouldResetFirestoreNetworkChannel(
+        // На холодном старте (firestoreInstance == null) не сносим только что созданный канал
+        val hadEstablishedChannel = firestoreInstance != null && (lastConfirmedCloudPulseMs > 0L || consecutivePulseFailures > 0)
+        if (hadEstablishedChannel && !pulseInFlight.get() && shouldResetFirestoreNetworkChannel(
             networkSwitched = networkSwitched,
             consecutiveFailures = consecutivePulseFailures,
             nowMs = now,
@@ -554,7 +565,7 @@ object FirestoreCloudBridge {
         verifyOrRetryConnection(appCtx, force = networkSwitched)
         val normCode = normalizePairingCode(rawPairingCode.ifBlank { BootPrefs.getPairingCode(appCtx) })
         if (childId > 0L && normCode.isNotBlank() && DirectP2pSocketEngine.currentRole == "CHILD") {
-          startChildCommandListener(appCtx, childId, normCode, forceRestart = networkSwitched)
+          startChildCommandListener(appCtx, childId, normCode, forceRestart = networkSwitched && hadEstablishedChannel)
           if (DirectP2pSocketEngine.isChildNetworkAllowedNow()) {
             publishConfirmedChildPulse(
               context = appCtx,
@@ -667,12 +678,261 @@ object FirestoreCloudBridge {
     }
   }
 
+  // ==================== FIRESTORE REST v1 HTTPS FALLBACK (Pro 29) ====================
+
+  private data class RestConfig(
+    val projectId: String,
+    val databaseId: String,
+    val apiKey: String
+  )
+
+  private fun resolveRestConfig(appCtx: Context): RestConfig? {
+    return try {
+      val projectId = appCtx.getString(R.string.firebase_project_id).trim()
+      val dbId = appCtx.getString(R.string.firestore_database_id).trim().ifBlank { "(default)" }
+      val apiKey = appCtx.getString(R.string.firebase_api_key).trim()
+      if (projectId.isBlank() || apiKey.isBlank()) null else RestConfig(projectId, dbId, apiKey)
+    } catch (_: Exception) {
+      null
+    }
+  }
+
+  internal fun shouldSkipDuplicateChildCloudPulse(
+    pulseSource: String,
+    nowMs: Long,
+    lastConfirmedMs: Long,
+    minWindowMs: Long = 3_500L
+  ): Boolean {
+    if (lastConfirmedMs <= 0L) return false
+    val elapsed = nowMs - lastConfirmedMs
+    if (elapsed !in 0L until minWindowMs) return false
+    val upper = pulseSource.trim().uppercase()
+    val isPriorityMutation = upper.contains("LOCK") ||
+      upper.contains("POST_UPDATE") ||
+      upper.contains("LOC_FIX") ||
+      upper.contains("LOCATION_SYNC") ||
+      upper.contains("POWER_SAVE") ||
+      upper.contains("WAKE_BROKER") ||
+      upper.contains("BROKER_CONNECTED")
+    return !isPriorityMutation
+  }
+
+  internal fun buildFirestoreRestFieldValue(value: Any?): JSONObject? {
+    return when (value) {
+      null, is FieldValue -> null
+      is Boolean -> JSONObject().put("booleanValue", value)
+      is Int -> JSONObject().put("integerValue", value.toString())
+      is Long -> JSONObject().put("integerValue", value.toString())
+      is Double -> if (value.isFinite()) JSONObject().put("doubleValue", value) else null
+      is Float -> if (value.isFinite()) JSONObject().put("doubleValue", value.toDouble()) else null
+      is String -> JSONObject().put("stringValue", value)
+      else -> JSONObject().put("stringValue", value.toString())
+    }
+  }
+
+  internal fun buildFirestoreRestCommitPayload(
+    projectId: String,
+    databaseId: String,
+    docPath: String,
+    fields: Map<String, Any>,
+    serverTimestampField: String? = null
+  ): JSONObject {
+    val cleanDb = databaseId.ifBlank { "(default)" }
+    val cleanPath = docPath.trimStart('/')
+    val fieldsJson = JSONObject()
+    val maskPaths = org.json.JSONArray()
+    for ((k, v) in fields) {
+      if (k == serverTimestampField) continue
+      val encoded = buildFirestoreRestFieldValue(v) ?: continue
+      fieldsJson.put(k, encoded)
+      maskPaths.put(k)
+    }
+    val writeObj = JSONObject().apply {
+      put(
+        "update",
+        JSONObject().apply {
+          put("name", "projects/$projectId/databases/$cleanDb/documents/$cleanPath")
+          put("fields", fieldsJson)
+        }
+      )
+      put("updateMask", JSONObject().put("fieldPaths", maskPaths))
+      if (!serverTimestampField.isNullOrBlank()) {
+        put(
+          "updateTransforms",
+          org.json.JSONArray().put(
+            JSONObject().apply {
+              put("fieldPath", serverTimestampField)
+              put("setToServerValue", "REQUEST_TIME")
+            }
+          )
+        )
+      }
+    }
+    return JSONObject().put("writes", org.json.JSONArray().put(writeObj))
+  }
+
+  internal fun decodeFirestoreRestDocumentFields(fieldsObj: JSONObject?): Map<String, Any> {
+    if (fieldsObj == null) return emptyMap()
+    val out = HashMap<String, Any>()
+    val keys = fieldsObj.keys()
+    while (keys.hasNext()) {
+      val k = keys.next()
+      val v = fieldsObj.optJSONObject(k) ?: continue
+      when {
+        v.has("stringValue") -> out[k] = v.optString("stringValue", "")
+        v.has("booleanValue") -> out[k] = v.optBoolean("booleanValue", false)
+        v.has("integerValue") -> {
+          val parsed = v.optString("integerValue", "0").toLongOrNull() ?: v.optLong("integerValue", 0L)
+          out[k] = parsed
+        }
+        v.has("doubleValue") -> out[k] = v.optDouble("doubleValue", 0.0)
+      }
+    }
+    return out
+  }
+
+  private suspend fun executeFirestoreRestCommit(
+    appCtx: Context,
+    docPath: String,
+    fields: Map<String, Any>,
+    serverTimestampField: String? = null,
+    timeoutMs: Int = 4_500
+  ): Pair<Boolean, String> {
+    val cfg = resolveRestConfig(appCtx) ?: return false to "no_rest_cfg"
+    return kotlinx.coroutines.withContext(Dispatchers.IO) {
+      var conn: java.net.HttpURLConnection? = null
+      try {
+        val bodyStr = buildFirestoreRestCommitPayload(
+          projectId = cfg.projectId,
+          databaseId = cfg.databaseId,
+          docPath = docPath,
+          fields = fields,
+          serverTimestampField = serverTimestampField
+        ).toString()
+        val encDb = java.net.URLEncoder.encode(cfg.databaseId, "UTF-8")
+        val encKey = java.net.URLEncoder.encode(cfg.apiKey, "UTF-8")
+        val urlStr = "https://firestore.googleapis.com/v1/projects/${cfg.projectId}/databases/$encDb/documents:commit?key=$encKey"
+        val url = java.net.URL(urlStr)
+        val activeNet = if (DirectP2pSocketEngine.currentRole == "CHILD" && !DirectP2pSocketEngine.isMobileDataAllowed()) {
+          null // keep default routing or Wi-Fi
+        } else null
+        conn = (if (activeNet != null) activeNet.openConnection(url) else url.openConnection()) as java.net.HttpURLConnection
+        conn.requestMethod = "POST"
+        conn.connectTimeout = timeoutMs.coerceIn(2_000, 6_000)
+        conn.readTimeout = timeoutMs.coerceIn(2_000, 6_000)
+        conn.doOutput = true
+        conn.useCaches = false
+        conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+        conn.setRequestProperty("Accept", "application/json")
+        val bytes = bodyStr.toByteArray(Charsets.UTF_8)
+        conn.setFixedLengthStreamingMode(bytes.size)
+        conn.outputStream.use { it.write(bytes) }
+        val code = conn.responseCode
+        if (code in 200..299) {
+          try { conn.inputStream?.close() } catch (_: Exception) {}
+          true to "REST_HTTP_$code"
+        } else {
+          val errTxt = try {
+            conn.errorStream?.bufferedReader()?.readText()?.take(120).orEmpty()
+          } catch (_: Exception) { "" }
+          Log.w(TAG, "Firestore REST commit HTTP $code for $docPath: $errTxt")
+          false to "REST_HTTP_$code"
+        }
+      } catch (ce: CancellationException) {
+        throw ce
+      } catch (e: Exception) {
+        Log.w(TAG, "Firestore REST commit error for $docPath: ${e.message}")
+        false to "REST_${e.javaClass.simpleName}"
+      } finally {
+        try { conn?.disconnect() } catch (_: Exception) {}
+      }
+    }
+  }
+
+  private suspend fun drainPendingCommandsViaRestFallback(
+    appCtx: Context,
+    childId: Long,
+    normCode: String,
+    timeoutMs: Int = 4_000
+  ): Int {
+    val cfg = resolveRestConfig(appCtx) ?: return 0
+    val docs = kotlinx.coroutines.withContext(Dispatchers.IO) {
+      var conn: java.net.HttpURLConnection? = null
+      try {
+        val encDb = java.net.URLEncoder.encode(cfg.databaseId, "UTF-8")
+        val encCode = java.net.URLEncoder.encode(normCode, "UTF-8")
+        val encKey = java.net.URLEncoder.encode(cfg.apiKey, "UTF-8")
+        val urlStr = "https://firestore.googleapis.com/v1/projects/${cfg.projectId}/databases/$encDb/documents/$COLLECTION_DEVICES/$encCode/$SUBCOL_COMMANDS?pageSize=20&orderBy=createdClientMs%20desc&key=$encKey"
+        conn = (java.net.URL(urlStr).openConnection() as java.net.HttpURLConnection).apply {
+          requestMethod = "GET"
+          connectTimeout = timeoutMs.coerceIn(2_000, 6_000)
+          readTimeout = timeoutMs.coerceIn(2_000, 6_000)
+          useCaches = false
+          setRequestProperty("Accept", "application/json")
+        }
+        val code = conn.responseCode
+        if (code !in 200..299) return@withContext emptyMap<String, Map<String, Any>>()
+        val body = conn.inputStream.bufferedReader().readText()
+        val root = JSONObject(body)
+        val arr = root.optJSONArray("documents") ?: return@withContext emptyMap<String, Map<String, Any>>()
+        val out = LinkedHashMap<String, Map<String, Any>>()
+        for (i in 0 until arr.length()) {
+          val docObj = arr.optJSONObject(i) ?: continue
+          val name = docObj.optString("name", "")
+          val docId = name.substringAfterLast('/', "").trim()
+          if (docId.isBlank()) continue
+          val decoded = decodeFirestoreRestDocumentFields(docObj.optJSONObject("fields"))
+          if ((decoded["status"] as? String).orEmpty() == "PENDING") {
+            out[docId] = decoded
+          }
+        }
+        out
+      } catch (ce: CancellationException) {
+        throw ce
+      } catch (e: Exception) {
+        Log.w(TAG, "Firestore REST command drain error: ${e.message}")
+        emptyMap()
+      } finally {
+        try { conn?.disconnect() } catch (_: Exception) {}
+      }
+    }
+    if (docs.isEmpty()) return 0
+    val candidates = docs.map { (id, data) ->
+      QueuedCommandCandidate(
+        id = id,
+        command = (data["command"] as? String).orEmpty(),
+        createdClientMs = (data["createdClientMs"] as? Number)?.toLong() ?: 0L
+      )
+    }
+    val (orderedIds, supersededIds) = resolveOrderedPendingCommands(candidates)
+    var executed = 0
+    for (docId in orderedIds) {
+      val data = docs[docId] ?: continue
+      if (handlePendingCommandDoc(
+          context = appCtx,
+          db = firestoreInstance,
+          normCode = normCode,
+          fallbackChildId = childId,
+          cmdId = docId,
+          data = data,
+          superseded = docId in supersededIds,
+          preferRestAck = true
+        )
+      ) {
+        executed += 1
+      }
+    }
+    return executed
+  }
+
   // ==================== CHILD SIDE ====================
 
   /**
    * Выполняет ПОДТВЕРЖДЁННУЮ запись пульса ребёнка в Firebase Firestore с серверным временем,
    * текущим активным P2P/MQTT-брокером (Broker Rendezvous) и авторитетным состоянием блокировки,
    * а также сразу разбирает накопившиеся команды родителя из облачной очереди.
+   * Pro 29: При таймауте/зависании gRPC (холодный старт, Xiaomi Power Save Mode / Doze)
+   * мгновенно переключается на прямой HTTPS REST v1 `documents:commit` (< 500мс, 0 gRPC-потоков)!
    */
   suspend fun publishConfirmedChildPulse(
     context: Context,
@@ -687,197 +947,247 @@ object FirestoreCloudBridge {
     val appCtx = context.applicationContext
     val normCode = normalizePairingCode(rawPairingCode.ifBlank { BootPrefs.getPairingCode(appCtx) })
     if (normCode.isBlank()) return false
-    val db = getDb(appCtx) ?: return false
+    val unlocked = com.example.util.DeviceSecurityPermissionHelper.isUserUnlockedNow(appCtx)
+    if (!canOpenFirestoreInCurrentStorageState(unlocked)) return false
 
-    val (drainTimeoutMs, writeTimeoutMs) = computePulseTimeoutBudgetMs(fastWatchdogMode)
-
-    // Pro 19 / Pro 26: В обычном режиме разбираем очередь команд ДО записи пульса (чтобы не перетереть LOCK).
-    // В fastWatchdogMode (8.5с WakeLock) пишем пульс ПЕРВЫМ через SetOptions.merge() без перезаписи
-    // родительских тумблеров, а очередь команд разбираем сразу следом в оставшемся бюджете!
-    if (!skipCommandDrain && !fastWatchdogMode) {
-      drainPendingCommandsOnce(appCtx, childId, normCode, timeoutMs = drainTimeoutMs)
+    // Pro 29: Не дублируем 3 одновременных пульса в пределах 3.5с (JOB_NET_WAKE + FGS + CHILD_PONG)
+    if (shouldSkipDuplicateChildCloudPulse(pulseSource, System.currentTimeMillis(), lastConfirmedCloudPulseMs)) {
+      return true
     }
 
+    val db = getDb(appCtx)
     val health = XiaomiDiagnosticsHelper.collect(appCtx)
-    val modelName = "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}".trim().take(120)
-    val appVer = BuildConfig.VERSION_NAME.take(64)
-    val activeApp = activeAppOverride.ifBlank {
-      if (!health.screenOn) {
-        val battStr = if (health.batteryPct in 1..100) " • ${health.batteryPct}%" else ""
-        if (health.isCharging) "🌙 Спящий режим (на зарядке$battStr)"
-        else "🌙 Спящий режим (экран выключен$battStr)"
-      } else {
-        com.example.service.KidsGuardAccessibilityService.currentForegroundApp()
-      }
-    }.take(160)
-    val standbyDesc = standbyTextOverride.ifBlank {
-      if (!health.screenOn) {
-        val battStr = if (health.batteryPct in 1..100) " • ${health.batteryPct}%" else ""
-        if (health.isCharging) "🌙 Телефон не используется • Экран выключен (на зарядке$battStr)"
-        else "🌙 Телефон не используется • Экран выключен$battStr"
-      } else ""
-    }.take(200)
-
-    val nowClientMs = System.currentTimeMillis()
-    val activeBroker = DirectP2pSocketEngine.getPrimaryActiveBrokerLabel().take(64)
-    val activeLanIp = DirectP2pSocketEngine.getLocalIpv4Address().take(64)
-    val activeLanPort = if (DirectP2pSocketEngine.isChildLanServerActive()) DirectP2pSocketEngine.TCP_PORT else 0
-    val lockUpdatedAtMs = BootPrefs.getDeviceLockUpdatedAtMs(appCtx).coerceAtLeast(0L)
-    val lockUpdatedByRole = BootPrefs.getDeviceLockUpdatedByRole(appCtx)
-    val gpsEnabledNow = com.example.location.LiveLocationTracker.isGpsTrackingAllowed
-    val netLocEnabledNow = com.example.location.LiveLocationTracker.isNetworkLocationAllowed
-    // Pro 28: Не подставляем nowClientMs при 0L — иначе устаревшие дефолтные тумблеры ребёнка
-    // могут перетереть более свежие переключатели родителя!
-    val geoUpdatedAtMs = BootPrefs.getGeoConfigUpdatedAtMs(appCtx).coerceAtLeast(0L)
-    val gpsDiagCodeNow = com.example.location.LiveLocationTracker.lastGpsDiagCode.take(48)
-    val gpsDiagLabelNow = com.example.location.LiveLocationTracker.lastGpsDiagLabel.take(160)
-
-    val roomChild = try {
-      KidsGuardDatabase.getDatabase(appCtx).kidsGuardDao().getChildByIdOnce(childId)
-    } catch (_: Exception) { null }
-    val lastLat = roomChild?.lastLocationLat ?: 0.0
-    val lastLng = roomChild?.lastLocationLng ?: 0.0
-    val hasValidLastLoc = !(lastLat == 0.0 && lastLng == 0.0) &&
-      lastLat in -90.0..90.0 && lastLng in -180.0..180.0 &&
-      !com.example.location.LiveLocationTracker.isEmulatorSyntheticUsLocation(lastLat, lastLng)
-    val lastAddr = roomChild?.lastLocationAddress.orEmpty().take(200)
-    val lastLocTimeMs = roomChild?.lastLocationTime?.coerceAtLeast(0L) ?: 0L
-    val lastLocSource = com.example.location.LiveLocationTracker.classifyLocationSource(
-      com.example.location.LiveLocationTracker.lastFixProvider
-    ).let { src -> if (src in VALID_LOCATION_SOURCES) src else "NETWORK" }
-
-    val payload = hashMapOf<String, Any>(
-      "pairingCode" to normCode,
-      "childId" to childId.coerceAtLeast(1L),
-      "deviceModel" to modelName,
-      "appVersion" to appVer,
-      "deviceState" to health.deviceState,
-      "screenOn" to health.screenOn,
-      "batteryPct" to health.batteryPct,
-      "batteryUpdatedAtMs" to nowClientMs,
-      "isCharging" to health.isCharging,
-      "networkType" to health.networkType,
-      "activeAppName" to activeApp,
-      "standbyText" to standbyDesc,
-      "gpsDiagCode" to gpsDiagCodeNow,
-      "gpsDiagLabel" to gpsDiagLabelNow,
-      "activeBroker" to activeBroker,
-      "activeLanIp" to activeLanIp,
-      "activeLanPort" to activeLanPort,
-      "brokerUpdatedAtMs" to nowClientMs,
-      "lastSeenClientMs" to nowClientMs,
-      "lastSeenServerAt" to FieldValue.serverTimestamp(),
-      "batteryOptIgnored" to health.batteryOptIgnored,
-      "powerSaveMode" to health.powerSaveMode,
-      "backgroundRestricted" to health.backgroundRestricted,
-      "a11yEnabled" to health.a11yEnabled,
-      "isXiaomi" to health.isXiaomi,
-      "lastExitReasonCode" to health.lastExitReasonCode,
-      "lastExitReasonText" to health.lastExitReasonText.take(240),
-      "lastExitAtMs" to health.lastExitAtMs,
-      "pulseSource" to pulseSource.take(48)
-    )
-    // Pro 28: В fastWatchdogMode (до разбора команд) НЕ перезаписываем родительские тумблеры LOCK/GPS!
-    if (!fastWatchdogMode && lockUpdatedAtMs > 0L) {
-      payload["isDeviceLocked"] = BootPrefs.isDeviceLocked(appCtx)
-      payload["lockUpdatedAtMs"] = lockUpdatedAtMs
-      payload["lockUpdatedByRole"] = lockUpdatedByRole
-    }
-    if (!fastWatchdogMode && geoUpdatedAtMs > 0L) {
-      payload["gpsTrackingEnabled"] = gpsEnabledNow
-      payload["networkLocationEnabled"] = netLocEnabledNow
-      payload["geoConfigUpdatedAtMs"] = geoUpdatedAtMs
-    }
-    if (hasValidLastLoc) {
-      payload["lastLat"] = lastLat
-      payload["lastLng"] = lastLng
-      if (lastAddr.isNotBlank()) payload["lastAddress"] = lastAddr
-      payload["lastLocationAtMs"] = if (lastLocTimeMs > 0L) lastLocTimeMs else nowClientMs
-      payload["lastLocationSource"] = lastLocSource
+    val (drainTimeoutMs, baseWriteTimeoutMs) = computePulseTimeoutBudgetMs(fastWatchdogMode)
+    // В энергосбережении или Watchdog даём gRPC не более 3.2с, чтобы успеть сработать HTTPS REST-резерву!
+    val grpcWriteTimeoutMs = if (fastWatchdogMode || health.powerSaveMode) {
+      baseWriteTimeoutMs.coerceAtMost(3_200L)
+    } else {
+      baseWriteTimeoutMs.coerceAtMost(4_500L)
     }
 
-    val path = "$COLLECTION_DEVICES/$normCode"
-    var writeFailReason = ""
-    val writeOk = try {
-      val res = withTimeoutOrNull(writeTimeoutMs) {
-        db.collection(COLLECTION_DEVICES)
-          .document(normCode)
-          .set(payload, SetOptions.merge())
-          .awaitResult()
-        true
-      }
-      if (res != true) {
-        writeFailReason = "таймаут ${writeTimeoutMs}мс"
-      }
-      res == true
-    } catch (ce: CancellationException) {
-      // Pro 28 (Bug #2): Отмена корутины — НЕ сетевой сбой! Не инкрементируем consecutivePulseFailures и не сносим gRPC!
-      throw ce
-    } catch (e: Exception) {
-      if (isPulseCancellationError(e)) {
-        throw CancellationException("Firestore pulse cancelled", e)
-      }
-      writeFailReason = "${e.javaClass.simpleName}: ${e.message?.take(80) ?: "error"}"
-      logStructuredFirestoreError(e, OperationType.WRITE, path)
-      false
-    }
-
-    if (writeOk) {
-      consecutivePulseFailures = 0
-      lastConfirmedCloudPulseMs = System.currentTimeMillis()
-      connectionVerified = true
-      _cloudConnectedFlow.value = true
-      _cloudDiagnosticStatusFlow.value = "OK"
-      DirectP2pSocketEngine.markChildPongPublishedNow(lastConfirmedCloudPulseMs)
-
-      val offlineGapMs = BootPrefs.consumeOfflineGapDurationMs(appCtx)
-      if (offlineGapMs >= 120_000L) {
-        val gapMin = (offlineGapMs / 60_000L).coerceAtLeast(1L)
-        val resSummary = XiaomiDiagnosticsHelper.collectRuntimeResourceSummary()
-        DeviceControlDebugger.logEventImmediate(
-          action = "СВЯЗЬ_ВОССТАНОВЛЕНА_СВОДКА",
-          details = "Выход из офлайна (~${gapMin} мин) [$pulseSource] | IP=$activeLanIp | LAN=${activeLanPort > 0} | Брокер=$activeBroker | $resSummary | Посл.выход=${health.lastExitReasonCode}",
-          status = "SUCCESS",
-          source = "CHILD"
-        )
-      }
-
-      if (!skipCommandDrain && fastWatchdogMode) {
+    pulseInFlight.set(true)
+    try {
+      // Pro 19 / Pro 26: В обычном режиме разбираем очередь команд ДО записи пульса (чтобы не перетереть LOCK).
+      // В fastWatchdogMode (8.5с WakeLock) или Power Save Mode пишем пульс ПЕРВЫМ через merge, а команды разбираем следом!
+      if (!skipCommandDrain && !fastWatchdogMode && !health.powerSaveMode) {
         drainPendingCommandsOnce(appCtx, childId, normCode, timeoutMs = drainTimeoutMs)
       }
 
-      if (health.lastExitAtMs > 0L && XiaomiDiagnosticsHelper.shouldUploadDiagnosticEvent(appCtx, health.lastExitAtMs)) {
-        uploadDiagnosticEventOnce(appCtx, db, normCode, health, appVer)
+      val modelName = "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}".trim().take(120)
+      val appVer = BuildConfig.VERSION_NAME.take(64)
+      val activeApp = activeAppOverride.ifBlank {
+        if (!health.screenOn) {
+          val battStr = if (health.batteryPct in 1..100) " • ${health.batteryPct}%" else ""
+          if (health.isCharging) "🌙 Спящий режим (на зарядке$battStr)"
+          else "🌙 Спящий режим (экран выключен$battStr)"
+        } else {
+          com.example.service.KidsGuardAccessibilityService.currentForegroundApp()
+        }
+      }.take(160)
+      val standbyDesc = standbyTextOverride.ifBlank {
+        if (!health.screenOn) {
+          val battStr = if (health.batteryPct in 1..100) " • ${health.batteryPct}%" else ""
+          if (health.isCharging) "🌙 Телефон не используется • Экран выключен (на зарядке$battStr)"
+          else "🌙 Телефон не используется • Экран выключен$battStr"
+        } else ""
+      }.take(200)
+
+      val nowClientMs = System.currentTimeMillis()
+      val activeBroker = DirectP2pSocketEngine.getPrimaryActiveBrokerLabel().take(64)
+      val activeLanIp = DirectP2pSocketEngine.getLocalIpv4Address().take(64)
+      val activeLanPort = if (DirectP2pSocketEngine.isChildLanServerActive()) DirectP2pSocketEngine.TCP_PORT else 0
+      val lockUpdatedAtMs = BootPrefs.getDeviceLockUpdatedAtMs(appCtx).coerceAtLeast(0L)
+      val lockUpdatedByRole = BootPrefs.getDeviceLockUpdatedByRole(appCtx)
+      val gpsEnabledNow = com.example.location.LiveLocationTracker.isGpsTrackingAllowed
+      val netLocEnabledNow = com.example.location.LiveLocationTracker.isNetworkLocationAllowed
+      val geoUpdatedAtMs = BootPrefs.getGeoConfigUpdatedAtMs(appCtx).coerceAtLeast(0L)
+      val gpsDiagCodeNow = com.example.location.LiveLocationTracker.lastGpsDiagCode.take(48)
+      val gpsDiagLabelNow = com.example.location.LiveLocationTracker.lastGpsDiagLabel.take(160)
+
+      val roomChild = try {
+        KidsGuardDatabase.getDatabase(appCtx).kidsGuardDao().getChildByIdOnce(childId)
+      } catch (_: Exception) { null }
+      val lastLat = roomChild?.lastLocationLat ?: 0.0
+      val lastLng = roomChild?.lastLocationLng ?: 0.0
+      val hasValidLastLoc = !(lastLat == 0.0 && lastLng == 0.0) &&
+        lastLat in -90.0..90.0 && lastLng in -180.0..180.0 &&
+        !com.example.location.LiveLocationTracker.isEmulatorSyntheticUsLocation(lastLat, lastLng)
+      val lastAddr = roomChild?.lastLocationAddress.orEmpty().take(200)
+      val lastLocTimeMs = roomChild?.lastLocationTime?.coerceAtLeast(0L) ?: 0L
+      val lastLocSource = com.example.location.LiveLocationTracker.classifyLocationSource(
+        com.example.location.LiveLocationTracker.lastFixProvider
+      ).let { src -> if (src in VALID_LOCATION_SOURCES) src else "NETWORK" }
+
+      val payload = hashMapOf<String, Any>(
+        "pairingCode" to normCode,
+        "childId" to childId.coerceAtLeast(1L),
+        "deviceModel" to modelName,
+        "appVersion" to appVer,
+        "deviceState" to health.deviceState,
+        "screenOn" to health.screenOn,
+        "batteryPct" to health.batteryPct,
+        "batteryUpdatedAtMs" to nowClientMs,
+        "isCharging" to health.isCharging,
+        "networkType" to health.networkType,
+        "activeAppName" to activeApp,
+        "standbyText" to standbyDesc,
+        "gpsDiagCode" to gpsDiagCodeNow,
+        "gpsDiagLabel" to gpsDiagLabelNow,
+        "activeBroker" to activeBroker,
+        "activeLanIp" to activeLanIp,
+        "activeLanPort" to activeLanPort,
+        "brokerUpdatedAtMs" to nowClientMs,
+        "lastSeenClientMs" to nowClientMs,
+        "lastSeenServerAt" to FieldValue.serverTimestamp(),
+        "batteryOptIgnored" to health.batteryOptIgnored,
+        "powerSaveMode" to health.powerSaveMode,
+        "backgroundRestricted" to health.backgroundRestricted,
+        "a11yEnabled" to health.a11yEnabled,
+        "isXiaomi" to health.isXiaomi,
+        "lastExitReasonCode" to health.lastExitReasonCode,
+        "lastExitReasonText" to health.lastExitReasonText.take(240),
+        "lastExitAtMs" to health.lastExitAtMs,
+        "pulseSource" to pulseSource.take(48)
+      )
+      if (!fastWatchdogMode && !health.powerSaveMode && lockUpdatedAtMs > 0L) {
+        payload["isDeviceLocked"] = BootPrefs.isDeviceLocked(appCtx)
+        payload["lockUpdatedAtMs"] = lockUpdatedAtMs
+        payload["lockUpdatedByRole"] = lockUpdatedByRole
+      }
+      if (!fastWatchdogMode && !health.powerSaveMode && geoUpdatedAtMs > 0L) {
+        payload["gpsTrackingEnabled"] = gpsEnabledNow
+        payload["networkLocationEnabled"] = netLocEnabledNow
+        payload["geoConfigUpdatedAtMs"] = geoUpdatedAtMs
+      }
+      if (hasValidLastLoc) {
+        payload["lastLat"] = lastLat
+        payload["lastLng"] = lastLng
+        if (lastAddr.isNotBlank()) payload["lastAddress"] = lastAddr
+        payload["lastLocationAtMs"] = if (lastLocTimeMs > 0L) lastLocTimeMs else nowClientMs
+        payload["lastLocationSource"] = lastLocSource
       }
 
-      OfflineStoreAndForwardManager.flushUnsyncedHistoryToParent(appCtx, childId)
-    } else {
-      consecutivePulseFailures += 1
-      val allowMob = try { BootPrefs.load(appCtx).allowMobileData } catch (_: Exception) { true }
-      val resSummary = XiaomiDiagnosticsHelper.collectRuntimeResourceSummary()
-      DeviceControlDebugger.logEventImmediate(
-        action = "FIREBASE_ПУЛЬС_ОШИБКА",
-        details = "Пульс Firebase ($pulseSource) не доставлен [$writeFailReason, сбоев=$consecutivePulseFailures] (сеть=${health.networkType}, 4G=$allowMob, диаг=${_cloudDiagnosticStatusFlow.value}, $resSummary)",
-        status = "WARNING",
-        source = "CHILD"
-      )
-      if (shouldResetFirestoreNetworkChannel(
-          networkSwitched = false,
-          consecutiveFailures = consecutivePulseFailures,
-          nowMs = System.currentTimeMillis(),
-          lastResetMs = lastNetworkChannelResetMs,
-          lastConfirmedPulseMs = lastConfirmedCloudPulseMs
+      val path = "$COLLECTION_DEVICES/$normCode"
+      var writeFailReason = ""
+      var usedRestFallback = false
+      var writeOk = if (db != null) {
+        try {
+          val res = withTimeoutOrNull(grpcWriteTimeoutMs) {
+            db.collection(COLLECTION_DEVICES)
+              .document(normCode)
+              .set(payload, SetOptions.merge())
+              .awaitResult()
+            true
+          }
+          if (res != true) {
+            writeFailReason = "gRPC таймаут ${grpcWriteTimeoutMs}мс"
+          }
+          res == true
+        } catch (ce: CancellationException) {
+          throw ce
+        } catch (e: Exception) {
+          if (isPulseCancellationError(e)) {
+            throw CancellationException("Firestore pulse cancelled", e)
+          }
+          writeFailReason = "${e.javaClass.simpleName}: ${e.message?.take(80) ?: "error"}"
+          logStructuredFirestoreError(e, OperationType.WRITE, path)
+          false
+        }
+      } else {
+        writeFailReason = "db=null"
+        false
+      }
+
+      // Pro 29: Мгновенный HTTPS REST v1 резерв, если gRPC завис (холодный старт, Power Save Mode, Xiaomi Doze)
+      if (!writeOk) {
+        val (restOk, restNote) = executeFirestoreRestCommit(
+          appCtx = appCtx,
+          docPath = path,
+          fields = payload,
+          serverTimestampField = "lastSeenServerAt",
+          timeoutMs = if (fastWatchdogMode) 3_500 else 4_500
         )
-      ) {
-        bridgeScope.launch {
-          if (resetNetworkChannelIfNeeded(appCtx, "PULSE_FAIL_$consecutivePulseFailures", force = true)) {
-            startChildCommandListener(appCtx, childId, normCode, forceRestart = true)
+        if (restOk) {
+          writeOk = true
+          usedRestFallback = true
+          Log.i(TAG, "Firestore REST fallback succeeded for $pulseSource after $writeFailReason")
+        } else {
+          writeFailReason = "$writeFailReason + $restNote"
+        }
+      }
+
+      if (writeOk) {
+        consecutivePulseFailures = 0
+        lastConfirmedCloudPulseMs = System.currentTimeMillis()
+        connectionVerified = true
+        _cloudConnectedFlow.value = true
+        _cloudDiagnosticStatusFlow.value = if (usedRestFallback) "OK (HTTPS)" else "OK"
+        DirectP2pSocketEngine.markChildPongPublishedNow(lastConfirmedCloudPulseMs)
+
+        if (usedRestFallback) {
+          DeviceControlDebugger.logEvent(
+            action = "FIREBASE_HTTPS_РЕЗЕРВ",
+            details = "Пульс ($pulseSource) доставлен через быстрый HTTPS REST после $writeFailReason (сеть=${health.networkType}, эконом=${health.powerSaveMode})",
+            status = "SUCCESS",
+            source = "CHILD"
+          )
+        }
+
+        val offlineGapMs = BootPrefs.consumeOfflineGapDurationMs(appCtx)
+        if (offlineGapMs >= 120_000L) {
+          val gapMin = (offlineGapMs / 60_000L).coerceAtLeast(1L)
+          val resSummary = XiaomiDiagnosticsHelper.collectRuntimeResourceSummary()
+          DeviceControlDebugger.logEventImmediate(
+            action = "СВЯЗЬ_ВОССТАНОВЛЕНА_СВОДКА",
+            details = "Выход из офлайна (~${gapMin} мин) [$pulseSource${if (usedRestFallback) "/HTTPS" else ""}] | IP=$activeLanIp | LAN=${activeLanPort > 0} | Брокер=$activeBroker | $resSummary | Посл.выход=${health.lastExitReasonCode}",
+            status = "SUCCESS",
+            source = "CHILD"
+          )
+        }
+
+        if (!skipCommandDrain && (fastWatchdogMode || health.powerSaveMode || usedRestFallback)) {
+          if (usedRestFallback) {
+            drainPendingCommandsViaRestFallback(appCtx, childId, normCode, timeoutMs = 3_500)
+          } else {
+            drainPendingCommandsOnce(appCtx, childId, normCode, timeoutMs = drainTimeoutMs)
+          }
+        }
+
+        if (db != null && health.lastExitAtMs > 0L && XiaomiDiagnosticsHelper.shouldUploadDiagnosticEvent(appCtx, health.lastExitAtMs)) {
+          uploadDiagnosticEventOnce(appCtx, db, normCode, health, appVer)
+        }
+
+        OfflineStoreAndForwardManager.flushUnsyncedHistoryToParent(appCtx, childId)
+      } else {
+        consecutivePulseFailures += 1
+        val allowMob = try { BootPrefs.load(appCtx).allowMobileData } catch (_: Exception) { true }
+        val resSummary = XiaomiDiagnosticsHelper.collectRuntimeResourceSummary()
+        DeviceControlDebugger.logEventImmediate(
+          action = "FIREBASE_ПУЛЬС_ОШИБКА",
+          details = "Пульс Firebase ($pulseSource) не доставлен [$writeFailReason, сбоев=$consecutivePulseFailures] (сеть=${health.networkType}, 4G=$allowMob, эконом=${health.powerSaveMode}, диаг=${_cloudDiagnosticStatusFlow.value}, $resSummary)",
+          status = "WARNING",
+          source = "CHILD"
+        )
+        if (shouldResetFirestoreNetworkChannel(
+            networkSwitched = false,
+            consecutiveFailures = consecutivePulseFailures,
+            nowMs = System.currentTimeMillis(),
+            lastResetMs = lastNetworkChannelResetMs,
+            lastConfirmedPulseMs = lastConfirmedCloudPulseMs
+          )
+        ) {
+          bridgeScope.launch {
+            if (resetNetworkChannelIfNeeded(appCtx, "PULSE_FAIL_$consecutivePulseFailures", force = true)) {
+              startChildCommandListener(appCtx, childId, normCode, forceRestart = true)
+            }
           }
         }
       }
-    }
 
-    return writeOk
+      return writeOk
+    } finally {
+      pulseInFlight.set(false)
+    }
   }
 
   /**
@@ -1115,7 +1425,8 @@ object FirestoreCloudBridge {
     val appCtx = context.applicationContext
     val normCode = normalizePairingCode(rawPairingCode.ifBlank { BootPrefs.getPairingCode(appCtx) })
     if (normCode.isBlank()) return 0
-    val db = getDb(appCtx) ?: return 0
+    val db = getDb(appCtx)
+      ?: return drainPendingCommandsViaRestFallback(appCtx, childId, normCode, timeoutMs = 3_500)
 
     val path = "$COLLECTION_DEVICES/$normCode/$SUBCOL_COMMANDS"
     return try {
@@ -1127,7 +1438,10 @@ object FirestoreCloudBridge {
           .limit(20)
           .get(Source.SERVER)
           .awaitResult()
-      } ?: return 0
+      }
+      if (snap == null) {
+        return drainPendingCommandsViaRestFallback(appCtx, childId, normCode, timeoutMs = 3_500)
+      }
 
       val docsById = snap.documents.mapNotNull { d -> d.data?.let { d.id to it } }.toMap()
       val candidates = docsById.map { (id, data) ->
@@ -1159,18 +1473,19 @@ object FirestoreCloudBridge {
       throw ce
     } catch (e: Exception) {
       logStructuredFirestoreError(e, OperationType.LIST, path)
-      0
+      drainPendingCommandsViaRestFallback(appCtx, childId, normCode, timeoutMs = 3_500)
     }
   }
 
   private suspend fun handlePendingCommandDoc(
     context: Context,
-    db: FirebaseFirestore,
+    db: FirebaseFirestore?,
     normCode: String,
     fallbackChildId: Long,
     cmdId: String,
     data: Map<String, Any>,
-    superseded: Boolean = false
+    superseded: Boolean = false,
+    preferRestAck: Boolean = false
   ): Boolean {
     if (processedCommandIds.size > 500) {
       processedCommandIds.clear()
@@ -1225,23 +1540,42 @@ object FirestoreCloudBridge {
     }
 
     val cmdPath = "$COLLECTION_DEVICES/$normCode/$SUBCOL_COMMANDS/$cmdId"
-    try {
-      withTimeoutOrNull(5_000L) {
-        db.collection(COLLECTION_DEVICES)
-          .document(normCode)
-          .collection(SUBCOL_COMMANDS)
-          .document(cmdId)
-          .update(
-            mapOf(
-              "status" to newStatus,
-              "ackedAt" to FieldValue.serverTimestamp(),
-              "resultNote" to resultNote
+    var acked = false
+    if (!preferRestAck && db != null) {
+      try {
+        val ackRes = withTimeoutOrNull(4_000L) {
+          db.collection(COLLECTION_DEVICES)
+            .document(normCode)
+            .collection(SUBCOL_COMMANDS)
+            .document(cmdId)
+            .update(
+              mapOf(
+                "status" to newStatus,
+                "ackedAt" to FieldValue.serverTimestamp(),
+                "resultNote" to resultNote
+              )
             )
-          )
-          .awaitResult()
+            .awaitResult()
+          true
+        }
+        acked = ackRes == true
+      } catch (ce: CancellationException) {
+        throw ce
+      } catch (e: Exception) {
+        logStructuredFirestoreError(e, OperationType.UPDATE, cmdPath)
       }
-    } catch (e: Exception) {
-      logStructuredFirestoreError(e, OperationType.UPDATE, cmdPath)
+    }
+    if (!acked) {
+      executeFirestoreRestCommit(
+        appCtx = context.applicationContext,
+        docPath = cmdPath,
+        fields = mapOf(
+          "status" to newStatus,
+          "resultNote" to resultNote
+        ),
+        serverTimestampField = "ackedAt",
+        timeoutMs = 3_500
+      )
     }
     return shouldExecute
   }

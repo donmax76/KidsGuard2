@@ -1483,4 +1483,63 @@ class XiaomiStabilityPro19Test {
     assertFalse(com.example.location.LiveLocationTracker.isEmulatorSyntheticUsLocation(51.5074, -0.1278))  // London
     assertFalse(com.example.location.LiveLocationTracker.isEmulatorSyntheticUsLocation(40.3777, 49.8920))  // Baku real coords
   }
+
+  @Test
+  fun pro29FirestoreRestFallbackAndBurstDedupWork() {
+    val now = 30_000_000L
+
+    // 1. Burst dedup skips redundant non-priority pulses within 3.5s while allowing priority mutations
+    assertTrue(FirestoreCloudBridge.shouldSkipDuplicateChildCloudPulse("CHILD_PONG", now, now - 1_500L))
+    assertTrue(FirestoreCloudBridge.shouldSkipDuplicateChildCloudPulse("JOB_NET_WAKE", now, now - 2_000L))
+    assertFalse(FirestoreCloudBridge.shouldSkipDuplicateChildCloudPulse("CHILD_PONG", now, now - 5_000L))
+    assertFalse(FirestoreCloudBridge.shouldSkipDuplicateChildCloudPulse("LOCK_APPLIED", now, now - 500L))
+    assertFalse(FirestoreCloudBridge.shouldSkipDuplicateChildCloudPulse("POWER_SAVE_ON", now, now - 500L))
+    assertFalse(FirestoreCloudBridge.shouldSkipDuplicateChildCloudPulse("POST_UPDATE_RECOVERY", now, now - 500L))
+
+    // 2. Firestore REST v1 commit payload matches firestore.rules schema (fields + updateMask + REQUEST_TIME transform)
+    val commit = FirestoreCloudBridge.buildFirestoreRestCommitPayload(
+      projectId = "gen-lang-client-0664045019",
+      databaseId = "ai-studio-android-kidsguar-eb6ecfcf-afa9-4665-bff2-f057402e5c1f",
+      docPath = "kg_devices/122394",
+      fields = mapOf(
+        "pairingCode" to "122394",
+        "childId" to 2L,
+        "batteryPct" to 8,
+        "screenOn" to false,
+        "powerSaveMode" to true,
+        "lastLat" to 40.3777,
+        "lastSeenServerAt" to com.google.firebase.firestore.FieldValue.serverTimestamp()
+      ),
+      serverTimestampField = "lastSeenServerAt"
+    )
+    val writes = commit.getJSONArray("writes")
+    assertEquals(1, writes.length())
+    val write0 = writes.getJSONObject(0)
+    val update = write0.getJSONObject("update")
+    assertEquals(
+      "projects/gen-lang-client-0664045019/databases/ai-studio-android-kidsguar-eb6ecfcf-afa9-4665-bff2-f057402e5c1f/documents/kg_devices/122394",
+      update.getString("name")
+    )
+    val fields = update.getJSONObject("fields")
+    assertEquals("122394", fields.getJSONObject("pairingCode").getString("stringValue"))
+    assertEquals("2", fields.getJSONObject("childId").getString("integerValue"))
+    assertEquals("8", fields.getJSONObject("batteryPct").getString("integerValue"))
+    assertEquals(false, fields.getJSONObject("screenOn").getBoolean("booleanValue"))
+    assertEquals(true, fields.getJSONObject("powerSaveMode").getBoolean("booleanValue"))
+    assertEquals(40.3777, fields.getJSONObject("lastLat").getDouble("doubleValue"), 0.0001)
+    assertFalse("serverTimestampField must be set via updateTransforms, not raw fields", fields.has("lastSeenServerAt"))
+
+    val transforms = write0.getJSONArray("updateTransforms")
+    assertEquals(1, transforms.length())
+    assertEquals("lastSeenServerAt", transforms.getJSONObject(0).getString("fieldPath"))
+    assertEquals("REQUEST_TIME", transforms.getJSONObject(0).getString("setToServerValue"))
+
+    // 3. Firestore REST document field decoder restores String/Long/Boolean/Double cleanly
+    val decoded = FirestoreCloudBridge.decodeFirestoreRestDocumentFields(fields)
+    assertEquals("122394", decoded["pairingCode"])
+    assertEquals(2L, decoded["childId"])
+    assertEquals(8L, decoded["batteryPct"])
+    assertEquals(false, decoded["screenOn"])
+    assertEquals(true, decoded["powerSaveMode"])
+  }
 }

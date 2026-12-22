@@ -44,7 +44,8 @@ data class OfflineSyncStats(
  */
 object OfflineStoreAndForwardManager {
   private val scopeExceptionHandler = kotlinx.coroutines.CoroutineExceptionHandler { _, _ -> }
-  private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob() + scopeExceptionHandler)
+  @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+  private val scope = CoroutineScope(Dispatchers.IO.limitedParallelism(2) + SupervisorJob() + scopeExceptionHandler)
   private val flushInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
 
   private val _syncStats = MutableStateFlow(OfflineSyncStats())

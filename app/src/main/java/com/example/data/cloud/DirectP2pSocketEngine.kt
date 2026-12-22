@@ -241,17 +241,39 @@ object DirectP2pSocketEngine {
     return boundIp?.trim() != cleanCurrent
   }
 
-  // Pro 28 (Bug #3): Единый общий Dispatcher + ConnectionPool для всех OkHttp-клиентов,
-  // чтобы каждый клиент (VPS, Public WSS, Network-bound) не создавал собственный пул из 15–24 потоков!
+  // Pro 28 / Pro 29: Единый общий ограниченный Dispatcher + ConnectionPool для всех OkHttp-клиентов,
+  // чтобы OkHttp не плодил 20–40 потоков и не вызывал onLowMemory на Xiaomi!
+  private val sharedOkHttpExecutor: java.util.concurrent.ThreadPoolExecutor by lazy {
+    val maxThreads = if (currentRole == "CHILD") 10 else 18
+    java.util.concurrent.ThreadPoolExecutor(
+      0,
+      maxThreads,
+      30L,
+      java.util.concurrent.TimeUnit.SECONDS,
+      java.util.concurrent.SynchronousQueue(),
+      java.util.concurrent.ThreadFactory { r ->
+        Thread(r, "kg-okhttp").apply { isDaemon = true }
+      }
+    ).apply {
+      rejectedExecutionHandler = java.util.concurrent.ThreadPoolExecutor.CallerRunsPolicy()
+    }
+  }
   private val sharedOkHttpDispatcher: okhttp3.Dispatcher by lazy {
     val (maxReq, maxPerHost) = computeOkHttpMaxRequestsForRole(currentRole)
-    okhttp3.Dispatcher().apply {
+    okhttp3.Dispatcher(sharedOkHttpExecutor).apply {
       maxRequests = maxReq
       maxRequestsPerHost = maxPerHost
     }
   }
   private val sharedOkHttpConnectionPool: okhttp3.ConnectionPool by lazy {
     okhttp3.ConnectionPool(4, 2, java.util.concurrent.TimeUnit.MINUTES)
+  }
+
+  internal fun newSharedOkHttpBuilder(): OkHttpClient.Builder {
+    syncSharedOkHttpDispatcherLimits()
+    return OkHttpClient.Builder()
+      .dispatcher(sharedOkHttpDispatcher)
+      .connectionPool(sharedOkHttpConnectionPool)
   }
 
   private fun syncSharedOkHttpDispatcherLimits() {
@@ -793,7 +815,7 @@ object DirectP2pSocketEngine {
         try { ws.send(ByteString.of(*packetBytes)) } catch (_: Exception) {}
       }
       for (out in globalTcpOuts.toList()) {
-        scope.launch(Dispatchers.IO) {
+        scope.launch {
           try {
             synchronized(out) {
               out.write(packetBytes)
@@ -1207,14 +1229,19 @@ object DirectP2pSocketEngine {
     return elapsed < 0L || elapsed >= minIntervalMs
   }
 
+  private val lastAutoOnlineAnnounceByFamily = ConcurrentHashMap<String, Long>()
+
   private fun announceChildOnlineOnWanConnected(sourceLabel: String) {
     val cid = thisDeviceBoundChildId.takeIf { it > 0L }
       ?: appContext?.let { com.example.util.BootPrefs.load(it).childId.takeIf { id -> id > 0L } }
       ?: 1L
     val now = System.currentTimeMillis()
-    if (!shouldAutoAnnounceChildOnlineOnConnect(currentRole, cid, lastAutoOnlineAnnounceMs, now)) {
+    val familyKey = brokerFamilyOf(sourceLabel).ifBlank { "DEFAULT" }
+    val prevFamilyTs = lastAutoOnlineAnnounceByFamily[familyKey] ?: 0L
+    if (!shouldAutoAnnounceChildOnlineOnConnect(currentRole, cid, prevFamilyTs, now)) {
       return
     }
+    lastAutoOnlineAnnounceByFamily[familyKey] = now
     lastAutoOnlineAnnounceMs = now
     scope.launch {
       try {
@@ -1233,7 +1260,7 @@ object DirectP2pSocketEngine {
               )
             }
           }
-          Log.d(TAG, "Auto-announced CHILD_PONG + Firebase broker on $sourceLabel connect (childId=$cid)")
+          Log.d(TAG, "Auto-announced CHILD_PONG + Firebase broker on $sourceLabel ($familyKey) connect (childId=$cid)")
         }
       } catch (_: Exception) {}
     }
@@ -1548,7 +1575,7 @@ object DirectP2pSocketEngine {
       sentAny = true
       try { vpsWebSocket?.send(ByteString.of(0xC0.toByte(), 0x00.toByte())) } catch (_: Exception) {}
       vpsRawTcpOut?.let { rawOut ->
-        scope.launch(Dispatchers.IO) {
+        scope.launch {
           try {
             synchronized(rawOut) {
               rawOut.write(byteArrayOf(0xC0.toByte(), 0x00))
@@ -1580,7 +1607,7 @@ object DirectP2pSocketEngine {
       val lbl = activeTcpOutBrokerLabels[out] ?: ""
       if (!isChildCompatibleBrokerLabel(lbl)) continue
       sentAny = true
-      scope.launch(Dispatchers.IO) {
+      scope.launch {
         try {
           synchronized(out) {
             out.write(byteArrayOf(0xC0.toByte(), 0x00))
@@ -1673,7 +1700,7 @@ object DirectP2pSocketEngine {
       sentAnyWakePing = true
       val snapshot = globalTcpOuts.toList()
       for (out in snapshot) {
-        scope.launch(Dispatchers.IO) {
+        scope.launch {
           try {
             synchronized(out) {
               out.write(byteArrayOf(0xC0.toByte(), 0x00))
@@ -1716,7 +1743,7 @@ object DirectP2pSocketEngine {
         vpsWebSocket?.send(ByteString.of(0xC0.toByte(), 0x00.toByte()))
       } catch (_: Exception) {}
       vpsRawTcpOut?.let { rawOut ->
-        scope.launch(Dispatchers.IO) {
+        scope.launch {
           try {
             synchronized(rawOut) {
               rawOut.write(byteArrayOf(0xC0.toByte(), 0x00))
@@ -1734,7 +1761,7 @@ object DirectP2pSocketEngine {
     if (sentAnyWakePing) {
       val zombieWaitMs = if (currentRole == "CHILD") 10_000L else 6_000L
       val zombieThresholdMs = if (currentRole == "CHILD") 9_500L else 5_500L
-      scope.launch(Dispatchers.IO) {
+      scope.launch {
         delay(zombieWaitMs)
         if (hasAnyChildCompatibleWanConnected()) {
           val pruned = pruneSilentChildCompatibleSockets(wakePingSentAt)
@@ -2485,7 +2512,7 @@ object DirectP2pSocketEngine {
     if (!isScanningLanSubnet.compareAndSet(false, true)) return
     lastLanSubnetScanMs = now
 
-    scope.launch(Dispatchers.IO) {
+    scope.launch {
       try {
         val prefix = "${parts[0]}.${parts[1]}.${parts[2]}"
         val myLastOctet = parts[3].toIntOrNull() ?: -1
@@ -2599,7 +2626,7 @@ object DirectP2pSocketEngine {
           } catch (_: Exception) {}
 
           markParentPresenceActive(activeCid)
-          scope.launch(Dispatchers.IO) {
+          scope.launch {
             try {
               if (currentRole == "CHILD") {
                 RealtimeCloudRelay.publishChildPong(activeCid)
@@ -2667,7 +2694,7 @@ object DirectP2pSocketEngine {
     if (currentRole != "CHILD" || LiveLocationTracker.isEmulator()) return
     val wifiIp = wifiIpv4() ?: return
     if (wifiIp.isBlank() || wifiIp == "0.0.0.0" || wifiIp == "127.0.0.1") return
-    scope.launch(Dispatchers.IO) {
+    scope.launch {
       var udpSocket: DatagramSocket? = null
       try {
         udpSocket = try { DatagramSocket(0, InetAddress.getByName(wifiIp)) } catch (_: Exception) { DatagramSocket() }
@@ -4802,7 +4829,7 @@ object DirectP2pSocketEngine {
       } catch (_: Exception) {}
       vpsRawTcpOut?.let { rawOut ->
         vpsSent = true
-        scope.launch(Dispatchers.IO) {
+        scope.launch {
           try {
             synchronized(rawOut) {
               rawOut.write(vpsPkt)
@@ -4827,7 +4854,7 @@ object DirectP2pSocketEngine {
 
     val snapshot = globalTcpOuts.toList()
     for (out in snapshot) {
-      scope.launch(Dispatchers.IO) {
+      scope.launch {
         try {
           synchronized(out) {
             out.write(packetBytes)
@@ -4877,7 +4904,7 @@ object DirectP2pSocketEngine {
         }
       } catch (_: Exception) {}
       vpsRawTcpOut?.let { rawOut ->
-        scope.launch(Dispatchers.IO) {
+        scope.launch {
           try {
             synchronized(rawOut) {
               rawOut.write(packetBytes)
@@ -4891,7 +4918,7 @@ object DirectP2pSocketEngine {
     if (chosen != null) {
       val chosenTcp = tcpSnapshot.firstOrNull { activeTcpOutBrokerLabels[it].equals(chosen, ignoreCase = true) }
       if (chosenTcp != null) {
-        scope.launch(Dispatchers.IO) {
+        scope.launch {
           try {
             synchronized(chosenTcp) {
               chosenTcp.write(packetBytes)
@@ -4925,7 +4952,7 @@ object DirectP2pSocketEngine {
     for (out in tcpSnapshot) {
       val lbl = activeTcpOutBrokerLabels[out].orEmpty()
       if (pcCompatibleOnly && lbl.isNotBlank() && !isPcCompatibleBrokerLabel(lbl)) continue
-      scope.launch(Dispatchers.IO) {
+      scope.launch {
         try {
           synchronized(out) {
             out.write(packetBytes)
@@ -4966,7 +4993,7 @@ object DirectP2pSocketEngine {
       } catch (_: Exception) {}
       vpsRawTcpOut?.let { rawOut ->
         sentAny = true
-        scope.launch(Dispatchers.IO) {
+        scope.launch {
           try {
             synchronized(rawOut) {
               rawOut.write(packetBytes)
@@ -4990,7 +5017,7 @@ object DirectP2pSocketEngine {
       val lbl = activeTcpOutBrokerLabels[out].orEmpty()
       if (lbl.isNotBlank() && !isPcCompatibleBrokerLabel(lbl)) continue
       sentAny = true
-      scope.launch(Dispatchers.IO) {
+      scope.launch {
         try {
           synchronized(out) {
             out.write(packetBytes)

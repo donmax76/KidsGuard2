@@ -192,6 +192,21 @@ class KidsGuardBackgroundService : Service() {
             }
           }
         }
+        android.os.PowerManager.ACTION_POWER_SAVE_MODE_CHANGED -> {
+          val pm = getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+          val isPowerSave = pm?.isPowerSaveMode == true
+          val batt = readBatteryLevel()
+          com.example.util.DeviceControlDebugger.logEventImmediate(
+            action = "РЕЖИМ_ЭНЕРГОСБЕРЕЖЕНИЯ",
+            details = "Системный режим энергосбережения ${if (isPowerSave) "ВКЛЮЧЁН" else "ВЫКЛЮЧЕН"} (заряд=$batt%) — подтверждаем связь через Firebase HTTPS",
+            status = if (isPowerSave) "WARNING" else "INFO",
+            source = "CHILD"
+          )
+          wakeSocketAndSendHeartbeatNow(if (isPowerSave) "POWER_SAVE_ON" else "POWER_SAVE_OFF")
+          if (isPowerSave) {
+            KidsGuardBootJobService.scheduleImmediateNetworkWake(applicationContext, 30_000L)
+          }
+        }
       }
     }
   }
@@ -2588,6 +2603,7 @@ class KidsGuardBackgroundService : Service() {
         addAction(Intent.ACTION_SCREEN_OFF)
         addAction(Intent.ACTION_SCREEN_ON)
         addAction(Intent.ACTION_USER_PRESENT)
+        addAction(android.os.PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
       }
       androidx.core.content.ContextCompat.registerReceiver(
         applicationContext,

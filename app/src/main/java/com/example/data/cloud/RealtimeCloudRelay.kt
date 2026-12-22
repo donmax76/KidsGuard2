@@ -42,11 +42,13 @@ private const val TAG = "RealtimeCloudRelay"
  * Eliminates Firebase quota exhaustion (HTTP 429) and ensures strict separation between Child 1, Child 2, etc.
  */
 object RealtimeCloudRelay {
-  private val httpClient = OkHttpClient.Builder()
-    .connectTimeout(6, TimeUnit.SECONDS)
-    .readTimeout(6, TimeUnit.SECONDS)
-    .writeTimeout(6, TimeUnit.SECONDS)
-    .build()
+  private val httpClient: OkHttpClient by lazy {
+    DirectP2pSocketEngine.newSharedOkHttpBuilder()
+      .connectTimeout(6, TimeUnit.SECONDS)
+      .readTimeout(6, TimeUnit.SECONDS)
+      .writeTimeout(6, TimeUnit.SECONDS)
+      .build()
+  }
 
   private val childrenCache = ConcurrentHashMap<Long, ChildProfileEntity>()
   private val deletedChildIds = ConcurrentHashMap.newKeySet<Long>()
@@ -277,7 +279,8 @@ object RealtimeCloudRelay {
   private val _childLastSeenFlow = MutableStateFlow<Map<Long, Long>>(emptyMap())
   val childLastSeenFlow: StateFlow<Map<Long, Long>> = _childLastSeenFlow.asStateFlow()
   private val presenceExceptionHandler = kotlinx.coroutines.CoroutineExceptionHandler { _, _ -> }
-  private val presenceScope = CoroutineScope(Dispatchers.IO + SupervisorJob() + presenceExceptionHandler)
+  @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+  private val presenceScope = CoroutineScope(Dispatchers.IO.limitedParallelism(4) + SupervisorJob() + presenceExceptionHandler)
   @Volatile
   private var presenceHydratedFromDisk = false
 

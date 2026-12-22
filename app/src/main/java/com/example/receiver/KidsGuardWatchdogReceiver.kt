@@ -182,11 +182,17 @@ class KidsGuardWatchdogReceiver : BroadcastReceiver() {
             }
             if (wanReady) {
               RealtimeCloudRelay.publishChildPong(childId)
-            } else if (!cloudOk) {
-              com.example.service.KidsGuardBootJobService.scheduleWaitForNetworkReturn(
-                appContext,
-                wifiOnly = !boot.allowMobileData
-              )
+            }
+            if (!cloudOk) {
+              // Pro 29: Даже если MQTT=OK, при сбое Firebase не ждём 9 минут — ставим быстрый повтор через 25с!
+              com.example.service.KidsGuardBootJobService.scheduleImmediateNetworkWake(appContext, 25_000L)
+              scheduleWatchdog(appContext, 60_000L)
+              if (!wanReady) {
+                com.example.service.KidsGuardBootJobService.scheduleWaitForNetworkReturn(
+                  appContext,
+                  wifiOnly = !boot.allowMobileData
+                )
+              }
             }
           } else {
             com.example.service.KidsGuardBootJobService.scheduleWaitForNetworkReturn(

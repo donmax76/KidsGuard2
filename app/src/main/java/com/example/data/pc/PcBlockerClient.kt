@@ -276,14 +276,17 @@ private fun defaultPcEntries(): List<PcEntry> = listOf(
  * 2) Локальная веб-панель Hosts Blocker по домашнему Wi-Fi (http://<IP>:8765 с авторизацией по паролю и CSRF).
  */
 object PcBlockerClient {
-  private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+  @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+  private val scope = CoroutineScope(Dispatchers.IO.limitedParallelism(4) + SupervisorJob())
   private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
-  private val httpClient = OkHttpClient.Builder()
-    .connectTimeout(4, TimeUnit.SECONDS)
-    .readTimeout(5, TimeUnit.SECONDS)
-    .writeTimeout(4, TimeUnit.SECONDS)
-    .build()
+  private val httpClient: OkHttpClient by lazy {
+    DirectP2pSocketEngine.newSharedOkHttpBuilder()
+      .connectTimeout(4, TimeUnit.SECONDS)
+      .readTimeout(5, TimeUnit.SECONDS)
+      .writeTimeout(4, TimeUnit.SECONDS)
+      .build()
+  }
 
   @Volatile
   private var sessionCookie: String? = null

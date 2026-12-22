@@ -41,7 +41,8 @@ class KidsGuardBootJobService : JobService() {
   private val jobExceptionHandler = CoroutineExceptionHandler { _, throwable ->
     Log.e(TAG, "Recovered uncaught KidsGuardBootJobService error: ${throwable.message}", throwable)
   }
-  private val jobScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + jobExceptionHandler)
+  @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+  private val jobScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(3) + jobExceptionHandler)
   private val activeJobs = ConcurrentHashMap<Int, Job>()
 
   override fun onStartJob(params: JobParameters?): Boolean {
@@ -178,6 +179,10 @@ class KidsGuardBootJobService : JobService() {
           needsReschedule = true
           scheduleWaitForNetworkReturn(appContext, wifiOnly = !boot.allowMobileData)
           Log.w(TAG, "JobScheduler cloud & WAN not ready yet -> requesting OS reschedule (jobId=$jobId, childId=$childId)")
+        }
+        // Pro 29: Если MQTT=OK, но Firebase не подтвердился — не ждём 15 минут, ставим быстрый повтор через 25с!
+        if (!cloudOk && connectedOk) {
+          scheduleImmediateNetworkWake(appContext, 25_000L)
         }
 
         val nowLogMs = System.currentTimeMillis()
