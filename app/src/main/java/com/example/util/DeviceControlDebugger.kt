@@ -32,7 +32,7 @@ object DeviceControlDebugger {
   private const val MAX_LOG_ENTRIES = 140
   private const val MAX_PERSISTED_ENTRIES = 120
   private const val RESERVED_CHILD_LOG_QUOTA = 60
-  private const val DISK_FLUSH_INTERVAL_MS = 30_000L
+  private const val DISK_FLUSH_INTERVAL_MS = 120_000L
 
   // Шумные и частые фоновые события, которые НЕ должны засорять журнал и расходовать память/батарею
   private val IGNORED_NOISY_ACTIONS = setOf(
@@ -50,12 +50,11 @@ object DeviceControlDebugger {
     "ЧУЖОЙ_ПРОФИЛЬ_ОТБРОШЕН"
   )
 
-  // События с ограничением частоты (не чаще 1 раза в 60 секунд)
+  // События с ограничением частоты (60 с или 5 мин для рутинных фоновых событий — бережём батарею и журнал!)
   private val RATE_LIMITED_ACTIONS = setOf(
     "P2P_БРОКЕР_ПОДКЛЮЧЕН",
     "СТАТУС_ОНЛАЙН",
     "СТАТУС_ОФФЛАЙН",
-    "СТАТУС_ОФЛАЙН",
     "СЕТЬ_ВОССТАНОВЛЕНА",
     "СЕТЬ_ПОТЕРЯНА",
     "СРЕЗ_ПАРАМЕТРОВ",
@@ -65,8 +64,22 @@ object DeviceControlDebugger {
     "A11Y_ВОССТАНОВЛЕНИЕ",
     "FIREBASE_СТАТУС_РЕБЁНКА",
     "FIREBASE_ПУЛЬС_ОШИБКА",
+    "FIREBASE_ОЧЕРЕДЬ_КОМАНД",
+    "ОТКРЫТИЕ_ПРОГРАММЫ",
     "LAN_СЕРВЕР_СБОЙ"
   )
+
+  private val SLOW_RATE_LIMITED_ACTIONS = setOf(
+    "ОТКРЫТИЕ_ПРОГРАММЫ",
+    "FIREBASE_СТАТУС_РЕБЁНКА",
+    "СТОРОЖ_ПРОБУЖДЕНИЕ",
+    "СРЕЗ_ПАРАМЕТРОВ",
+    "A11Y_ВОССТАНОВЛЕНИЕ"
+  )
+
+  internal fun cooldownForRateLimitedActionMs(cleanAction: String): Long {
+    return if (cleanAction in SLOW_RATE_LIMITED_ACTIONS) 300_000L else 60_000L
+  }
 
   private val lastActionLogTimeMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
@@ -160,7 +173,8 @@ object DeviceControlDebugger {
     val now = System.currentTimeMillis()
     if (action in RATE_LIMITED_ACTIONS || cleanAction in RATE_LIMITED_ACTIONS) {
       val prevTs = lastActionLogTimeMs[cleanAction] ?: 0L
-      if (now - prevTs < 60_000L) return
+      val cooldownMs = cooldownForRateLimitedActionMs(cleanAction)
+      if (now - prevTs < cooldownMs) return
       lastActionLogTimeMs[cleanAction] = now
     }
     forceLogInternal(action, details, status, source, appVersion)

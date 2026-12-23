@@ -2101,9 +2101,20 @@ object RealtimeCloudRelay {
                   seenNames.add(nameKey)
               ) {
                 val authRule = authoritativeAppRules["${cid}_$pkgKey"] ?: authoritativeAppRules["${rawCid}_$pkgKey"]
-                // Авторитетные правила блокировки/лимитов родителя НЕ истекают через 10 минут:
-                // пакет APPS_LIST от ребёнка никогда не может самопроизвольно сбросить родительскую блокировку!
-                val resolvedBlocked = authRule?.first ?: o.optBoolean("isBlocked", false)
+                val remoteBlocked = o.optBoolean("isBlocked", false)
+                val ctxForRule = DirectP2pSocketEngine.appContext
+                val persistedParentOverride = if (DirectP2pSocketEngine.currentRole != "CHILD" && ctxForRule != null) {
+                  val ov = com.example.util.BootPrefs.getParentAppBlockOverride(ctxForRule, cid, pkgKey)
+                    ?: com.example.util.BootPrefs.getParentAppBlockOverride(ctxForRule, rawCid, pkgKey)
+                  if (ov != null && ov == remoteBlocked) {
+                    com.example.util.BootPrefs.clearParentAppBlockOverrideIfConfirmed(ctxForRule, cid, pkgKey, remoteBlocked)
+                    com.example.util.BootPrefs.clearParentAppBlockOverrideIfConfirmed(ctxForRule, rawCid, pkgKey, remoteBlocked)
+                  }
+                  ov
+                } else null
+                // Авторитетные правила блокировки/лимитов родителя (в ОЗУ и энергонезависимом BootPrefs)
+                // переживают перезапуск телефона родителя: устаревший APPS_LIST от ребёнка никогда не сбросит блокировку!
+                val resolvedBlocked = authRule?.first ?: persistedParentOverride ?: remoteBlocked
                 val resolvedLimit = authRule?.second ?: o.optInt("dailyLimitMinutes", 0)
                 parsed.add(
                   AppControlEntity(
@@ -2158,26 +2169,27 @@ object RealtimeCloudRelay {
         val ctx = DirectP2pSocketEngine.appContext
         if (ctx != null && pkg.isNotBlank()) {
           if (DirectP2pSocketEngine.currentRole == "CHILD" && blockedVal != null) {
-            com.example.util.BootPrefs.saveBlockedPackage(ctx, pkg, blockedVal)
+            com.example.util.BootPrefs.saveBlockedPackage(ctx, pkg, blockedVal, explicit = true)
             com.example.service.KidsGuardAccessibilityService.instance?.setPackageBlockedImmediate(pkg, blockedVal)
+          } else if (DirectP2pSocketEngine.currentRole != "CHILD" && blockedVal != null) {
+            // Синхронизация между двумя родителями: сохраняем явное решение второго родителя в BootPrefs
+            com.example.util.BootPrefs.saveParentAppBlockOverride(ctx, cid, pkg, blockedVal, now)
           }
           try {
             val dao = com.example.data.local.KidsGuardDatabase.getDatabase(ctx).kidsGuardDao()
-            val dbApps = dao.getAppsForChildOnce(cid)
-            val targetApp = dbApps.firstOrNull { it.packageName.trim().equals(pkg, ignoreCase = true) }
-            if (targetApp != null) {
-              if (blockedVal != null) {
-                dao.setAppBlocked(targetApp.id, blockedVal)
-              }
-              if (limitVal != null) {
-                dao.setAppLimit(targetApp.id, limitVal)
-              }
-              val updatedApp = targetApp.copy(
-                isBlocked = blockedVal ?: targetApp.isBlocked,
-                dailyLimitMinutes = limitVal ?: targetApp.dailyLimitMinutes
-              )
-              if (updatedApp != targetApp) {
-                dao.updateApp(updatedApp)
+            if (DirectP2pSocketEngine.currentRole == "CHILD") {
+              if (blockedVal != null) dao.setAppBlockedByPackageGlobal(pkg, blockedVal)
+              if (limitVal != null) dao.setAppLimitByPackageGlobal(pkg, limitVal)
+            } else {
+              val dbApps = dao.getAppsForChildOnce(cid)
+              val targetApp = dbApps.firstOrNull { it.packageName.trim().equals(pkg, ignoreCase = true) }
+              if (targetApp != null) {
+                if (blockedVal != null) {
+                  dao.setAppBlocked(targetApp.id, blockedVal)
+                }
+                if (limitVal != null) {
+                  dao.setAppLimit(targetApp.id, limitVal)
+                }
               }
             }
           } catch (_: Exception) {}
@@ -2264,12 +2276,28 @@ object RealtimeCloudRelay {
               dnsFilterEnabled = policyDnsFilter,
               dailyScreenLimitMinutes = policyDailyScreenLimit
             )
-            if (policyDailyScreenLimit != null) {
-              try {
-                val dao = com.example.data.local.KidsGuardDatabase.getDatabase(ctx).kidsGuardDao()
+            // Pro 30: Синхронизируем чёрный список и лимиты из PARENT_POLICY_SYNC напрямую в Room DB ребёнка,
+            // чтобы последующий Flow/REFRESH_APPS не увидел старый isBlocked=false в Room и не снял блокировку!
+            try {
+              val dao = com.example.data.local.KidsGuardDatabase.getDatabase(ctx).kidsGuardDao()
+              if (policyDailyScreenLimit != null) {
                 dao.setChildDailyLimit(cid, policyDailyScreenLimit)
-              } catch (_: Exception) {}
-            }
+              }
+              val roomApps = dao.getAllAppsOnce()
+              val roomPkgs = roomApps.map { it.packageName.trim().lowercase() }.toSet()
+              for (pkgKey in (allKnownPkgs + roomPkgs)) {
+                if (pkgKey.isBlank() || pkgKey.contains("kidsguard")) continue
+                val shouldBeBlocked = blockedSet.contains(pkgKey)
+                val existingRow = roomApps.firstOrNull { it.packageName.trim().equals(pkgKey, ignoreCase = true) }
+                if (existingRow != null && existingRow.isBlocked != shouldBeBlocked) {
+                  dao.setAppBlockedByPackageGlobal(pkgKey, shouldBeBlocked)
+                }
+                val targetLim = limitsMap[pkgKey]
+                if (existingRow != null && targetLim != null && existingRow.dailyLimitMinutes != targetLim) {
+                  dao.setAppLimitByPackageGlobal(pkgKey, targetLim)
+                }
+              }
+            } catch (_: Exception) {}
             if (policyA11yShield == false) {
               com.example.service.LockOverlayService.hideA11yTamperShield(ctx)
             }
@@ -2799,7 +2827,7 @@ object RealtimeCloudRelay {
     }
     if (DirectP2pSocketEngine.currentRole == "CHILD" && isChildScreenOn && DirectP2pSocketEngine.isParentActivelyConnected()) {
       val now = System.currentTimeMillis()
-      if (now - lastAutoChildLogsPushMs >= 300_000L) {
+      if (now - lastAutoChildLogsPushMs >= 1_200_000L) {
         lastAutoChildLogsPushMs = now
         publishChildDebugLogs(
           childId = targetId,
@@ -3242,13 +3270,21 @@ object RealtimeCloudRelay {
               payload = parentBroker
             )
           }
-          FirestoreCloudBridge.enqueueParentCommand(
-            context = ctx,
-            childId = targetId,
-            rawPairingCode = cmdAuthCode,
-            command = commandType,
-            payload = payload
-          )
+          // Pro 30: Рутинный фоновый PING(payload="1") НЕ пишем в облачную очередь Firestore,
+          // если ребёнок уже подтверждённо ОНЛАЙН (не будим радио ребёнка впустую).
+          // Явные команды «Разбудить» (WAKE / WAKE_CONFIRM / CHECK) и любые команды при офлайне идут в Firebase всегда!
+          val isRoutineOnlineHeartbeatPing = commandType == "PING" &&
+            (payload.isBlank() || payload == "1") &&
+            isChildOnlineNow
+          if (!isRoutineOnlineHeartbeatPing) {
+            FirestoreCloudBridge.enqueueParentCommand(
+              context = ctx,
+              childId = targetId,
+              rawPairingCode = cmdAuthCode,
+              command = commandType,
+              payload = payload
+            )
+          }
         } catch (_: Exception) {}
       }
     }
@@ -3617,6 +3653,15 @@ object RealtimeCloudRelay {
         limitMinutes ?: prevRule?.second,
         now
       )
+      if (isBlocked != null && DirectP2pSocketEngine.currentRole != "CHILD") {
+        val ctxForSave = DirectP2pSocketEngine.appContext
+        if (ctxForSave != null) {
+          com.example.util.BootPrefs.saveParentAppBlockOverride(ctxForSave, targetId, pkgKey, isBlocked, now)
+          if (rawId != targetId) {
+            com.example.util.BootPrefs.saveParentAppBlockOverride(ctxForSave, rawId, pkgKey, isBlocked, now)
+          }
+        }
+      }
     }
     // Немедленно обновляем локальный кэш appsCache на телефоне родителя, чтобы poller не откатил кнопку назад!
     for (cid in linkedSetOf(targetId, rawId)) {

@@ -767,34 +767,39 @@ class LiveLocationTracker(
       val mnc = parts[1].toIntOrNull()?.takeIf { it in 0..999 } ?: return null
       val lac = parts[2].toIntOrNull()?.takeIf { it > 0 && it != Int.MAX_VALUE } ?: return null
       val cid = parts[3].toLongOrNull()?.takeIf { it > 0L && it != Long.MAX_VALUE && it != Int.MAX_VALUE.toLong() } ?: return null
-      return try {
-        val url = "https://api.mylnikov.org/geolocation/cell?v=1.1&data=open&mcc=$mcc&mnc=$mnc&lac=$lac&cellid=$cid"
-        val req = Request.Builder()
-          .url(url)
-          .header("User-Agent", "KidsGuardAndroid/3.3.37")
-          .build()
-        geocodeHttpClient.newCall(req).execute().use { resp ->
-          if (!resp.isSuccessful) return null
-          val raw = resp.body?.string().orEmpty()
-          if (raw.isBlank()) return null
-          val root = JSONObject(raw)
-          if (root.optInt("result", 0) != 200) return null
-          val dataObj = root.optJSONObject("data") ?: return null
-          val lat = dataObj.optDouble("lat", 0.0)
-          val lng = dataObj.optDouble("lon", 0.0)
-          val range = dataObj.optDouble("range", 450.0).toFloat().coerceIn(50f, 5000f)
-          if (lat == 0.0 && lng == 0.0) return null
-          if (isEmulatorSyntheticUsLocation(lat, lng)) return null
-          Location("cell").apply {
-            latitude = lat
-            longitude = lng
-            accuracy = range
-            time = System.currentTimeMillis()
+      val urls = listOf(
+        "https://api.mylnikov.org/geolocation/cell?v=1.1&data=open&mcc=$mcc&mnc=$mnc&lac=$lac&cellid=$cid",
+        "https://api.mylnikov.org/geolocation/cell?v=1.1&mcc=$mcc&mnc=$mnc&lac=$lac&cellid=$cid"
+      )
+      for (url in urls) {
+        try {
+          val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", "KidsGuardAndroid/3.3.37")
+            .build()
+          geocodeHttpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return@use
+            val raw = resp.body?.string().orEmpty()
+            if (raw.isBlank()) return@use
+            val root = JSONObject(raw)
+            if (root.optInt("result", 0) != 200) return@use
+            val dataObj = root.optJSONObject("data") ?: return@use
+            val lat = dataObj.optDouble("lat", 0.0)
+            val lng = dataObj.optDouble("lon", 0.0)
+            val range = dataObj.optDouble("range", 450.0).toFloat().coerceIn(50f, 5000f)
+            if (lat == 0.0 && lng == 0.0) return@use
+            if (isEmulatorSyntheticUsLocation(lat, lng)) return@use
+            return Location("cell").apply {
+              latitude = lat
+              longitude = lng
+              accuracy = range
+              time = System.currentTimeMillis()
+            }
           }
+        } catch (_: Exception) {
         }
-      } catch (_: Exception) {
-        null
       }
+      return null
     }
 
     /**

@@ -46,6 +46,9 @@ class KidsGuardBackgroundService : Service() {
     Log.e(TAG, "Recovered uncaught KidsGuardBackgroundService coroutine error: ${throwable.message}", throwable)
   }
   private val serviceScope = CoroutineScope(Dispatchers.Default + SupervisorJob() + serviceExceptionHandler)
+  // Pro 30: Ограниченный пул IO-корутин (4 потока вместо 64) — удерживает процесс ребёнка в пределах 25–35 потоков.
+  @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+  private val bgIoDispatcher = Dispatchers.IO.limitedParallelism(4)
   internal fun isServiceScopeAlive(): Boolean = serviceScope.isActive
   private var locationManager: LocationManager? = null
   private var bgLocationListener: LocationListener? = null
@@ -172,7 +175,7 @@ class KidsGuardBackgroundService : Service() {
           }
           if (intent.action == Intent.ACTION_USER_PRESENT) {
             // Pro 15: Не показываем навязчивые всплывающие окна обновления поверх экрана ребёнка при разблокировке.
-            serviceScope.launch(Dispatchers.IO) {
+            serviceScope.launch(bgIoDispatcher) {
               delay(900L)
               com.example.data.cloud.FirestoreCloudBridge.verifyOrRetryConnection(applicationContext, force = false)
               com.example.data.cloud.DirectP2pSocketEngine.ensureChildLanServerRunning()
@@ -182,7 +185,7 @@ class KidsGuardBackgroundService : Service() {
                     startGpsTracking(requestImmediateFix = true)
                   }
                 }
-                serviceScope.launch(Dispatchers.IO) {
+                serviceScope.launch(bgIoDispatcher) {
                   if (activeChildId > 0) publishLiveDiagnostics(activeChildId)
                 }
               }
@@ -216,7 +219,7 @@ class KidsGuardBackgroundService : Service() {
     // Pro 24: До разблокировки хранилища (Direct Boot) не открываем Room/Firebase SQLite!
     if (!isDeviceStorageUnlocked()) return
     // Pro.91: Foreground-служба уже защищена системой — НЕ берём лишний PARTIAL_WAKE_LOCK на каждый SCREEN_ON/OFF!
-    serviceScope.launch(Dispatchers.IO) {
+    serviceScope.launch(bgIoDispatcher) {
       try {
         val dao = KidsGuardDatabase.getDatabase(applicationContext).kidsGuardDao()
         val bootCfg = com.example.util.BootPrefs.load(applicationContext)
@@ -457,7 +460,7 @@ class KidsGuardBackgroundService : Service() {
    */
   fun runDozeKeepalivePulse(initialChildId: Long, lockNeedsRepair: Boolean = false) {
     if (!dozeKeepalivePulseRunning.compareAndSet(false, true)) return
-    serviceScope.launch(Dispatchers.IO) {
+    serviceScope.launch(bgIoDispatcher) {
       var wakeLock: android.os.PowerManager.WakeLock? = null
       try {
         val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
@@ -554,7 +557,7 @@ class KidsGuardBackgroundService : Service() {
    * ждём настоящего CONNACK, отправляем обновлённую версию, уведомление и серию живых CHILD_PONG (+0с, +3с, +8с).
    */
   private fun runPostUpdateBackgroundRecovery(initialChildId: Long) {
-    serviceScope.launch(Dispatchers.IO) {
+    serviceScope.launch(bgIoDispatcher) {
       try {
         val dao = KidsGuardDatabase.getDatabase(applicationContext).kidsGuardDao()
         val bootCfg = com.example.util.BootPrefs.load(applicationContext)
@@ -889,7 +892,7 @@ class KidsGuardBackgroundService : Service() {
       }
 
       // Sync real installed apps from Child's physical phone to Cloud on service start (PRESERVING existing isBlocked & BootPrefs!)
-      launch(Dispatchers.IO) {
+      launch(bgIoDispatcher) {
         try {
           DeviceUsageTracker.ensureDailyMidnightReset(applicationContext, activeChildId)
           val realApps = com.example.util.DeviceAppsProvider.getInstalledLaunchableApps(applicationContext, activeChildId)
@@ -897,10 +900,16 @@ class KidsGuardBackgroundService : Service() {
             val bootBlockedSet = com.example.util.BootPrefs.getBlockedPackages(applicationContext).map { it.lowercase() }.toSet()
             val bootLimits = com.example.util.BootPrefs.getAppLimitsMap(applicationContext)
             val prevApps = dao.getAppsForChildOnce(activeChildId).associateBy { it.packageName.trim().lowercase() }
+            val nowMergeMs = System.currentTimeMillis()
             val merged = realApps.map { app ->
               val key = app.packageName.trim().lowercase()
               val prev = prevApps[key]
-              val mustBeBlocked = if (prev != null) prev.isBlocked else (key in bootBlockedSet)
+              val mustBeBlocked = com.example.util.BootPrefs.resolveChildAppBlockedState(
+                dbBlocked = prev?.isBlocked,
+                bootBlocked = key in bootBlockedSet,
+                explicitDecision = com.example.util.BootPrefs.getRecentExplicitAppBlockEntry(key),
+                nowMs = nowMergeMs
+              )
               com.example.util.BootPrefs.saveBlockedPackage(applicationContext, app.packageName, mustBeBlocked)
               val effectiveLimit = if ((prev?.dailyLimitMinutes ?: 0) > 0) {
                 prev!!.dailyLimitMinutes
@@ -988,12 +997,18 @@ class KidsGuardBackgroundService : Service() {
         }
       }
 
-      // 1б. Pro 27: Событийный энергосберегающий трекер маршрута (аналог Life360, порог движения 50 м).
+      // 1б. Pro 27 / Pro 30: Событийный энергосберегающий трекер маршрута (аналог Life360, порог движения 50 м).
       // - Если ребёнок стоит на месте (та же Wi-Fi сеть и та же сотовая вышка, якорь уже снят) →
       //   спутники GPS НЕ будятся, лишних опросов и дублей точек в БД/Firebase НЕТ (0% лишней нагрузки).
-      // - При реальном перемещении >= 50 м или смене Wi-Fi/сотовой вышки → аккуратная фиксация точки маршрута.
-      launch(Dispatchers.IO) {
+      // - При уходе из дома без интернета (офлайн, Wi-Fi нет, смена вышки):
+      //   1) Делает разовый короткий оффлайн-снимок GNSS (не чаще 1 раза в 12 мин, <0.2% батареи/день) — работает БЕЗ 4G!
+      //   2) Внутри зданий без спутников сохраняет отпечаток сотовой вышки (TTL 24ч), который расшифровывается по возвращении на Wi-Fi.
+      // - По возвращении домой на Wi-Fi сразу выгружает накопленный маршрут в Firebase (с HTTPS REST резервом) и обновляет адрес!
+      launch(bgIoDispatcher) {
         val recentCellSignatures = ArrayDeque<String>(4)
+        var lastObservedCellSig = ""
+        var lastOfflineGnssAttemptMs = 0L
+        var wasOnlineInRouteLoop = com.example.data.cloud.DirectP2pSocketEngine.childNetworkAllowed()
         var lastSampleMs = 0L
         var lastSampledLat = 0.0
         var lastSampledLng = 0.0
@@ -1017,6 +1032,9 @@ class KidsGuardBackgroundService : Service() {
                 ?: 1L
               val gpsAllowed = com.example.location.LiveLocationTracker.isGpsTrackingAllowed
               val netAllowed = com.example.location.LiveLocationTracker.isNetworkLocationAllowed
+              val onlineNow = com.example.data.cloud.DirectP2pSocketEngine.childNetworkAllowed()
+              val returnedOnlineAfterOffline = onlineNow && !wasOnlineInRouteLoop
+              wasOnlineInRouteLoop = onlineNow
 
               if (isChildNow && (gpsAllowed || netAllowed) &&
                 com.example.util.DeviceSecurityPermissionHelper.hasLocationPermission(applicationContext)
@@ -1025,17 +1043,24 @@ class KidsGuardBackgroundService : Service() {
                 val curCellSig = com.example.location.LiveLocationTracker.readServingCellSignature(applicationContext)
                 val curWifiSig = com.example.location.LiveLocationTracker.readConnectedWifiSignature(applicationContext)
                 val hasAnchor = (lastSampledLat != 0.0 || lastSampledLng != 0.0) && lastSampleMs > 0L
-                val wifiChanged = lastWifiSig.isNotBlank() && curWifiSig != lastWifiSig
+                val wifiChanged = (lastWifiSig.isNotBlank() && curWifiSig != lastWifiSig) ||
+                  (lastWifiSig.isBlank() && curWifiSig.isNotBlank() && hasAnchor)
                 val sameStableWifi = hasAnchor && curWifiSig.isNotBlank() && curWifiSig == lastWifiSig
-                val isNewCellTower = curCellSig.isNotBlank() && recentCellSignatures.isNotEmpty() && curCellSig !in recentCellSignatures
+                val isNewCellTower = curCellSig.isNotBlank() &&
+                  ((recentCellSignatures.isNotEmpty() && curCellSig !in recentCellSignatures) ||
+                    (!onlineNow && curCellSig != lastObservedCellSig))
 
                 // Pro 27: Если ребёнок находится на той же стабильной Wi-Fi сети и не менял сотовую вышку,
                 // и стартовая точка уже зафиксирована — спим полностью без опроса спутников и сети!
-                val shouldSkipStationaryWifi = sameStableWifi && !isNewCellTower && loopMotionPhase == com.example.location.LiveLocationTracker.MotionPhase.STATIONARY
+                val shouldSkipStationaryWifi = sameStableWifi && !isNewCellTower &&
+                  !returnedOnlineAfterOffline &&
+                  loopMotionPhase == com.example.location.LiveLocationTracker.MotionPhase.STATIONARY
 
                 val shouldSample = !shouldSkipStationaryWifi && (
                   !hasAnchor ||
                     wifiChanged ||
+                    returnedOnlineAfterOffline ||
+                    isNewCellTower ||
                     shouldSampleBackgroundRoutePoint(
                       nowMs = nowMs,
                       lastSampleMs = lastSampleMs,
@@ -1045,12 +1070,15 @@ class KidsGuardBackgroundService : Service() {
                     )
                   )
                 if (shouldSample) {
+                  val cellChangedFromPrevious = curCellSig.isNotBlank() && curCellSig != lastObservedCellSig
                   if (curCellSig.isNotBlank()) {
+                    lastObservedCellSig = curCellSig
                     recentCellSignatures.remove(curCellSig)
                     recentCellSignatures.addLast(curCellSig)
                     while (recentCellSignatures.size > 3) recentCellSignatures.removeFirst()
                   }
                   lastWifiSig = curWifiSig
+                  val prevSampleMs = lastSampleMs
                   lastSampleMs = nowMs
 
                   // При стоянке не будим тяжёлые спутники GPS впустую: используем сеть/вышки если разрешена сеть,
@@ -1062,7 +1090,7 @@ class KidsGuardBackgroundService : Service() {
                       isNewCellTower ||
                       loopMotionPhase == com.example.location.LiveLocationTracker.MotionPhase.MOVING
                     )
-                  val sampledLoc = when {
+                  var sampledLoc = when {
                     preferHighAccuracyNow && netAllowed -> {
                       com.example.location.LiveLocationTracker.awaitHighAccuracyLocation(applicationContext, 8_000L)
                         ?: com.example.location.LiveLocationTracker.awaitLowPowerNetworkOrCellLocation(applicationContext, 6_000L)
@@ -1075,6 +1103,35 @@ class KidsGuardBackgroundService : Service() {
                     }
                     else -> null
                   }
+
+                  // Pro 30: В офлайне (без Wi-Fi и без 4G) Android NETWORK_PROVIDER не имеет доступа к серверу геолокации
+                  // и возвращает либо null, либо старый домашний кэш. Если ребёнок ушёл из Wi-Fi на новую вышку —
+                  // выполняем 1-разовый короткий 6.5с оффлайн-фикс GNSS (не чаще раза в 12 мин, работает БЕЗ интернета!),
+                  // а при отсутствии спутников внутри здания — фиксируем вышку в Room для расшифровки по приходе домой.
+                  val isStaleCachedLocOffline = !onlineNow && sampledLoc != null &&
+                    ((nowMs - sampledLoc.time) > 3L * 60_000L ||
+                      (hasAnchor && cellChangedFromPrevious &&
+                        com.example.location.LiveLocationTracker.haversineDistanceMeters(
+                          lastSampledLat, lastSampledLng, sampledLoc.latitude, sampledLoc.longitude
+                        ) < 50.0))
+                  if (isStaleCachedLocOffline) {
+                    sampledLoc = null
+                  }
+                  if (sampledLoc == null && shouldAttemptOfflineSingleShotGnssFallback(
+                      onlineNow = onlineNow,
+                      netAllowed = netAllowed,
+                      gpsAllowed = gpsAllowed,
+                      connectedWifiSig = curWifiSig,
+                      cellTowerChanged = cellChangedFromPrevious || isNewCellTower,
+                      hasRecentSample = hasAnchor && (nowMs - prevSampleMs) < OFFLINE_MOVEMENT_GNSS_COOLDOWN_MS,
+                      nowMs = nowMs,
+                      lastOfflineGnssAttemptMs = lastOfflineGnssAttemptMs
+                    )
+                  ) {
+                    lastOfflineGnssAttemptMs = nowMs
+                    sampledLoc = com.example.location.LiveLocationTracker.awaitHighAccuracyLocation(applicationContext, 6_500L)
+                  }
+
                   if (sampledLoc != null) {
                     val speedKmh = (sampledLoc.speed * 3.6f).coerceAtLeast(0f)
                     val decision = com.example.location.LiveLocationTracker.evaluateAdaptiveLocationUpdate(
@@ -1086,11 +1143,11 @@ class KidsGuardBackgroundService : Service() {
                       anchorLat = lastSampledLat,
                       anchorLng = lastSampledLng,
                       anchorAccuracyMeters = lastSampledAcc,
-                      anchorTimeMs = if (hasAnchor) lastSampleMs else 0L,
+                      anchorTimeMs = if (hasAnchor) prevSampleMs else 0L,
                       currentPhase = loopMotionPhase,
-                      wifiSignatureChanged = wifiChanged,
+                      wifiSignatureChanged = wifiChanged || returnedOnlineAfterOffline,
                       cellSignatureChanged = isNewCellTower,
-                      forceOnDemand = false
+                      forceOnDemand = returnedOnlineAfterOffline
                     )
                     loopMotionPhase = decision.nextPhase
                     currentMotionPhase = decision.nextPhase
@@ -1109,8 +1166,7 @@ class KidsGuardBackgroundService : Service() {
                       } else {
                         provClassified
                       }
-                      val onlineNow = com.example.data.cloud.DirectP2pSocketEngine.childNetworkAllowed()
-                      val addr = if (decision.movedMeters < 50.0 && lastSampledAddr.isNotBlank()) {
+                      val addr = if (decision.movedMeters < 50.0 && lastSampledAddr.isNotBlank() && !lastSampledAddr.startsWith("Точка маршрута (")) {
                         lastSampledAddr
                       } else if (onlineNow) {
                         com.example.location.LiveLocationTracker.reverseGeocodeExact(
@@ -1125,7 +1181,7 @@ class KidsGuardBackgroundService : Service() {
                       lastSampledAddr = addr
 
                       dao.updateChildLocation(cid, sampledLoc.latitude, sampledLoc.longitude, addr, nowMs)
-                      if (decision.shouldRecordHistory) {
+                      if (decision.shouldRecordHistory || !onlineNow || returnedOnlineAfterOffline) {
                         com.example.data.cloud.OfflineStoreAndForwardManager.recordChildLocationOffline(
                           context = applicationContext,
                           childId = cid,
@@ -1135,6 +1191,7 @@ class KidsGuardBackgroundService : Service() {
                           speedKmh = speedKmh,
                           accuracyMeters = if (sampledLoc.accuracy > 0f) sampledLoc.accuracy else 250f,
                           source = src,
+                          forceRecord = returnedOnlineAfterOffline,
                           cellSignature = curCellSig
                         )
                       }
@@ -1147,23 +1204,28 @@ class KidsGuardBackgroundService : Service() {
                           source = "LOC_FIX",
                           force = false
                         )
+                        com.example.data.cloud.OfflineStoreAndForwardManager.flushUnsyncedHistoryToParent(applicationContext, cid)
                       }
                       publishLiveDiagnostics(cid)
+                    } else if (onlineNow && returnedOnlineAfterOffline) {
+                      com.example.data.cloud.OfflineStoreAndForwardManager.flushUnsyncedHistoryToParent(applicationContext, cid)
                     }
                   } else {
-                    if (netAllowed && curCellSig.isNotBlank() && isNewCellTower) {
+                    if (netAllowed && curCellSig.isNotBlank() && (cellChangedFromPrevious || isNewCellTower)) {
                       com.example.data.cloud.OfflineStoreAndForwardManager.recordOfflineCellTowerSighting(
                         context = applicationContext,
                         childId = cid,
                         cellSignature = curCellSig
                       )
                     }
-                    if (com.example.data.cloud.DirectP2pSocketEngine.childNetworkAllowed()) {
+                    if (onlineNow) {
                       com.example.data.cloud.OfflineStoreAndForwardManager.flushUnsyncedHistoryToParent(applicationContext, cid)
                     }
                   }
+                } else if (onlineNow && returnedOnlineAfterOffline) {
+                  com.example.data.cloud.OfflineStoreAndForwardManager.flushUnsyncedHistoryToParent(applicationContext, cid)
                 }
-              } else if (isChildNow && com.example.data.cloud.DirectP2pSocketEngine.childNetworkAllowed()) {
+              } else if (isChildNow && onlineNow) {
                 com.example.data.cloud.OfflineStoreAndForwardManager.flushUnsyncedHistoryToParent(applicationContext, cid)
               }
             }
@@ -1173,7 +1235,7 @@ class KidsGuardBackgroundService : Service() {
       }
 
       // 2. Fallback Foreground App, Anti-Tamper Reboot Shield & Block Enforcement Loop (энергосберегающий адаптивный интервал!)
-      launch(Dispatchers.IO) {
+      launch(bgIoDispatcher) {
         var lastUploadedAppLabel = ""
         var lastAppUploadTimeMs = 0L
         var lastA11yAutoHealAttemptMs = 0L
@@ -1390,7 +1452,7 @@ class KidsGuardBackgroundService : Service() {
             val isParentConnected = com.example.data.cloud.DirectP2pSocketEngine.isParentActivelyConnected()
             if (!isLockedNow && isParentWatchingLive) {
               ScreenShotManager.triggerHardwareScreenCapture(appLabel, false) { item ->
-                serviceScope.launch(Dispatchers.IO) {
+                serviceScope.launch(bgIoDispatcher) {
                   if (!item.base64Bitmap.isNullOrBlank()) {
                     cloudSync.uploadScreenSnapshot(activeChildId, appLabel, item.base64Bitmap)
                   }
@@ -1549,7 +1611,7 @@ class KidsGuardBackgroundService : Service() {
             cmdJob?.cancel()
             currentObservedId = activeChildId
             val targetObservedId = activeChildId
-            cmdJob = launch(Dispatchers.IO) {
+            cmdJob = launch(bgIoDispatcher) {
               try {
                 cloudSync.observeRemoteCommands(targetObservedId).collect { cmdPair ->
                   if (com.example.location.LiveLocationTracker.isEmulator()) return@collect
@@ -1584,7 +1646,7 @@ class KidsGuardBackgroundService : Service() {
                         val isBlocked = cmd == "BLOCK_APP"
                         val pkg = payload.trim()
                         if (pkg.isNotBlank()) {
-                          com.example.util.BootPrefs.saveBlockedPackage(applicationContext, pkg, isBlocked)
+                          com.example.util.BootPrefs.saveBlockedPackage(applicationContext, pkg, isBlocked, explicit = true)
                           com.example.util.PrivilegedRightsController.applyOsPackageSuspension(applicationContext, pkg, isBlocked)
                           com.example.receiver.AppBlockGuardReceiver.sendEnforceBroadcast(applicationContext, pkg, isBlocked)
                           KidsGuardAccessibilityService.instance?.setPackageBlockedImmediate(pkg, isBlocked)
@@ -1782,7 +1844,7 @@ class KidsGuardBackgroundService : Service() {
                         cloudSync.upsertBatteryLevel(activeChildId, sessBatt)
                         com.example.data.cloud.RealtimeCloudRelay.publishChildPong(activeChildId)
                         // При подключении родителя немедленно досылаем свежую статистику приложений и историю сайтов!
-                        serviceScope.launch(Dispatchers.IO) {
+                        serviceScope.launch(bgIoDispatcher) {
                           DeviceUsageTracker.syncRealUsageStats(applicationContext, activeChildId, force = true)
                         }
                         // Pro.93: 0 фоновых снимков экрана при старте сессии родителя (снимки строго по кнопке!)
@@ -1953,7 +2015,7 @@ class KidsGuardBackgroundService : Service() {
                           serviceScope.launch(Dispatchers.Main) {
                             startGpsTracking(requestImmediateFix = true)
                           }
-                          serviceScope.launch(Dispatchers.IO) {
+                          serviceScope.launch(bgIoDispatcher) {
                             val freshLoc = com.example.location.LiveLocationTracker.awaitHighAccuracyLocation(applicationContext, 10_000L)
                               ?: (if (com.example.location.LiveLocationTracker.isNetworkLocationAllowed) {
                                 com.example.location.LiveLocationTracker.awaitLowPowerNetworkOrCellLocation(applicationContext, 6_000L)
@@ -2000,7 +2062,7 @@ class KidsGuardBackgroundService : Service() {
                             context = applicationContext,
                             desiredEnabled = false
                           ) { _, _ ->
-                            serviceScope.launch(Dispatchers.IO) {
+                            serviceScope.launch(bgIoDispatcher) {
                               publishLiveDiagnostics(activeChildId)
                               com.example.data.cloud.FirestoreCloudBridge.publishChildBrokerOrLockUpdateAsync(
                                 context = applicationContext,
@@ -2012,7 +2074,7 @@ class KidsGuardBackgroundService : Service() {
                             }
                           }
                         } else {
-                          serviceScope.launch(Dispatchers.IO) {
+                          serviceScope.launch(bgIoDispatcher) {
                             publishLiveDiagnostics(activeChildId)
                             com.example.data.cloud.FirestoreCloudBridge.publishChildBrokerOrLockUpdateAsync(
                               context = applicationContext,
@@ -2038,7 +2100,7 @@ class KidsGuardBackgroundService : Service() {
                           "SUCCESS",
                           "CHILD"
                         )
-                        serviceScope.launch(Dispatchers.IO) {
+                        serviceScope.launch(bgIoDispatcher) {
                           val freshLoc = com.example.location.LiveLocationTracker.awaitLowPowerNetworkOrCellLocation(applicationContext, 7_000L)
                           if (freshLoc != null) {
                             onNewLocation(freshLoc, forceUpload = true)
@@ -2076,7 +2138,7 @@ class KidsGuardBackgroundService : Service() {
                           "WARNING",
                           "CHILD"
                         )
-                        serviceScope.launch(Dispatchers.IO) {
+                        serviceScope.launch(bgIoDispatcher) {
                           publishLiveDiagnostics(activeChildId)
                           com.example.data.cloud.FirestoreCloudBridge.publishChildBrokerOrLockUpdateAsync(
                             context = applicationContext,
@@ -2092,17 +2154,23 @@ class KidsGuardBackgroundService : Service() {
                         KidsGuardDnsFilterVpnService.applyEnabledState(applicationContext, enabled)
                       }
                       "REFRESH_APPS" -> {
-                        serviceScope.launch(Dispatchers.IO) {
+                        serviceScope.launch(bgIoDispatcher) {
                           DeviceUsageTracker.ensureDailyMidnightReset(applicationContext, activeChildId)
                           val realApps = com.example.util.DeviceAppsProvider.getInstalledLaunchableApps(applicationContext, activeChildId)
                           if (realApps.isNotEmpty()) {
                             val bootBlockedSet = com.example.util.BootPrefs.getBlockedPackages(applicationContext).map { it.lowercase() }.toSet()
                             val bootLimits = com.example.util.BootPrefs.getAppLimitsMap(applicationContext)
                             val prevApps = dao.getAppsForChildOnce(activeChildId).associateBy { it.packageName.trim().lowercase() }
+                            val nowMergeMs = System.currentTimeMillis()
                             val merged = realApps.map { app ->
                               val key = app.packageName.trim().lowercase()
                               val prev = prevApps[key]
-                              val mustBeBlocked = if (prev != null) prev.isBlocked else (key in bootBlockedSet)
+                              val mustBeBlocked = com.example.util.BootPrefs.resolveChildAppBlockedState(
+                                dbBlocked = prev?.isBlocked,
+                                bootBlocked = key in bootBlockedSet,
+                                explicitDecision = com.example.util.BootPrefs.getRecentExplicitAppBlockEntry(key),
+                                nowMs = nowMergeMs
+                              )
                               com.example.util.BootPrefs.saveBlockedPackage(applicationContext, app.packageName, mustBeBlocked)
                               val effectiveLimit = if ((prev?.dailyLimitMinutes ?: 0) > 0) {
                                 prev!!.dailyLimitMinutes
@@ -2136,7 +2204,7 @@ class KidsGuardBackgroundService : Service() {
                           KidsGuardAccessibilityService.activateLiveStreamingWindow(60_000L)
                           val appLabel = DeviceUsageTracker.resolveCurrentForegroundApp(applicationContext)
                           ScreenShotManager.triggerHardwareScreenCapture(appLabel, false) { item ->
-                            serviceScope.launch(Dispatchers.IO) {
+                            serviceScope.launch(bgIoDispatcher) {
                               if (!item.base64Bitmap.isNullOrBlank()) {
                                 cloudSync.uploadScreenSnapshot(activeChildId, appLabel, item.base64Bitmap)
                               } else {
@@ -2152,7 +2220,7 @@ class KidsGuardBackgroundService : Service() {
                         if (accSvc == null) {
                           val appLabel = DeviceUsageTracker.resolveCurrentForegroundApp(applicationContext)
                           ScreenShotManager.triggerHardwareScreenCapture(appLabel, false) { item ->
-                            serviceScope.launch(Dispatchers.IO) {
+                            serviceScope.launch(bgIoDispatcher) {
                               if (!item.base64Bitmap.isNullOrBlank()) {
                                 cloudSync.uploadScreenSnapshot(activeChildId, appLabel, item.base64Bitmap)
                               } else {
@@ -2196,7 +2264,7 @@ class KidsGuardBackgroundService : Service() {
       }
 
       // 4. Phase 4C: Background Chat & Attention Popup Listener on Child device (works even when app UI is swiped away)
-      launch(Dispatchers.IO) {
+      launch(bgIoDispatcher) {
         com.example.data.cloud.RealtimeCloudRelay.incomingChatsFlow.collect { incomingMsg ->
           val cfg = dao.getFamilyConfigOnce()
           if (cfg?.selectedRole != "CHILD") return@collect
@@ -2215,7 +2283,7 @@ class KidsGuardBackgroundService : Service() {
       }
 
       // 5. Synchronized Chat Clear listener on Child device (works even when app UI is swiped away)
-      launch(Dispatchers.IO) {
+      launch(bgIoDispatcher) {
         com.example.data.cloud.RealtimeCloudRelay.chatClearedFlow.collect { _ ->
           val cfg = dao.getFamilyConfigOnce()
           if (cfg?.selectedRole != "CHILD") return@collect
@@ -2297,7 +2365,7 @@ class KidsGuardBackgroundService : Service() {
             }
           }
           if (requestImmediateFix || !hasInitialFix) {
-            serviceScope.launch(Dispatchers.IO) {
+            serviceScope.launch(bgIoDispatcher) {
               val fresh = com.example.location.LiveLocationTracker.awaitHighAccuracyLocation(applicationContext, 10_000L)
               if (fresh != null) {
                 onNewLocation(fresh, forceUpload = requestImmediateFix)
@@ -2443,7 +2511,7 @@ class KidsGuardBackgroundService : Service() {
     com.example.location.LiveLocationTracker.lastFixReceivedAtMs = nowMs
     com.example.location.LiveLocationTracker.lastFixAttemptError = ""
 
-    serviceScope.launch(Dispatchers.IO) {
+    serviceScope.launch(bgIoDispatcher) {
       try {
         val database = KidsGuardDatabase.getDatabase(applicationContext)
         val dao = database.kidsGuardDao()
@@ -2678,6 +2746,30 @@ class KidsGuardBackgroundService : Service() {
     internal const val BG_ROUTE_INTERVAL_SCREEN_ON_MS = 5L * 60_000L   // 5 мин при включённом экране (без 60с спама PowerKeeper!)
     internal const val BG_ROUTE_INTERVAL_SCREEN_OFF_MS = 12L * 60_000L // 12 мин при выключенном экране
     internal const val BG_ROUTE_MIN_CELL_COOLDOWN_MS = 4L * 60_000L    // защита от частых замеров при перескоке вышек
+    internal const val OFFLINE_MOVEMENT_GNSS_COOLDOWN_MS = 12L * 60_000L // разовый оффлайн-фикс GNSS при уходе из Wi-Fi на новую вышку
+
+    /**
+     * Pro 30: Решает, нужно ли сделать разовый короткий оффлайн-снимок GNSS (работает без интернета и без 4G),
+     * когда ребёнок вышел из зоны Wi-Fi, интернет недоступен (Android NETWORK_PROVIDER бессилен) и сменилась вышка.
+     * На домашнем Wi-Fi или при неподвижной вышке в школе возвращает false (0% лишнего расхода батареи).
+     */
+    internal fun shouldAttemptOfflineSingleShotGnssFallback(
+      onlineNow: Boolean,
+      netAllowed: Boolean,
+      gpsAllowed: Boolean,
+      connectedWifiSig: String,
+      cellTowerChanged: Boolean,
+      hasRecentSample: Boolean,
+      nowMs: Long,
+      lastOfflineGnssAttemptMs: Long,
+      cooldownMs: Long = OFFLINE_MOVEMENT_GNSS_COOLDOWN_MS
+    ): Boolean {
+      if (onlineNow || !netAllowed || gpsAllowed) return false
+      if (connectedWifiSig.isNotBlank()) return false
+      if (!cellTowerChanged && hasRecentSample) return false
+      if (lastOfflineGnssAttemptMs > 0L && (nowMs - lastOfflineGnssAttemptMs) < cooldownMs) return false
+      return true
+    }
 
     /**
      * Pro 19: Xiaomi-безопасный фильтр замера маршрута.

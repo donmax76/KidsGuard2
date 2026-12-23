@@ -373,10 +373,16 @@ class ParentalControlRepository(private val context: Context) {
           val bootBlocked = com.example.util.BootPrefs.getBlockedPackages(context)
           val bootLimits = com.example.util.BootPrefs.getAppLimitsMap(context)
           val bootUsedToday = com.example.util.BootPrefs.getAppUsedMinutesTodayMap(context, todayIso)
+          val nowMergeMs = System.currentTimeMillis()
           val merged = realApps.map { app ->
             val cleanPkg = app.packageName.trim().lowercase()
             val prev = prevApps[cleanPkg]
-            val mergedBlocked = if (prev != null) prev.isBlocked else bootBlocked.contains(cleanPkg)
+            val mergedBlocked = com.example.util.BootPrefs.resolveChildAppBlockedState(
+              dbBlocked = prev?.isBlocked,
+              bootBlocked = bootBlocked.contains(cleanPkg),
+              explicitDecision = com.example.util.BootPrefs.getRecentExplicitAppBlockEntry(cleanPkg),
+              nowMs = nowMergeMs
+            )
             com.example.util.BootPrefs.saveBlockedPackage(context, app.packageName, mergedBlocked)
             val mergedLimit = (prev?.dailyLimitMinutes ?: 0).takeIf { it > 0 } ?: (bootLimits[cleanPkg] ?: 0)
             if (mergedLimit > 0) {
@@ -813,25 +819,27 @@ class ParentalControlRepository(private val context: Context) {
                     "BLOCK_APP" -> {
                       val pkg = payload.trim()
                       if (pkg.isNotBlank()) {
-                        com.example.util.BootPrefs.saveBlockedPackage(context, pkg, true)
+                        com.example.util.BootPrefs.saveBlockedPackage(context, pkg, true, explicit = true)
                         com.example.service.KidsGuardAccessibilityService.instance?.setPackageBlockedImmediate(pkg, true)
+                        dao.setAppBlockedByPackageGlobal(pkg, true)
                         val existing = dao.getAppByPackageOnce(thisChildId, pkg)
                         if (existing != null) {
                           dao.setAppBlocked(existing.id, true)
-                          cloudSync.uploadChildApps(thisChildId, dao.getAppsForChildOnce(thisChildId))
                         }
+                        cloudSync.uploadChildApps(thisChildId, dao.getAppsForChildOnce(thisChildId))
                       }
                     }
                     "UNBLOCK_APP" -> {
                       val pkg = payload.trim()
                       if (pkg.isNotBlank()) {
-                        com.example.util.BootPrefs.saveBlockedPackage(context, pkg, false)
+                        com.example.util.BootPrefs.saveBlockedPackage(context, pkg, false, explicit = true)
                         com.example.service.KidsGuardAccessibilityService.instance?.setPackageBlockedImmediate(pkg, false)
+                        dao.setAppBlockedByPackageGlobal(pkg, false)
                         val existing = dao.getAppByPackageOnce(thisChildId, pkg)
                         if (existing != null) {
                           dao.setAppBlocked(existing.id, false)
-                          cloudSync.uploadChildApps(thisChildId, dao.getAppsForChildOnce(thisChildId))
                         }
+                        cloudSync.uploadChildApps(thisChildId, dao.getAppsForChildOnce(thisChildId))
                       }
                     }
                     "LIMIT_APP", "SET_APP_LIMIT" -> {
@@ -1906,6 +1914,7 @@ class ParentalControlRepository(private val context: Context) {
     dao.setAppBlocked(appId, isBlocked)
     val app = dao.getAppByIdOnce(appId)
     if (app != null) {
+      com.example.util.BootPrefs.saveParentAppBlockOverride(context, app.childId, app.packageName, isBlocked)
       cloudSync.updateAppBlocked(app.childId, app.packageName, isBlocked)
     }
   }

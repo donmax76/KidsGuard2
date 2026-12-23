@@ -33,7 +33,7 @@ class AppBlockGuardReceiver : BroadcastReceiver() {
         val pkg = intent.getStringExtra(EXTRA_PACKAGE_NAME)?.trim().orEmpty()
         val blocked = intent.getBooleanExtra(EXTRA_IS_BLOCKED, false)
         if (pkg.isNotBlank()) {
-          BootPrefs.saveBlockedPackage(appCtx, pkg, blocked)
+          BootPrefs.saveBlockedPackage(appCtx, pkg, blocked, explicit = true)
           PrivilegedRightsController.applyOsPackageSuspension(appCtx, pkg, blocked)
           if (blocked) {
             KidsGuardAccessibilityService.killBlockedPackageCompletely(appCtx, pkg, pauseMediaPlayback = false)

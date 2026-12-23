@@ -682,7 +682,7 @@ object DirectP2pSocketEngine {
   @Volatile
   private var lastParentPresenceTimestampMs: Long = 0L
   // Pro.93: Согласовано с редким PING родителя раз в 60 с (запас 2.6x, статус не мигает в Оффлайн)
-  internal const val PARENT_PRESENCE_TIMEOUT_MS = 160_000L
+  internal const val PARENT_PRESENCE_TIMEOUT_MS = 420_000L
 
   fun normalizePairingCode(raw: String?): String {
     return raw.orEmpty().replace("-", "").replace(" ", "").trim().uppercase()
@@ -2541,11 +2541,11 @@ object DirectP2pSocketEngine {
         val wifi = wifiNetwork()
         val foundIps = java.util.Collections.synchronizedList(mutableListOf<String>())
         val candidates = (1..254).filter { it != myLastOctet }.map { "$prefix.$it" }.filterNot { isRejectedNonChild(it) }
-        val batchSize = 24
+        val batchSize = 8
         for (batch in candidates.chunked(batchSize)) {
           if (_status.value.isLanSocketConnected) break
           val jobs = batch.map { ip ->
-            launch(Dispatchers.IO) {
+            launch(ioDispatcher) {
               if (probeTcpPort(ip, TCP_PORT, 320, wifi)) {
                 foundIps.add(ip)
               }

@@ -1542,4 +1542,149 @@ class XiaomiStabilityPro19Test {
     assertEquals(false, decoded["screenOn"])
     assertEquals(true, decoded["powerSaveMode"])
   }
+
+  @Test
+  fun pro30AppBlockGuardOfflineHistoryAndBatteryOptimizationWork() {
+    val now = 40_000_000L
+
+    // 1. Explicit BLOCK_APP/UNBLOCK_APP beats stale Room DB snapshot within 120s grace window
+    assertTrue(
+      com.example.util.BootPrefs.resolveChildAppBlockedState(
+        dbBlocked = false,
+        bootBlocked = true,
+        explicitDecision = Pair(true, now - 5_000L),
+        nowMs = now
+      )
+    )
+    assertFalse(
+      com.example.util.BootPrefs.resolveChildAppBlockedState(
+        dbBlocked = true,
+        bootBlocked = false,
+        explicitDecision = Pair(false, now - 5_000L),
+        nowMs = now
+      )
+    )
+    // After 120s grace expires, Room DB is authoritative when present
+    assertFalse(
+      com.example.util.BootPrefs.resolveChildAppBlockedState(
+        dbBlocked = false,
+        bootBlocked = true,
+        explicitDecision = Pair(true, now - 150_000L),
+        nowMs = now
+      )
+    )
+
+    // 2. Offline 1-shot GNSS fallback runs ONLY away from Wi-Fi when offline & cell changed & cooldown elapsed
+    assertTrue(
+      KidsGuardBackgroundService.shouldAttemptOfflineSingleShotGnssFallback(
+        onlineNow = false,
+        netAllowed = true,
+        gpsAllowed = false,
+        connectedWifiSig = "",
+        cellTowerChanged = true,
+        hasRecentSample = true,
+        nowMs = now,
+        lastOfflineGnssAttemptMs = 0L
+      )
+    )
+    // At home on Wi-Fi -> NEVER wakes GPS
+    assertFalse(
+      KidsGuardBackgroundService.shouldAttemptOfflineSingleShotGnssFallback(
+        onlineNow = false,
+        netAllowed = true,
+        gpsAllowed = false,
+        connectedWifiSig = "wifi:home",
+        cellTowerChanged = true,
+        hasRecentSample = false,
+        nowMs = now,
+        lastOfflineGnssAttemptMs = 0L
+      )
+    )
+    // Within 12-min cooldown -> skipped
+    assertFalse(
+      KidsGuardBackgroundService.shouldAttemptOfflineSingleShotGnssFallback(
+        onlineNow = false,
+        netAllowed = true,
+        gpsAllowed = false,
+        connectedWifiSig = "",
+        cellTowerChanged = true,
+        hasRecentSample = true,
+        nowMs = now,
+        lastOfflineGnssAttemptMs = now - 5L * 60_000L
+      )
+    )
+
+    // 3. Offline cell-tower stub TTL covers a full 24h day (not 6h which dropped school-day history)
+    assertTrue(
+      com.example.data.cloud.OfflineStoreAndForwardManager.OFFLINE_CELL_STUB_TTL_MS >= 24L * 3600_000L
+    )
+
+    // 4. Firestore REST v1 batch commit encodes multiple offline location points cleanly
+    val batchPayload = FirestoreCloudBridge.buildFirestoreRestBatchCommitPayload(
+      projectId = "gen-lang-client-0664045019",
+      databaseId = "(default)",
+      writesSpec = listOf(
+        Triple(
+          "kg_devices/122394/locations/loc_1",
+          mapOf("lat" to 40.3886, "lng" to 49.9640, "source" to "GPS", "recordedAtMs" to now),
+          "createdAt"
+        ),
+        Triple(
+          "kg_devices/122394/locations/loc_2",
+          mapOf("lat" to 40.3910, "lng" to 49.9680, "source" to "CELL", "recordedAtMs" to now + 60_000L),
+          "createdAt"
+        )
+      )
+    )
+    val batchWrites = batchPayload.getJSONArray("writes")
+    assertEquals(2, batchWrites.length())
+    assertEquals(
+      "projects/gen-lang-client-0664045019/databases/(default)/documents/kg_devices/122394/locations/loc_1",
+      batchWrites.getJSONObject(0).getJSONObject("update").getString("name")
+    )
+    assertEquals(
+      "REQUEST_TIME",
+      batchWrites.getJSONObject(1).getJSONArray("updateTransforms").getJSONObject(0).getString("setToServerValue")
+    )
+
+    // 5. Adaptive parent PING avoids waking fresh online/sleeping children every 60s
+    assertEquals(180_000L, com.example.ui.ParentControlViewModel.PARENT_HEARTBEAT_PING_INTERVAL_MS)
+    assertTrue(
+      DirectP2pSocketEngine.PARENT_PRESENCE_TIMEOUT_MS >=
+        com.example.ui.ParentControlViewModel.PARENT_HEARTBEAT_PING_INTERVAL_MS * 2 + 30_000L
+    )
+    assertFalse(
+      com.example.ui.ParentControlViewModel.shouldSendPeriodicParentPing(
+        lastPulseAgeMs = 60_000L,
+        isChildScreenOn = true,
+        isChildOnlineNow = true
+      )
+    )
+    assertFalse(
+      com.example.ui.ParentControlViewModel.shouldSendPeriodicParentPing(
+        lastPulseAgeMs = 240_000L,
+        isChildScreenOn = false,
+        isChildOnlineNow = true
+      )
+    )
+    assertTrue(
+      com.example.ui.ParentControlViewModel.shouldSendPeriodicParentPing(
+        lastPulseAgeMs = 200_000L,
+        isChildScreenOn = true,
+        isChildOnlineNow = true
+      )
+    )
+    assertTrue(
+      com.example.ui.ParentControlViewModel.shouldSendPeriodicParentPing(
+        lastPulseAgeMs = 30_000L,
+        isChildScreenOn = true,
+        isChildOnlineNow = false
+      )
+    )
+
+    // 6. Slow 5-min diagnostic log cooldown for noisy routine actions
+    assertEquals(300_000L, com.example.util.DeviceControlDebugger.cooldownForRateLimitedActionMs("ОТКРЫТИЕ_ПРОГРАММЫ"))
+    assertEquals(300_000L, com.example.util.DeviceControlDebugger.cooldownForRateLimitedActionMs("FIREBASE_СТАТУС_РЕБЁНКА"))
+    assertEquals(60_000L, com.example.util.DeviceControlDebugger.cooldownForRateLimitedActionMs("СТАТУС_ОНЛАЙН"))
+  }
 }

@@ -231,12 +231,17 @@ object BootPrefs {
   private const val KEY_ALLOW_LOCAL_PIN_UNLOCK = "allowLocalPinUnlock"
   private const val KEY_PIN_FAIL_COUNT = "pinFailCount"
   private const val KEY_PIN_LOCKED_UNTIL = "pinLockedUntilMs"
+  private const val KEY_PARENT_APP_RULES_JSON = "parentAppBlockOverridesJson"
 
   const val MAX_PIN_ATTEMPTS = 5
   const val PIN_LOCKOUT_DURATION_MS = 5L * 60L * 1000L // 5 minutes
+  internal const val EXPLICIT_APP_BLOCK_GRACE_MS = 120_000L
+  internal const val PARENT_APP_OVERRIDE_TTL_MS = 24L * 3600_000L
 
   @Volatile
   private var cachedBlockedSet: Set<String>? = null
+
+  private val explicitAppBlockDecisions = java.util.concurrent.ConcurrentHashMap<String, Pair<Boolean, Long>>()
 
   @Volatile
   private var cachedBlockedDomainsSet: Set<String>? = null
@@ -819,6 +824,16 @@ object BootPrefs {
         .map { it.trim().lowercase() }
         .filter { it.isNotBlank() && !it.contains("kidsguard") }
         .toSet()
+      val prevBlocked = cachedBlockedSet ?: emptySet()
+      val nowApplyMs = System.currentTimeMillis()
+      for (pkg in cleanBlocked) {
+        explicitAppBlockDecisions[pkg] = Pair(true, nowApplyMs)
+      }
+      for (pkg in prevBlocked) {
+        if (pkg !in cleanBlocked) {
+          explicitAppBlockDecisions[pkg] = Pair(false, nowApplyMs)
+        }
+      }
       cachedBlockedSet = cleanBlocked
       val json = org.json.JSONObject()
       for ((k, v) in limitsMap) {
@@ -880,10 +895,52 @@ object BootPrefs {
     } catch (_: Exception) {}
   }
 
-  fun saveBlockedPackage(context: Context?, packageName: String, isBlocked: Boolean) {
+  /**
+   * Pro 30: Разрешает итоговый флаг блокировки приложения на телефоне ребёнка,
+   * не позволяя устаревшему снимку Room/REFRESH_APPS откатить свежую явную команду BLOCK_APP/UNBLOCK_APP.
+   */
+  internal fun resolveChildAppBlockedState(
+    dbBlocked: Boolean?,
+    bootBlocked: Boolean,
+    explicitDecision: Pair<Boolean, Long>?,
+    nowMs: Long = System.currentTimeMillis(),
+    graceMs: Long = EXPLICIT_APP_BLOCK_GRACE_MS
+  ): Boolean {
+    if (explicitDecision != null && (nowMs - explicitDecision.second) in 0L..graceMs) {
+      return explicitDecision.first
+    }
+    return dbBlocked ?: bootBlocked
+  }
+
+  fun getRecentExplicitAppBlockDecision(
+    packageName: String?,
+    nowMs: Long = System.currentTimeMillis(),
+    graceMs: Long = EXPLICIT_APP_BLOCK_GRACE_MS
+  ): Boolean? {
+    val cleanPkg = packageName?.trim()?.lowercase().orEmpty()
+    if (cleanPkg.isBlank()) return null
+    val entry = explicitAppBlockDecisions[cleanPkg] ?: return null
+    return if ((nowMs - entry.second) in 0L..graceMs) entry.first else null
+  }
+
+  fun getRecentExplicitAppBlockEntry(packageName: String?): Pair<Boolean, Long>? {
+    val cleanPkg = packageName?.trim()?.lowercase().orEmpty()
+    if (cleanPkg.isBlank()) return null
+    return explicitAppBlockDecisions[cleanPkg]
+  }
+
+  fun saveBlockedPackage(
+    context: Context?,
+    packageName: String,
+    isBlocked: Boolean,
+    explicit: Boolean = false
+  ) {
     if (context == null) return
     val cleanPkg = packageName.trim().lowercase()
     if (cleanPkg.isBlank() || cleanPkg.contains("kidsguard")) return
+    if (explicit) {
+      explicitAppBlockDecisions[cleanPkg] = Pair(isBlocked, System.currentTimeMillis())
+    }
     try {
       val current = getBlockedPackages(context).toMutableSet()
       val changed = if (isBlocked) current.add(cleanPkg) else current.remove(cleanPkg)
@@ -894,6 +951,93 @@ object BootPrefs {
           .putString(KEY_BLOCKED_PACKAGES_CSV, current.joinToString("|"))
           .putLong(KEY_POLICY_UPDATED_AT, System.currentTimeMillis())
           .commit()
+      }
+    } catch (_: Exception) {}
+  }
+
+  /**
+   * Pro 30: Сохраняет явное решение РОДИТЕЛЯ по блокировке/разблокировке приложения ребёнка в энергонезависимое
+   * хранилище (переживает перезапуск приложения родителя!). Пока телефон ребёнка не подтвердит это состояние
+   * в APPS_LIST, старый пакет от ребёнка (например, после офлайна) не сможет сбросить блокировку у родителя.
+   */
+  fun saveParentAppBlockOverride(
+    context: Context?,
+    childId: Long,
+    packageName: String,
+    isBlocked: Boolean,
+    nowMs: Long = System.currentTimeMillis()
+  ) {
+    if (context == null || childId <= 0L) return
+    val cleanPkg = packageName.trim().lowercase()
+    if (cleanPkg.isBlank() || cleanPkg.contains("kidsguard")) return
+    try {
+      val p = prefs(context)
+      val root = try {
+        org.json.JSONObject(p.getString(KEY_PARENT_APP_RULES_JSON, "{}").orEmpty().ifBlank { "{}" })
+      } catch (_: Exception) {
+        org.json.JSONObject()
+      }
+      // Удаляем истёкшие записи старше 24ч, чтобы JSON оставался компактным
+      val staleKeys = mutableListOf<String>()
+      val keys = root.keys()
+      while (keys.hasNext()) {
+        val k = keys.next()
+        val ts = root.optJSONObject(k)?.optLong("ts", 0L) ?: 0L
+        if (ts > 0L && (nowMs - ts) > PARENT_APP_OVERRIDE_TTL_MS) {
+          staleKeys.add(k)
+        }
+      }
+      staleKeys.forEach { root.remove(it) }
+      root.put(
+        "${childId}_$cleanPkg",
+        org.json.JSONObject().put("b", isBlocked).put("ts", nowMs)
+      )
+      p.edit().putString(KEY_PARENT_APP_RULES_JSON, root.toString()).commit()
+    } catch (_: Exception) {}
+  }
+
+  fun getParentAppBlockOverride(
+    context: Context?,
+    childId: Long,
+    packageName: String,
+    nowMs: Long = System.currentTimeMillis(),
+    ttlMs: Long = PARENT_APP_OVERRIDE_TTL_MS
+  ): Boolean? {
+    if (context == null || childId <= 0L) return null
+    val cleanPkg = packageName.trim().lowercase()
+    if (cleanPkg.isBlank()) return null
+    return try {
+      val raw = prefs(context).getString(KEY_PARENT_APP_RULES_JSON, "").orEmpty()
+      if (raw.isBlank()) return null
+      val root = org.json.JSONObject(raw)
+      val entry = root.optJSONObject("${childId}_$cleanPkg") ?: return null
+      val ts = entry.optLong("ts", 0L)
+      if (ts <= 0L || (nowMs - ts) !in 0L..ttlMs) return null
+      entry.optBoolean("b")
+    } catch (_: Exception) {
+      null
+    }
+  }
+
+  fun clearParentAppBlockOverrideIfConfirmed(
+    context: Context?,
+    childId: Long,
+    packageName: String,
+    confirmedBlocked: Boolean
+  ) {
+    if (context == null || childId <= 0L) return
+    val cleanPkg = packageName.trim().lowercase()
+    if (cleanPkg.isBlank()) return
+    try {
+      val p = prefs(context)
+      val raw = p.getString(KEY_PARENT_APP_RULES_JSON, "").orEmpty()
+      if (raw.isBlank()) return
+      val root = org.json.JSONObject(raw)
+      val key = "${childId}_$cleanPkg"
+      val entry = root.optJSONObject(key) ?: return
+      if (entry.optBoolean("b") == confirmedBlocked) {
+        root.remove(key)
+        p.edit().putString(KEY_PARENT_APP_RULES_JSON, root.toString()).commit()
       }
     } catch (_: Exception) {}
   }
@@ -940,6 +1084,7 @@ object BootPrefs {
 
   fun clearAllBlockedPackages(context: Context?) {
     cachedBlockedSet = emptySet()
+    explicitAppBlockDecisions.clear()
     if (context == null) return
     try {
       prefs(context).edit()

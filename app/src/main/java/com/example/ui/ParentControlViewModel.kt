@@ -502,14 +502,30 @@ class ParentControlViewModel(application: Application) : AndroidViewModel(applic
       }
     }
 
-    // Pro.93: Лёгкий heartbeat родителя строго раз в 60 секунд (без фоновых снимков экрана).
+    // Pro 30: Адаптивный энергосберегающий heartbeat родителя (раз в 3 мин, без лишних пробуждений спящего ребёнка!).
     viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
       while (true) {
         com.example.util.DeviceUsageTracker.ensureDailyMidnightReset(getApplication())
         if (_deviceRole.value == AppRole.PARENT) {
           val targetChildId = activeChild.value?.id ?: allChildren.value.firstOrNull()?.id ?: 0L
           if (targetChildId > 0L) {
-            repository.sendRemoteCloudCommand(targetChildId, "PING", "1")
+            val nowPingMs = System.currentTimeMillis()
+            val healthSnap = com.example.data.cloud.FirestoreCloudBridge.xiaomiHealthByChildFlow.value[targetChildId]
+            val lastSeenMs = maxOf(
+              healthSnap?.lastSeenServerMs ?: 0L,
+              com.example.data.cloud.RealtimeCloudRelay.getChildLastSeenMs(targetChildId)
+            )
+            val lastPulseAgeMs = if (lastSeenMs > 0L) (nowPingMs - lastSeenMs).coerceAtLeast(0L) else Long.MAX_VALUE
+            val childScreenOn = healthSnap?.screenOn ?: true
+            val isChildOnlineNow = com.example.data.cloud.RealtimeCloudRelay.isChildOnline(targetChildId)
+            if (shouldSendPeriodicParentPing(
+                lastPulseAgeMs = lastPulseAgeMs,
+                isChildScreenOn = childScreenOn,
+                isChildOnlineNow = isChildOnlineNow
+              )
+            ) {
+              repository.sendRemoteCloudCommand(targetChildId, "PING", "1")
+            }
             // Высокоточный GPS ребёнку нужен только когда открыта карта, а не всегда.
             if (_activeParentTab.value == ParentTab.LOCATION_MAP) {
               repository.sendRemoteCloudCommand(targetChildId, "MAP_VIEWING", "1")
@@ -1482,7 +1498,22 @@ class ParentControlViewModel(application: Application) : AndroidViewModel(applic
   }
 
   companion object {
-    // Pro.93: Редкий heartbeat PING родителя (раз в 60 с, согласован с PARENT_PRESENCE_TIMEOUT_MS = 160 с)
-    internal const val PARENT_HEARTBEAT_PING_INTERVAL_MS = 60_000L
+    // Pro 30: Энергосберегающий адаптивный heartbeat родителя (раз в 3 мин, согласован с PARENT_PRESENCE_TIMEOUT_MS = 420 с)
+    internal const val PARENT_HEARTBEAT_PING_INTERVAL_MS = 180_000L
+    internal const val PARENT_PING_SLEEPING_QUIET_MS = 360_000L
+
+    /**
+     * Pro 30: Пропускает фоновый PING, если телефон ребёнка уже подтверждённо онлайн и присылал свежий пульс
+     * (< 3 мин при включённом экране или < 6 мин в спящем режиме), чтобы не будить радио ребёнка каждую минуту.
+     */
+    internal fun shouldSendPeriodicParentPing(
+      lastPulseAgeMs: Long,
+      isChildScreenOn: Boolean,
+      isChildOnlineNow: Boolean
+    ): Boolean {
+      if (!isChildOnlineNow) return true
+      val quietWindowMs = if (isChildScreenOn) PARENT_HEARTBEAT_PING_INTERVAL_MS else PARENT_PING_SLEEPING_QUIET_MS
+      return lastPulseAgeMs !in 0L until quietWindowMs
+    }
   }
 }

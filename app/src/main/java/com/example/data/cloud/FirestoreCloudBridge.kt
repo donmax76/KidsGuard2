@@ -791,6 +791,95 @@ object FirestoreCloudBridge {
     return out
   }
 
+  internal fun buildFirestoreRestBatchCommitPayload(
+    projectId: String,
+    databaseId: String,
+    writesSpec: List<Triple<String, Map<String, Any>, String?>>
+  ): JSONObject {
+    val cleanDb = databaseId.ifBlank { "(default)" }
+    val writesArr = org.json.JSONArray()
+    for ((docPath, fields, serverTsField) in writesSpec) {
+      val cleanPath = docPath.trimStart('/')
+      val fieldsJson = JSONObject()
+      for ((k, v) in fields) {
+        if (k == serverTsField) continue
+        val encoded = buildFirestoreRestFieldValue(v) ?: continue
+        fieldsJson.put(k, encoded)
+      }
+      val writeObj = JSONObject().apply {
+        put(
+          "update",
+          JSONObject().apply {
+            put("name", "projects/$projectId/databases/$cleanDb/documents/$cleanPath")
+            put("fields", fieldsJson)
+          }
+        )
+        if (!serverTsField.isNullOrBlank()) {
+          put(
+            "updateTransforms",
+            org.json.JSONArray().put(
+              JSONObject().apply {
+                put("fieldPath", serverTsField)
+                put("setToServerValue", "REQUEST_TIME")
+              }
+            )
+          )
+        }
+      }
+      writesArr.put(writeObj)
+    }
+    return JSONObject().put("writes", writesArr)
+  }
+
+  private suspend fun executeFirestoreRestBatchCommit(
+    appCtx: Context,
+    writesSpec: List<Triple<String, Map<String, Any>, String?>>,
+    timeoutMs: Int = 5_000
+  ): Boolean {
+    if (writesSpec.isEmpty()) return true
+    val cfg = resolveRestConfig(appCtx) ?: return false
+    return kotlinx.coroutines.withContext(bridgeIoDispatcher) {
+      var conn: java.net.HttpURLConnection? = null
+      try {
+        val bodyStr = buildFirestoreRestBatchCommitPayload(
+          projectId = cfg.projectId,
+          databaseId = cfg.databaseId,
+          writesSpec = writesSpec
+        ).toString()
+        val encDb = java.net.URLEncoder.encode(cfg.databaseId, "UTF-8")
+        val encKey = java.net.URLEncoder.encode(cfg.apiKey, "UTF-8")
+        val urlStr = "https://firestore.googleapis.com/v1/projects/${cfg.projectId}/databases/$encDb/documents:commit?key=$encKey"
+        conn = (java.net.URL(urlStr).openConnection() as java.net.HttpURLConnection).apply {
+          requestMethod = "POST"
+          connectTimeout = timeoutMs.coerceIn(2_000, 7_000)
+          readTimeout = timeoutMs.coerceIn(2_000, 7_000)
+          doOutput = true
+          useCaches = false
+          setRequestProperty("Content-Type", "application/json; charset=utf-8")
+          setRequestProperty("Accept", "application/json")
+        }
+        val bytes = bodyStr.toByteArray(Charsets.UTF_8)
+        conn.setFixedLengthStreamingMode(bytes.size)
+        conn.outputStream.use { it.write(bytes) }
+        val code = conn.responseCode
+        if (code in 200..299) {
+          try { conn.inputStream?.close() } catch (_: Exception) {}
+          true
+        } else {
+          Log.w(TAG, "Firestore REST batch commit HTTP $code (writes=${writesSpec.size})")
+          false
+        }
+      } catch (ce: CancellationException) {
+        throw ce
+      } catch (e: Exception) {
+        Log.w(TAG, "Firestore REST batch commit error: ${e.message}")
+        false
+      } finally {
+        try { conn?.disconnect() } catch (_: Exception) {}
+      }
+    }
+  }
+
   private suspend fun executeFirestoreRestCommit(
     appCtx: Context,
     docPath: String,
@@ -799,7 +888,7 @@ object FirestoreCloudBridge {
     timeoutMs: Int = 4_500
   ): Pair<Boolean, String> {
     val cfg = resolveRestConfig(appCtx) ?: return false to "no_rest_cfg"
-    return kotlinx.coroutines.withContext(Dispatchers.IO) {
+    return kotlinx.coroutines.withContext(bridgeIoDispatcher) {
       var conn: java.net.HttpURLConnection? = null
       try {
         val bodyStr = buildFirestoreRestCommitPayload(
@@ -853,13 +942,13 @@ object FirestoreCloudBridge {
     timeoutMs: Int = 4_000
   ): Int {
     val cfg = resolveRestConfig(appCtx) ?: return 0
-    val docs = kotlinx.coroutines.withContext(Dispatchers.IO) {
+    val docs = kotlinx.coroutines.withContext(bridgeIoDispatcher) {
       var conn: java.net.HttpURLConnection? = null
       try {
         val encDb = java.net.URLEncoder.encode(cfg.databaseId, "UTF-8")
         val encCode = java.net.URLEncoder.encode(normCode, "UTF-8")
         val encKey = java.net.URLEncoder.encode(cfg.apiKey, "UTF-8")
-        val urlStr = "https://firestore.googleapis.com/v1/projects/${cfg.projectId}/databases/$encDb/documents/$COLLECTION_DEVICES/$encCode/$SUBCOL_COMMANDS?pageSize=20&orderBy=createdClientMs%20desc&key=$encKey"
+        val urlStr = "https://firestore.googleapis.com/v1/projects/${cfg.projectId}/databases/$encDb/documents/$COLLECTION_DEVICES/$encCode/$SUBCOL_COMMANDS?pageSize=50&orderBy=createdClientMs%20desc&key=$encKey"
         conn = (java.net.URL(urlStr).openConnection() as java.net.HttpURLConnection).apply {
           requestMethod = "GET"
           connectTimeout = timeoutMs.coerceIn(2_000, 6_000)
@@ -1227,11 +1316,7 @@ object FirestoreCloudBridge {
     val appCtx = context.applicationContext
     val normCode = normalizePairingCode(rawPairingCode.ifBlank { BootPrefs.getPairingCode(appCtx) })
     if (normCode.isBlank()) return false
-    val db = getDb(appCtx) ?: return false
-
-    val colRef = db.collection(COLLECTION_DEVICES)
-      .document(normCode)
-      .collection(SUBCOL_LOCATIONS)
+    val db = getDb(appCtx)
 
     val validPoints = points.filter { p ->
       p.latitude.isFinite() &&
@@ -1247,9 +1332,11 @@ object FirestoreCloudBridge {
 
     val path = "$COLLECTION_DEVICES/$normCode/$SUBCOL_LOCATIONS"
     return try {
-      // Отправляем порциями до 40 документов в одном WriteBatch
+      // Отправляем порциями до 40 документов в одном WriteBatch (с мгновенным HTTPS REST резервом при таймауте gRPC!)
       for (chunk in validPoints.chunked(40)) {
-        val batch = db.batch()
+        val restWrites = ArrayList<Triple<String, Map<String, Any>, String?>>(chunk.size)
+        val batch = db?.batch()
+        val colRef = db?.collection(COLLECTION_DEVICES)?.document(normCode)?.collection(SUBCOL_LOCATIONS)
         for (pt in chunk) {
           val docId = buildSafeLocationDocId(pt.recordedAtMs, pt.latitude, pt.longitude)
           val cleanSource = pt.source.trim().uppercase().let { src ->
@@ -1275,13 +1362,30 @@ object FirestoreCloudBridge {
             "recordedAtMs" to pt.recordedAtMs,
             "createdAt" to FieldValue.serverTimestamp()
           )
-          batch.set(colRef.document(docId), docData)
+          if (batch != null && colRef != null) {
+            batch.set(colRef.document(docId), docData)
+          }
+          restWrites.add(Triple("$path/$docId", docData, "createdAt"))
         }
-        val ok = withTimeoutOrNull(10_000L) {
-          batch.commit().awaitResult()
-          true
-        } == true
-        if (!ok) return false
+        var chunkOk = if (batch != null) {
+          try {
+            withTimeoutOrNull(5_500L) {
+              batch.commit().awaitResult()
+              true
+            } == true
+          } catch (ce: CancellationException) {
+            throw ce
+          } catch (e: Exception) {
+            logStructuredFirestoreError(e, OperationType.CREATE, path)
+            false
+          }
+        } else {
+          false
+        }
+        if (!chunkOk) {
+          chunkOk = executeFirestoreRestBatchCommit(appCtx, restWrites, timeoutMs = 5_000)
+        }
+        if (!chunkOk) return false
       }
       true
     } catch (ce: CancellationException) {
@@ -1353,7 +1457,7 @@ object FirestoreCloudBridge {
       .document(normCode)
       .collection(SUBCOL_COMMANDS)
       .whereEqualTo("status", "PENDING")
-      .limit(20)
+      .limit(50)
 
     childCmdListener = query.addSnapshotListener { snap, err ->
       if (err != null) {
@@ -1432,7 +1536,7 @@ object FirestoreCloudBridge {
           .document(normCode)
           .collection(SUBCOL_COMMANDS)
           .whereEqualTo("status", "PENDING")
-          .limit(20)
+          .limit(50)
           .get(Source.SERVER)
           .awaitResult()
       }
@@ -1723,7 +1827,13 @@ object FirestoreCloudBridge {
         return@addSnapshotListener
       }
       if (snap == null || !snap.exists()) return@addSnapshotListener
-      applyPresenceSnapshotToParent(appCtx, childId, normCode, snap.data ?: emptyMap())
+      applyPresenceSnapshotToParent(
+        context = appCtx,
+        childId = childId,
+        normCode = normCode,
+        data = snap.data ?: emptyMap(),
+        isFromCache = snap.metadata.isFromCache
+      )
     }
     parentPresenceListeners[listenerKey] = reg
 
@@ -1740,6 +1850,7 @@ object FirestoreCloudBridge {
             return@addSnapshotListener
           }
           val latest = snap?.documents?.firstOrNull() ?: return@addSnapshotListener
+          val isFromCache = snap.metadata.isFromCache
           val status = latest.getString("status").orEmpty()
           val cmd = latest.getString("command").orEmpty()
           val createdMs = latest.getLong("createdClientMs") ?: System.currentTimeMillis()
@@ -1754,7 +1865,9 @@ object FirestoreCloudBridge {
             )
             _queuedCommandByChildFlow.update { it + (childId to newUiState) }
             val cmdFingerprint = "${latest.id}|$status"
-            if (lastLoggedParentCmdStatusByChild[childId] != cmdFingerprint) {
+            val isRoutinePendingNoise = status.equals("PENDING", ignoreCase = true) &&
+              (cmd == "PING" || cmd == "WAKE_P2P_BROKER" || cmd == "QUERY_ACTIVE_APP")
+            if (!isFromCache && !isRoutinePendingNoise && lastLoggedParentCmdStatusByChild[childId] != cmdFingerprint) {
               lastLoggedParentCmdStatusByChild[childId] = cmdFingerprint
               DeviceControlDebugger.logEvent(
                 action = "FIREBASE_ОЧЕРЕДЬ_КОМАНД",
@@ -1914,7 +2027,8 @@ object FirestoreCloudBridge {
     childId: Long,
     normCode: String,
     data: Map<String, Any>,
-    forceLogPresence: Boolean = false
+    forceLogPresence: Boolean = false,
+    isFromCache: Boolean = false
   ) {
     if (data.isEmpty()) return
     val serverTs = (data["lastSeenServerAt"] as? Timestamp)?.toDate()?.time
@@ -2000,9 +2114,9 @@ object FirestoreCloudBridge {
     _xiaomiHealthByChildFlow.value = updatedHealth
     _cloudConnectedFlow.value = true
 
-    // Pro 23/24: Фиксируем возраст и состояние последнего облачного пульса ребёнка в журнале родителя
-    // (при восстановлении из устаревшего пульса в свежий пишем немедленно в обход 60с лимита!)
-    try {
+    // Pro 23/24/30: Фиксируем возраст и состояние последнего облачного пульса ребёнка в журнале родителя
+    // (пропускаем устаревший локальный дисковый кэш Firestore при открытии экрана — ждём живой ответ сервера!).
+    if (!isFromCache) try {
       val prevLoggedTs = lastLoggedPresenceTsByChild[childId] ?: 0L
       val ageMs = (nowPresenceMs - effectiveLastSeenMs).coerceAtLeast(0L)
       val isStaleNow = ageMs > 180_000L
@@ -2040,8 +2154,8 @@ object FirestoreCloudBridge {
       }
     } catch (_: Exception) {}
 
-    // Pro 21: Автоматически пишем ошибки и сбои из панели «Состояние защиты Xiaomi» в журнал диагностики родителя
-    try {
+    // Pro 21/30: Автоматически пишем ошибки и сбои из панели «Состояние защиты Xiaomi» в журнал диагностики родителя
+    if (!isFromCache) try {
       val errPair = XiaomiDiagnosticsHelper.buildXiaomiProtectionErrorSummary(healthSnap, childId)
       if (errPair != null) {
         val (fingerprint, errDetails) = errPair

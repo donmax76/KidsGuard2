@@ -856,6 +856,9 @@ class KidsGuardAccessibilityService : AccessibilityService() {
   private val serviceScope = CoroutineScope(
     Dispatchers.Main + kotlinx.coroutines.SupervisorJob() + serviceExceptionHandler
   )
+  // Pro 30: Ограниченный пул IO-корутин (3 потока вместо 64) — исключает всплески потоков 79–105 и onLowMemory на Xiaomi.
+  @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+  private val a11yIoDispatcher = Dispatchers.IO.limitedParallelism(3)
   private var windowManager: WindowManager? = null
   private var overlayView: View? = null
 
@@ -1032,7 +1035,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
   private fun acquireShortWakeLockAndPulse(reason: String, captureScreenAfter: Boolean) {
     // Pro.91: НЕ берём лишний PARTIAL_WAKE_LOCK в AccessibilityService (раньше он удерживался 4.5 с
     // без release() при каждом включении/выключении экрана, раздувая процент питания на Xiaomi!).
-    serviceScope.launch(Dispatchers.IO) {
+    serviceScope.launch(a11yIoDispatcher) {
       try {
         val dao = KidsGuardDatabase.getDatabase(applicationContext).kidsGuardDao()
         val bootCfg = com.example.util.BootPrefs.load(applicationContext)
@@ -1160,7 +1163,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
           }
           // Сразу проверяем реальную проходимость канала и отправляем CHILD_PONG (не дожидаясь открытия окна KidsGuard!)
           val startCid = activeChildId
-          serviceScope.launch(Dispatchers.IO) {
+          serviceScope.launch(a11yIoDispatcher) {
             try {
               if (com.example.data.cloud.DirectP2pSocketEngine.isChildNetworkAllowedNow()) {
                 val ok = com.example.data.cloud.DirectP2pSocketEngine.probeOrReconnectWanForWake(
@@ -1352,7 +1355,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
   fun setPackageBlockedImmediate(packageName: String, isBlocked: Boolean) {
     val cleanPkg = packageName.trim().lowercase()
     if (cleanPkg.isBlank() || DeviceUsageTracker.isWhitelistedCoreMdmPackage(applicationContext, cleanPkg)) return
-    com.example.util.BootPrefs.saveBlockedPackage(applicationContext, cleanPkg, isBlocked)
+    com.example.util.BootPrefs.saveBlockedPackage(applicationContext, cleanPkg, isBlocked, explicit = true)
     // Уровень 1 (как на ПК): если KidsGuard является Device Owner — мгновенно замораживаем/размораживаем пакет на уровне ОС!
     com.example.util.PrivilegedRightsController.applyOsPackageSuspension(
       context = applicationContext,
@@ -1380,7 +1383,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
               try { w.root?.packageName?.toString()?.trim()?.lowercase() } catch (_: Exception) { null }
             }.orEmpty()
           } catch (_: Exception) { emptyList() }
-          val usageTop = kotlinx.coroutines.withContext(Dispatchers.IO) {
+          val usageTop = kotlinx.coroutines.withContext(a11yIoDispatcher) {
             try { DeviceUsageTracker.resolveCurrentForegroundPackage(applicationContext) } catch (_: Exception) { null }
           }
           if (shouldEjectCurrentlyOpenAppOnRemoteBlock(
@@ -1622,11 +1625,11 @@ class KidsGuardAccessibilityService : AccessibilityService() {
       }
     } catch (_: Exception) {}
 
-    // Повторная зачистка через 140 мс и 380 мс: если запуск Activity от нажатия на иконку
-    // или плавающее окно MIUI попытались пробиться сразу после предпускового перехвата — немедленно добиваем!
+    // Повторная зачистка через 140 мс, 420 мс и 970 мс: если запуск тяжёлой Activity (TikTok/игры) от нажатия на иконку
+    // или плавающее окно MIUI попытались пробиться после предпускового перехвата — немедленно добиваем!
     if (cleanLow.isNotBlank()) {
       serviceScope.launch(Dispatchers.Main) {
-        for (waitMs in listOf(140L, 240L)) {
+        for (waitMs in listOf(140L, 280L, 550L)) {
           delay(waitMs)
           try {
             if (isPackageTemporarilyUnlockedByPin(cleanLow)) break
@@ -1771,7 +1774,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
         } catch (_: Exception) {}
       }
 
-      serviceScope.launch(Dispatchers.IO) {
+      serviceScope.launch(a11yIoDispatcher) {
         try {
           com.example.util.CoreEngineHotUpdater.initializeHotCore(applicationContext)
         } catch (_: Exception) {}
@@ -1961,7 +1964,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
     }
     lastImmediateCaptureRequestMs = nowCapMs
     com.example.util.AppEnergyMeter.recordModuleEvent(com.example.util.AppEnergyMeter.ModuleKind.SCREEN_CAPTURE)
-    serviceScope.launch(Dispatchers.IO) {
+    serviceScope.launch(a11yIoDispatcher) {
       try {
         val bootCfg = com.example.util.BootPrefs.load(applicationContext)
         val cfg = if (isDeviceStorageUnlocked()) {
@@ -1996,7 +1999,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
         // иначе база и диск телефона молотятся каждые 2–3 секунды, а батарея тает.
         val persistOffline = !isLiveStreamingActiveNow() && isDeviceStorageUnlocked()
         ScreenShotManager.triggerHardwareScreenCapture(richSummary) { item ->
-          serviceScope.launch(Dispatchers.IO) {
+          serviceScope.launch(a11yIoDispatcher) {
             if (!item.base64Bitmap.isNullOrBlank()) {
               sync.uploadScreenSnapshot(cid, richSummary, item.base64Bitmap)
               if (persistOffline) {
@@ -2020,7 +2023,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
 
   private fun startMinuteUsageTicking() {
     // 1. Live Video Frame Streaming Loop — 100% СОБЫТИЙНЫЙ (0 пробуждений/час, пока Live-эфир выключен!)
-    serviceScope.launch(Dispatchers.IO) {
+    serviceScope.launch(a11yIoDispatcher) {
       while (isActive) {
         val shouldStream = isChildDeviceRole &&
           isLiveStreamingActiveNow() &&
@@ -2037,7 +2040,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
     }
 
     // 2. Minute Usage Ticking + Offline Store-and-Forward Recording & Flushing
-    serviceScope.launch(Dispatchers.IO) {
+    serviceScope.launch(a11yIoDispatcher) {
       while (isActive && !isDeviceStorageUnlocked()) {
         delay(2_000L)
       }
@@ -2174,7 +2177,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
     // 0. Надёжный сторож живучести фоновой службы и WAN-связи (3 мин при активном экране / 6 мин во сне):
     // Поднимает KidsGuardBackgroundService если его убил OEM, проверяет реальную проходимость WAN-сокета
     // (а не просто булев флаг) и возвращает ребёнка в онлайн в фоне БЕЗ открытия KidsGuard!
-    serviceScope.launch(Dispatchers.IO) {
+    serviceScope.launch(a11yIoDispatcher) {
       while (isActive) {
         val isScreenOn = DeviceUsageTracker.isInteractive(applicationContext)
         delay(if (isScreenOn) 180_000L else 360_000L)
@@ -2252,7 +2255,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
     }
 
     // 1. Observe Active Child and Phone Lock status reactively (Direct-Boot-safe with retry!)
-    serviceScope.launch(Dispatchers.IO) {
+    serviceScope.launch(a11yIoDispatcher) {
       while (isActive && !isDeviceStorageUnlocked()) {
         delay(1_500L)
       }
@@ -2341,7 +2344,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
     }
 
     // 2. Observe Blocked Apps AND Daily Time Limits across ALL local rows + BootPrefs (Direct-Boot-safe, case-insensitive!)
-    serviceScope.launch(Dispatchers.IO) {
+    serviceScope.launch(a11yIoDispatcher) {
       while (isActive && !isDeviceStorageUnlocked()) {
         delay(1_500L)
       }
@@ -2363,19 +2366,36 @@ class KidsGuardAccessibilityService : AccessibilityService() {
               .map { it.packageName.trim().lowercase() }
               .filter { it.isNotBlank() }
               .toSet()
-            // Pro 17: Единый источник правды без «воскрешения» старых блокировок!
-            // Если приложение присутствует в Room и снято с блокировки (например, переведено на дневной лимит),
-            // очищаем его из BootPrefs, а НЕ возвращаем обратно в Room как заблокированное.
+            // Pro 30: Защита от гонки между свежей командой BLOCK_APP / PARENT_POLICY_SYNC (уже в BootPrefs)
+            // и устаревшим снимком Room DB (который мог успеть прийти до коммита dao.setAppBlockedByPackageGlobal).
+            val nowRuleMs = System.currentTimeMillis()
+            val protectedExplicitBlocked = HashSet<String>()
+            val protectedExplicitUnblocked = HashSet<String>()
+            for (pkg in (dbBlocked + bootBlocked)) {
+              val explicitDec = com.example.util.BootPrefs.getRecentExplicitAppBlockDecision(pkg, nowRuleMs)
+              if (explicitDec == true) {
+                protectedExplicitBlocked.add(pkg)
+              } else if (explicitDec == false) {
+                protectedExplicitUnblocked.add(pkg)
+              }
+            }
             for (pkg in dbBlocked) {
-              com.example.util.BootPrefs.saveBlockedPackage(applicationContext, pkg, true)
+              if (pkg !in protectedExplicitUnblocked) {
+                com.example.util.BootPrefs.saveBlockedPackage(applicationContext, pkg, true)
+              }
             }
             for (pkg in bootBlocked) {
-              if (pkg in dbKnownPkgs && pkg !in dbBlocked) {
+              if (pkg in protectedExplicitBlocked) {
+                // Свежая блокировка ещё не дошла до Room — догоняем Room вместо отката BootPrefs!
+                if (pkg !in dbBlocked) {
+                  try { dao.setAppBlockedByPackageGlobal(pkg, true) } catch (_: Exception) {}
+                }
+              } else if (pkg in dbKnownPkgs && pkg !in dbBlocked) {
                 com.example.util.BootPrefs.saveBlockedPackage(applicationContext, pkg, false)
               }
             }
             val bootOnlyUnknownBlocked = bootBlocked.filter { it !in dbKnownPkgs }.toSet()
-            val blocked = dbBlocked + bootOnlyUnknownBlocked
+            val blocked = ((dbBlocked + bootOnlyUnknownBlocked + protectedExplicitBlocked) - protectedExplicitUnblocked)
             blockedPackageNames = blocked
             rebuildBlockedLabelsIndex()
 
@@ -2477,7 +2497,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
     }
 
     // 2B. Observe Web Filter / Domain Blacklist & Category Rules (Direct-Boot-safe!)
-    serviceScope.launch(Dispatchers.IO) {
+    serviceScope.launch(a11yIoDispatcher) {
       while (isActive && !isDeviceStorageUnlocked()) {
         delay(2_000L)
       }
@@ -2512,7 +2532,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
     }
 
     // 3. DIRECT CLOUD COMMAND LISTENER (ONLY executes on CHILD device!)
-    serviceScope.launch(Dispatchers.IO) {
+    serviceScope.launch(a11yIoDispatcher) {
       while (isActive) {
         if (isChildDeviceRole && activeChildId > 0) {
           try {
@@ -2544,7 +2564,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
                     val newCode = payload.trim()
                     if (newCode.length >= 6) {
                       com.example.util.BootPrefs.savePairingCode(applicationContext, newCode)
-                      serviceScope.launch(Dispatchers.IO) {
+                      serviceScope.launch(a11yIoDispatcher) {
                         val existing = dao?.getChildByIdOnce(activeChildId) ?: dao?.getAllChildrenOnce()?.firstOrNull()
                         if (existing != null && dao != null) {
                           val updated = existing.copy(pairingCode = newCode, isPaired = true)
@@ -2584,7 +2604,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
                     com.example.util.SoundAlertManager.playLoudAttentionSignal(applicationContext)
                   }
                   "REQUEST_GPS_NOW", "REQUEST_NETWORK_LOC_NOW", "MAP_VIEWING" -> {
-                    serviceScope.launch(Dispatchers.IO) {
+                    serviceScope.launch(a11yIoDispatcher) {
                       val batt = com.example.util.DeviceBatteryUtil.getAccurateBatteryPercentage(applicationContext)
                       dao?.updateChildBattery(activeChildId, batt)
                       cloudSync.upsertBatteryLevel(activeChildId, batt)
@@ -2617,7 +2637,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
                     }
                   }
                   "REQUEST_OFFLINE_SYNC" -> {
-                    serviceScope.launch(Dispatchers.IO) {
+                    serviceScope.launch(a11yIoDispatcher) {
                       com.example.data.cloud.OfflineStoreAndForwardManager.flushUnsyncedHistoryToParent(
                         context = applicationContext,
                         childId = activeChildId
@@ -2635,7 +2655,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
                       context = applicationContext,
                       desiredEnabled = true
                     ) { _, _ ->
-                      serviceScope.launch(Dispatchers.IO) {
+                      serviceScope.launch(a11yIoDispatcher) {
                         dao?.setChildGpsTrackingEnabled(activeChildId, true)
                         val loc = com.example.location.LiveLocationTracker.awaitHighAccuracyLocation(applicationContext, 6_000L)
                           ?: (if (com.example.location.LiveLocationTracker.isNetworkLocationAllowed) {
@@ -2664,7 +2684,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
                         desiredEnabled = false
                       )
                     }
-                    serviceScope.launch(Dispatchers.IO) {
+                    serviceScope.launch(a11yIoDispatcher) {
                       dao?.setChildGpsTrackingEnabled(activeChildId, false)
                     }
                   }
@@ -2675,7 +2695,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
                     )
                     com.example.util.BootPrefs.setNetworkLocationEnabled(applicationContext, true)
                     com.example.location.LiveLocationTracker.setNetworkLocationAllowed(true)
-                    serviceScope.launch(Dispatchers.IO) {
+                    serviceScope.launch(a11yIoDispatcher) {
                       dao?.setChildNetworkLocationEnabled(activeChildId, true)
                       val loc = com.example.location.LiveLocationTracker.awaitLowPowerNetworkOrCellLocation(applicationContext, 6_000L)
                       loc?.let {
@@ -2693,7 +2713,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
                     )
                     com.example.util.BootPrefs.setNetworkLocationEnabled(applicationContext, false)
                     com.example.location.LiveLocationTracker.setNetworkLocationAllowed(false)
-                    serviceScope.launch(Dispatchers.IO) {
+                    serviceScope.launch(a11yIoDispatcher) {
                       dao?.setChildNetworkLocationEnabled(activeChildId, false)
                     }
                   }
@@ -2705,7 +2725,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
                     val pkg = payload.trim()
                     if (pkg.isNotBlank()) {
                       setPackageBlockedImmediate(pkg, true)
-                      serviceScope.launch(Dispatchers.IO) {
+                      serviceScope.launch(a11yIoDispatcher) {
                         if (dao != null) {
                           dao.setAppBlockedByPackageGlobal(pkg, true)
                           val existing = dao.getAppByPackageOnce(activeChildId, pkg)
@@ -2733,7 +2753,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
                     val pkg = payload.trim()
                     if (pkg.isNotBlank()) {
                       setPackageBlockedImmediate(pkg, false)
-                      serviceScope.launch(Dispatchers.IO) {
+                      serviceScope.launch(a11yIoDispatcher) {
                         if (dao != null) {
                           dao.setAppBlockedByPackageGlobal(pkg, false)
                           cloudSync.uploadChildApps(activeChildId, dao.getAppsForChildOnce(activeChildId))
@@ -2745,7 +2765,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
                     val cleanDomain = com.example.util.BootPrefs.normalizeDomain(payload)
                     if (cleanDomain.isNotBlank() && cleanDomain.contains(".")) {
                       setDomainBlockedImmediate(cleanDomain, true)
-                      serviceScope.launch(Dispatchers.IO) {
+                      serviceScope.launch(a11yIoDispatcher) {
                         if (dao != null) {
                           val existing = dao.getAllContentRulesOnce()
                             .firstOrNull { it.ruleType == "DOMAIN" && com.example.util.BootPrefs.normalizeDomain(it.value) == cleanDomain }
@@ -2770,7 +2790,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
                     val cleanDomain = com.example.util.BootPrefs.normalizeDomain(payload)
                     if (cleanDomain.isNotBlank()) {
                       setDomainBlockedImmediate(cleanDomain, false)
-                      serviceScope.launch(Dispatchers.IO) {
+                      serviceScope.launch(a11yIoDispatcher) {
                         if (dao != null) {
                           val matches = dao.getAllContentRulesOnce()
                             .filter { it.ruleType == "DOMAIN" && com.example.util.BootPrefs.normalizeDomain(it.value) == cleanDomain }
@@ -2788,7 +2808,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
                     val limitMin = payload.substringAfter(delim, "0").trim().toIntOrNull() ?: 0
                     if (pkg.isNotBlank()) {
                       com.example.util.BootPrefs.saveAppLimit(applicationContext, pkg, limitMin)
-                      serviceScope.launch(Dispatchers.IO) {
+                      serviceScope.launch(a11yIoDispatcher) {
                         if (dao != null) {
                           dao.setAppLimitByPackageGlobal(pkg, limitMin)
                           cloudSync.uploadChildApps(activeChildId, dao.getAppsForChildOnce(activeChildId))
@@ -2797,7 +2817,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
                     }
                   }
                   "REFRESH_APPS" -> {
-                    serviceScope.launch(Dispatchers.IO) {
+                    serviceScope.launch(a11yIoDispatcher) {
                       if (dao != null) {
                         DeviceUsageTracker.ensureDailyMidnightReset(applicationContext, activeChildId)
                         val realApps = com.example.util.DeviceAppsProvider.getInstalledLaunchableApps(applicationContext, activeChildId)
@@ -2807,10 +2827,16 @@ class KidsGuardAccessibilityService : AccessibilityService() {
                             .toSet()
                           val bootLimits = com.example.util.BootPrefs.getAppLimitsMap(applicationContext)
                           val prevApps = dao.getAppsForChildOnce(activeChildId).associateBy { it.packageName.trim().lowercase() }
+                          val nowMergeMs = System.currentTimeMillis()
                           val merged = realApps.map { app ->
                             val key = app.packageName.trim().lowercase()
                             val prev = prevApps[key]
-                            val mustBeBlocked = if (prev != null) prev.isBlocked else (key in bootBlockedSet)
+                            val mustBeBlocked = com.example.util.BootPrefs.resolveChildAppBlockedState(
+                              dbBlocked = prev?.isBlocked,
+                              bootBlocked = key in bootBlockedSet,
+                              explicitDecision = com.example.util.BootPrefs.getRecentExplicitAppBlockEntry(key),
+                              nowMs = nowMergeMs
+                            )
                             com.example.util.BootPrefs.saveBlockedPackage(applicationContext, app.packageName, mustBeBlocked)
                             val effectiveLimit = if ((prev?.dailyLimitMinutes ?: 0) > 0) {
                               prev!!.dailyLimitMinutes
@@ -2843,7 +2869,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
                   "PING", "PARENT_SESSION_START", "PARENT_ONLINE_HEARTBEAT" -> {
                     com.example.data.cloud.DirectP2pSocketEngine.setParentSessionActive(true)
                     com.example.data.cloud.DirectP2pSocketEngine.markParentPresenceActive(activeChildId)
-                    serviceScope.launch(Dispatchers.IO) {
+                    serviceScope.launch(a11yIoDispatcher) {
                       val batt = com.example.util.DeviceBatteryUtil.getAccurateBatteryPercentage(applicationContext)
                       if (batt in 1..100) {
                         dao?.updateChildBattery(activeChildId, batt)
@@ -2885,7 +2911,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
                   }
                   "QUERY_ACTIVE_APP" -> {
                     // Pro.93: Только текстовое имя активного приложения — 0 снимков экрана!
-                    serviceScope.launch(Dispatchers.IO) {
+                    serviceScope.launch(a11yIoDispatcher) {
                       val baseApp = currentForegroundAppLabel.ifBlank {
                         DeviceUsageTracker.resolveCurrentForegroundApp(applicationContext)
                       }
@@ -2896,7 +2922,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
                     stopLiveStreamingWindow()
                   }
                   "UPDATE_APP", "APP_UPDATE" -> {
-                    serviceScope.launch(Dispatchers.IO) {
+                    serviceScope.launch(a11yIoDispatcher) {
                       cloudSync.clearRemoteCommand(activeChildId)
                       dao?.setChildUpdatePending(activeChildId, true)
                     }
@@ -2931,12 +2957,19 @@ class KidsGuardAccessibilityService : AccessibilityService() {
    * оставляя саму карусель открытой, чтобы ребёнок мог свободно закрывать другие приложения и чистить память.
    */
   private fun dismissSingleRecentsBlockedCard(matchedNode: AccessibilityNodeInfo, blockedPkg: String) {
-    val nowMs = System.currentTimeMillis()
-    // 1. Сначала пробуем штатное действие ACTION_DISMISS (API 21+) на самой карточке или её контейнере TaskView
+    // 1. Сначала пробуем штатное действие ACTION_DISMISS (API 21+) на самой карточке или её контейнере TaskView,
+    // предварительно убедившись, что узел не относится к самому KidsGuard.
     try {
       var cur: AccessibilityNodeInfo? = matchedNode
       var depth = 0
       while (cur != null && depth < 6) {
+        val txtLow = cur.text?.toString()?.lowercase().orEmpty()
+        val descLow = cur.contentDescription?.toString()?.lowercase().orEmpty()
+        if (txtLow.contains("kidsguard") || descLow.contains("kidsguard") ||
+            txtLow.contains("родительский контроль") || descLow.contains("родительский контроль")) {
+          Log.w(TAG, "Refused Recents dismiss: target ancestor references KidsGuard")
+          return
+        }
         val actions = cur.actionList
         if (actions != null && actions.any { it.id == AccessibilityNodeInfo.AccessibilityAction.ACTION_DISMISS.id }) {
           if (cur.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_DISMISS.id)) {
@@ -2949,72 +2982,13 @@ class KidsGuardAccessibilityService : AccessibilityService() {
       }
     } catch (_: Exception) {}
 
-    // 2. Если оболочка (OneUI / MIUI / HyperOS / Quickstep) не поддерживает ACTION_DISMISS на карточке —
-    // находим границы (Rect) именно этой карточки TaskView и смахиваем ТОЛЬКО её быстрым жестом dispatchGesture!
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && (nowMs - lastRecentsSwipeMs) >= 950L) {
-      lastRecentsSwipeMs = nowMs
-      try {
-        val dm = resources.displayMetrics
-        val sw = dm.widthPixels.coerceAtLeast(720)
-        val sh = dm.heightPixels.coerceAtLeast(1280)
-
-        var bestRect = android.graphics.Rect()
-        matchedNode.getBoundsInScreen(bestRect)
-
-        var cur: AccessibilityNodeInfo? = matchedNode
-        var depth = 0
-        while (cur != null && depth < 6) {
-          val r = android.graphics.Rect()
-          cur.getBoundsInScreen(r)
-          val w = r.width()
-          val h = r.height()
-          // Карточка TaskView занимает заметную часть экрана, но не весь экран карусели RecentsView
-          if (w in (sw * 18 / 100)..(sw * 95 / 100) && h in (sh * 12 / 100)..(sh * 85 / 100)) {
-            bestRect = r
-          }
-          val cls = cur.className?.toString()?.lowercase().orEmpty()
-          val vid = cur.viewIdResourceName?.lowercase().orEmpty()
-          if (cls.contains("taskview") || vid.contains("task_view") || vid.contains("snapshot")) {
-            if (w > 100 && h > 100) {
-              bestRect = r
-              break
-            }
-          }
-          cur = cur.parent
-          depth++
-        }
-
-        val path = android.graphics.Path()
-        // Если карточка узкая (< 52% ширины экрана — вертикальная сетка из 2 колонок в MIUI/HyperOS),
-        // смахиваем её горизонтально к ближайшему краю экрана.
-        // Иначе (стандартная горизонтальная карусель карточек) — смахиваем карточку строго ВВЕРХ!
-        if (bestRect.width() in 100..(sw * 52 / 100)) {
-          val startX = bestRect.centerX().coerceIn(80, sw - 80).toFloat()
-          val startY = bestRect.centerY().coerceIn(150, sh - 150).toFloat()
-          val endX = if (bestRect.centerX() < sw / 2) 20f else (sw - 20f)
-          path.moveTo(startX, startY)
-          path.lineTo(endX, startY)
-        } else {
-          val startX = bestRect.centerX().takeIf { it in 80..(sw - 80) }?.toFloat() ?: (sw / 2f)
-          val rawStartY = if (bestRect.height() > 150) {
-            bestRect.centerY() + (bestRect.height() / 4)
-          } else {
-            (sh * 58 / 100)
-          }
-          val startY = rawStartY.coerceIn(sh * 25 / 100, sh * 82 / 100).toFloat()
-          val endY = 50f
-          path.moveTo(startX, startY)
-          path.lineTo(startX, endY)
-        }
-
-        val stroke = android.accessibilityservice.GestureDescription.StrokeDescription(path, 0L, 120L)
-        val gesture = android.accessibilityservice.GestureDescription.Builder().addStroke(stroke).build()
-        dispatchGesture(gesture, null, null)
-        Log.d(TAG, "Swiped away only blocked Recents card for $blockedPkg at bounds=$bestRect")
-      } catch (e: Exception) {
-        Log.e(TAG, "Recents single card swipe error: ${e.message}")
-      }
-    }
+    // 2. Pro 30: НЕ выполняем слепые синтетические свайпы dispatchGesture в 2-колоночной сетке Недавних MIUI/HyperOS,
+    // т.к. сдвиг сетки может случайно смахнуть соседнюю карточку самого KidsGuard (onTaskRemoved!).
+    // Вместо этого безопасно сворачиваем карусель на рабочий стол (GLOBAL_ACTION_HOME) — процесс запрещённой программы уже остановлен.
+    try {
+      performGlobalAction(GLOBAL_ACTION_HOME)
+      Log.d(TAG, "Closed Recents safely via GLOBAL_ACTION_HOME for blocked $blockedPkg")
+    } catch (_: Exception) {}
   }
 
   private fun isRecentsHostPackage(pkg: String): Boolean {
@@ -3441,7 +3415,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
           lanServerActive = lanAliveNow
         )) {
         lastActiveSelfHealMs = nowHealMs
-        serviceScope.launch(Dispatchers.IO) {
+        serviceScope.launch(a11yIoDispatcher) {
           try {
             val bootCfg = com.example.util.BootPrefs.load(applicationContext)
             val cid = activeChildId.takeIf { it > 0L } ?: bootCfg.childId.takeIf { it > 0L } ?: 1L
@@ -3640,7 +3614,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
         !com.example.data.cloud.DirectP2pSocketEngine.hasHealthyLiveWan(maxSilentMs = 180_000L)
     ) {
       lastActivityWanHealMs = nowMs
-      serviceScope.launch(Dispatchers.IO) {
+      serviceScope.launch(a11yIoDispatcher) {
         try {
           val bootCfg = com.example.util.BootPrefs.load(applicationContext)
           val cid = activeChildId.takeIf { it > 0 } ?: bootCfg.childId.takeIf { it > 0 } ?: 1L
@@ -3866,7 +3840,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
             lastContentPushTimeMs = nowMs
             lastPushedContentSummary = lightweightSummary
             val switchedPackage = prevPkg != packageName
-            serviceScope.launch(Dispatchers.IO) {
+            serviceScope.launch(a11yIoDispatcher) {
               CloudSyncManager(applicationContext).updateActiveAppOnly(activeChildId, lightweightSummary)
               if (switchedPackage && isLiveStreamingActiveNow() && (nowMs - lastPingCaptureA11yMs >= 5_000L)) {
                 lastPingCaptureA11yMs = nowMs
@@ -3988,7 +3962,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
             val webSummary = "$browserLabel • 🌐 $detectedDomain"
             lastPushedContentSummary = webSummary
             DeviceUsageTracker.setForegroundApp(webSummary, packageName)
-            serviceScope.launch(Dispatchers.IO) {
+            serviceScope.launch(a11yIoDispatcher) {
               CloudSyncManager(applicationContext).updateActiveAppOnly(activeChildId, webSummary)
               if (isDeviceStorageUnlocked()) {
                 com.example.data.cloud.OfflineStoreAndForwardManager.recordChildActivityOffline(

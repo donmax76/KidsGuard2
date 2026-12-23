@@ -43,6 +43,7 @@ data class OfflineSyncStats(
  * 3) При появлении связи ребёнок автоматически перебрасывает пакет `OFFLINE_HISTORY_BUNDLE` родителю по P2P.
  */
 object OfflineStoreAndForwardManager {
+  internal const val OFFLINE_CELL_STUB_TTL_MS = 24L * 3600_000L
   private val scopeExceptionHandler = kotlinx.coroutines.CoroutineExceptionHandler { _, _ -> }
   @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
   private val scope = CoroutineScope(Dispatchers.IO.limitedParallelism(2) + SupervisorJob() + scopeExceptionHandler)
@@ -329,7 +330,7 @@ object OfflineStoreAndForwardManager {
                     source = "CELL"
                   )
                 )
-              } else if ((nowMs - pt.timestamp) > 6L * 3600_000L) {
+              } else if ((nowMs - pt.timestamp) > OFFLINE_CELL_STUB_TTL_MS) {
                 expiredStubIds.add(pt.id)
               }
             } else {
