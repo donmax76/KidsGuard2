@@ -2211,6 +2211,15 @@ object RealtimeCloudRelay {
         val policyTs = m.optLong("timestamp", now)
         val isExplicitUserChange = m.optBoolean("isExplicitUserChange", false)
         val senderModel = m.optString("senderModel", "").trim().ifBlank { "Телефон родителя" }
+        val explicitUnblockedSet: Set<String>? = if (m.has("explicitUnblockedPackages")) {
+          val arr = m.optJSONArray("explicitUnblockedPackages") ?: JSONArray()
+          val set = HashSet<String>()
+          for (i in 0 until arr.length()) {
+            val pkg = arr.optString(i, "").trim().lowercase()
+            if (pkg.isNotBlank()) set.add(pkg)
+          }
+          set
+        } else null
         val blockedArr = m.optJSONArray("blockedPackages") ?: JSONArray()
         val limitsObj = m.optJSONObject("appLimits") ?: JSONObject()
         val blockedSet = HashSet<String>()
@@ -2250,8 +2259,23 @@ object RealtimeCloudRelay {
             incomingBlockedPackages = blockedSet,
             policyTs = policyTs,
             localPolicyUpdatedAtMs = localPolicyTs,
-            isExplicitUserChange = isExplicitUserChange
+            isExplicitUserChange = isExplicitUserChange,
+            explicitUnblockedPackages = explicitUnblockedSet
           )
+          // Pro 33: Если на брокере висит старый retained-пакет PARENT_POLICY_SYNC (старше 60с),
+          // автоматически стираем его на всех активных MQTT-брокерах, чтобы он больше не приходил.
+          if (policyTs > 0L && localPolicyTs > 0L && (localPolicyTs - policyTs) >= 60_000L) {
+            val staleAgeSec = (localPolicyTs - policyTs) / 1000L
+            val packetCode = m.optString("pairingCode", "").trim()
+              .ifBlank { com.example.util.BootPrefs.getPairingCode(ctx) }
+            purgeStaleRetainedPolicyTopicsIfNeeded(
+              targetIds = linkedSetOf(cid, rawCid),
+              pairingCode = packetCode,
+              minIntervalMs = 60_000L,
+              logSource = "CHILD",
+              reason = "Удалён устаревший retained-пакет политики на MQTT (возраст ${staleAgeSec}с)"
+            )
+          }
           // Логируем каждую отклонённую попытку авто-разблокировки (устаревший пакет или фоновый sync со 2-го телефона!)
           for (protectedPkg in mergeDecision.protectedFromUnblock) {
             val appLabel = com.example.util.DeviceUsageTracker.getFriendlyAppLabel(ctx, protectedPkg)
@@ -3778,9 +3802,58 @@ object RealtimeCloudRelay {
     )
     DirectP2pSocketEngine.pushDirectLanPacket(json)
     DirectP2pSocketEngine.broadcastUdpJson(json)
-    // Публикуем полный авторитетный чёрный список и лимиты родителя (явное действие родителя!),
-    // чтобы второй родитель (Мать/Отец) и телефон ребёнка всегда имели 100% актуальный чёрный список!
-    publishAuthoritativeParentPolicy(targetId, isExplicitUserChange = true)
+    // Pro 33: При блокировке одного приложения PARENT_POLICY_SYNC больше НИКОГДА не снимает блокировки других программ!
+    // Снять блокировку через PARENT_POLICY_SYNC можно ТОЛЬКО для конкретно разблокированного пакета (explicitUnblockedPackages).
+    val explicitUnblocked = if (isBlocked == false) {
+      val k = packageName.trim().lowercase()
+      if (k.isNotBlank()) setOf(k) else emptySet()
+    } else {
+      emptySet()
+    }
+    publishAuthoritativeParentPolicy(
+      childId = targetId,
+      isExplicitUserChange = isBlocked == false,
+      explicitUnblockedPackages = explicitUnblocked
+    )
+  }
+
+  private val lastRetainedPolicyPurgeAtByKey = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+  /**
+   * Pro 33: Однократно (с защитным троттлингом) стирает старые retained-пакеты `policy_*` на всех
+   * подключённых MQTT-брокерах (PUBLISH retain=true с пустым телом), чтобы 15-часовые архивные
+   * снимки политики от старых версий больше никогда не приходили при переподключении.
+   */
+  private fun purgeStaleRetainedPolicyTopicsIfNeeded(
+    targetIds: Collection<Long>,
+    pairingCode: String,
+    minIntervalMs: Long,
+    logSource: String,
+    reason: String? = null
+  ) {
+    val cleanIds = targetIds.filter { it > 0L }.distinct().sorted()
+    val cleanCode = DirectP2pSocketEngine.normalizePairingCode(pairingCode)
+    if (cleanIds.isEmpty() && cleanCode.length < 6) return
+    val throttleKey = "${logSource}_${cleanIds.joinToString(",")}_$cleanCode"
+    val nowMs = System.currentTimeMillis()
+    val prevMs = lastRetainedPolicyPurgeAtByKey[throttleKey] ?: 0L
+    if (nowMs - prevMs < minIntervalMs) return
+    lastRetainedPolicyPurgeAtByKey[throttleKey] = nowMs
+
+    for (tid in cleanIds) {
+      DirectP2pSocketEngine.clearRetainedTopic("${DirectP2pSocketEngine.TOPIC_DATA}/policy_$tid")
+    }
+    if (cleanCode.length >= 6) {
+      DirectP2pSocketEngine.clearRetainedTopic("${DirectP2pSocketEngine.TOPIC_DATA}/policy_code_$cleanCode")
+    }
+    if (!reason.isNullOrBlank()) {
+      com.example.util.DeviceControlDebugger.logEvent(
+        action = "ПРАВИЛО_ОЧИСТКА_БРОКЕРА",
+        details = reason,
+        status = "INFO",
+        source = logSource
+      )
+    }
   }
 
   internal data class PolicyAppsMergeDecision(
@@ -3790,19 +3863,20 @@ object RealtimeCloudRelay {
   )
 
   /**
-   * Pro 32: Защита чёрного списка ребёнка от самопроизвольного снятия блокировок устаревшими или фоновыми
-   * пакетами `PARENT_POLICY_SYNC` (например, со 2-го телефона родителя или после переподключения брокера):
+   * Pro 32/33: Защита чёрного списка ребёнка от самопроизвольного снятия блокировок устаревшими, фоновыми
+   * или нецелевыми пакетами `PARENT_POLICY_SYNC`:
    * 1) Если `policyTs < localPolicyUpdatedAtMs` → устаревший пакет не может снять ни одну текущую блокировку!
-   * 2) Если `isExplicitUserChange == false` (автоматический фоновый ре-синк при CHILD_PONG) →
-   *    объединяем списки ТОЛЬКО аддитивно (`current + incoming`), никогда не снимая существующие блокировки!
-   * 3) Снять блокировку может ТОЛЬКО явное действие родителя (`isExplicitUserChange == true` с актуальным `policyTs`).
+   * 2) Если `isExplicitUserChange == false` → объединяем списки ТОЛЬКО аддитивно (`current + incoming`).
+   * 3) Если задан `explicitUnblockedPackages` (Pro 33) → снять блокировку можно ТОЛЬКО с явно перечисленных
+   *    в этом поле приложений; все остальные заблокированные программы защищены от случайного снятия!
    */
   internal fun evaluateIncomingParentPolicyApps(
     currentBlockedPackages: Set<String>,
     incomingBlockedPackages: Set<String>,
     policyTs: Long,
     localPolicyUpdatedAtMs: Long,
-    isExplicitUserChange: Boolean
+    isExplicitUserChange: Boolean,
+    explicitUnblockedPackages: Set<String>? = null
   ): PolicyAppsMergeDecision {
     val cleanCurrent = currentBlockedPackages.map { it.trim().lowercase() }.filter { it.isNotBlank() }.toSet()
     val cleanIncoming = incomingBlockedPackages.map { it.trim().lowercase() }.filter { it.isNotBlank() }.toSet()
@@ -3825,6 +3899,21 @@ object RealtimeCloudRelay {
       )
     }
 
+    if (explicitUnblockedPackages != null) {
+      val cleanExplicitUnblocked = explicitUnblockedPackages.map { it.trim().lowercase() }.filter { it.isNotBlank() }.toSet()
+      val allowedUnblocks = wouldUnblock.intersect(cleanExplicitUnblocked)
+      val protectedOthers = wouldUnblock - allowedUnblocks
+      return PolicyAppsMergeDecision(
+        effectiveBlockedPackages = (cleanCurrent - allowedUnblocks) + cleanIncoming,
+        protectedFromUnblock = protectedOthers,
+        reason = if (protectedOthers.isNotEmpty()) {
+          "Адресная защита PARENT_POLICY_SYNC: разрешено снятие только для явно разблокированных программ"
+        } else {
+          "Адресная явная разблокировка родителя"
+        }
+      )
+    }
+
     return PolicyAppsMergeDecision(
       effectiveBlockedPackages = cleanIncoming,
       protectedFromUnblock = emptySet(),
@@ -3837,7 +3926,11 @@ object RealtimeCloudRelay {
    * чтобы чёрный список программ НИКОГДА не сбрасывался после обновления APK на телефоне ребёнка
    * и мгновенно синхронизировался между обоими родителями (Мать ⇄ Отец ⇄ Ребёнок).
    */
-  suspend fun publishAuthoritativeParentPolicy(childId: Long, isExplicitUserChange: Boolean = false) {
+  suspend fun publishAuthoritativeParentPolicy(
+    childId: Long,
+    isExplicitUserChange: Boolean = false,
+    explicitUnblockedPackages: Set<String> = emptySet()
+  ) {
     val rawId = if (childId > 0L) childId else 1L
     val targetId = resolveCanonicalChildId(rawId)
     val ctx = DirectP2pSocketEngine.appContext
@@ -3884,6 +3977,9 @@ object RealtimeCloudRelay {
 
     val blockedArr = JSONArray()
     blockedSet.sorted().forEach { blockedArr.put(it) }
+    val explicitUnblockedArr = JSONArray()
+    explicitUnblockedPackages.map { it.trim().lowercase() }.filter { it.isNotBlank() }.distinct().sorted()
+      .forEach { explicitUnblockedArr.put(it) }
     val limitsObj = JSONObject()
     for ((k, v) in limitsMap) {
       limitsObj.put(k, v)
@@ -3898,6 +3994,7 @@ object RealtimeCloudRelay {
       put("type", "PARENT_POLICY_SYNC")
       put("childId", targetId)
       put("isExplicitUserChange", isExplicitUserChange)
+      put("explicitUnblockedPackages", explicitUnblockedArr)
       if (senderModel.isNotBlank()) {
         put("senderModel", senderModel)
       }
@@ -3943,6 +4040,14 @@ object RealtimeCloudRelay {
       aliasId = idAliasMap[targetId],
       pairingCode = policyAuthCode,
       knownChildCount = childrenCache.size
+    )
+    // Pro 33: Раз в 10 минут очищаем возможные старые retained-топики `policy_*` на MQTT-брокерах,
+    // оставшиеся от старых версий до Pro 32.
+    purgeStaleRetainedPolicyTopicsIfNeeded(
+      targetIds = policyTargets,
+      pairingCode = policyAuthCode,
+      minIntervalMs = 10L * 60_000L,
+      logSource = "PARENT"
     )
     for (tid in policyTargets) {
       DirectP2pSocketEngine.publishTcpSocketPacket(

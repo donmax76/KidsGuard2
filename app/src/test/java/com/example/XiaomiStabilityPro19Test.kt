@@ -1804,4 +1804,47 @@ class XiaomiStabilityPro19Test {
       )
     )
   }
+
+  @Test
+  fun pro33TargetedPolicyUnblockNeverRemovesUnrelatedAppsWork() {
+    val tiktok = "com.zhiliaoapp.musically"
+    val insta = "com.instagram.android"
+    val twitch = "tv.twitch.android.app"
+
+    // 1. Blocking TikTok sends explicitUnblockedPackages = emptySet() -> NEVER unblocks twitch or insta
+    val blockDecision = com.example.data.cloud.RealtimeCloudRelay.evaluateIncomingParentPolicyApps(
+      currentBlockedPackages = setOf(twitch, insta),
+      incomingBlockedPackages = setOf(tiktok, insta),
+      policyTs = 5_000_000L,
+      localPolicyUpdatedAtMs = 4_000_000L,
+      isExplicitUserChange = false,
+      explicitUnblockedPackages = emptySet()
+    )
+    assertEquals(setOf(twitch, insta, tiktok), blockDecision.effectiveBlockedPackages)
+    assertEquals(setOf(twitch), blockDecision.protectedFromUnblock)
+
+    // 2. Explicitly unblocking ONLY TikTok removes ONLY TikTok, keeping twitch and insta protected
+    val targetedUnblock = com.example.data.cloud.RealtimeCloudRelay.evaluateIncomingParentPolicyApps(
+      currentBlockedPackages = setOf(tiktok, twitch, insta),
+      incomingBlockedPackages = setOf(insta),
+      policyTs = 6_000_000L,
+      localPolicyUpdatedAtMs = 5_000_000L,
+      isExplicitUserChange = true,
+      explicitUnblockedPackages = setOf(tiktok)
+    )
+    assertEquals(setOf(twitch, insta), targetedUnblock.effectiveBlockedPackages)
+    assertEquals(setOf(twitch), targetedUnblock.protectedFromUnblock)
+
+    // 3. Pro 33 targeted mode with explicit=true but empty explicitUnblockedPackages removes ZERO apps
+    val emptyTargeted = com.example.data.cloud.RealtimeCloudRelay.evaluateIncomingParentPolicyApps(
+      currentBlockedPackages = setOf(tiktok, twitch),
+      incomingBlockedPackages = setOf(tiktok),
+      policyTs = 7_000_000L,
+      localPolicyUpdatedAtMs = 6_000_000L,
+      isExplicitUserChange = true,
+      explicitUnblockedPackages = emptySet()
+    )
+    assertEquals(setOf(tiktok, twitch), emptyTargeted.effectiveBlockedPackages)
+    assertEquals(setOf(twitch), emptyTargeted.protectedFromUnblock)
+  }
 }
