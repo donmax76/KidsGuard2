@@ -815,16 +815,10 @@ class KidsGuardBackgroundService : Service() {
         val bootPrefsSnap = com.example.util.BootPrefs.load(applicationContext)
         val resolvedCode = bootChild?.pairingCode?.trim()?.takeIf { it.length >= 6 }
           ?: com.example.util.BootPrefs.getPairingCode(applicationContext)
-        val migratedLegacy = com.example.util.BootPrefs.consumeV3337EnableMobileDataMigrationOnce(applicationContext)
-        val migratedPro20 = com.example.util.BootPrefs.consumePro20EnableMobileDataMigrationOnce(applicationContext)
-        val migratedPro22 = com.example.util.BootPrefs.consumePro22MobileDataMigrationOnce(applicationContext, "CHILD")
-        val migratedPro24 = com.example.util.BootPrefs.consumePro24MobileDataMigrationOnce(applicationContext, "CHILD")
-        val migratedMobile = migratedLegacy || migratedPro20 || migratedPro22 || migratedPro24
-        // Pro 26: BootPrefs — единственный авторитетный источник allowMobileData на ребёнке;
-        // старое значение из Room никогда не откатывает режим сети обратно в «Только Wi-Fi»!
+        // Pro 32: 4G/LTE никогда не включается автоматически миграциями — строго уважаем сохранённый выбор родителя в BootPrefs.
         val effectiveAllowMobile = com.example.util.BootPrefs.resolveAuthoritativeChildAllowMobileData(
           bootPrefsAllowMobile = bootPrefsSnap.allowMobileData,
-          migratedForceEnableNow = migratedMobile
+          migratedForceEnableNow = false
         )
         if (bootChild != null && bootChild.allowMobileData != effectiveAllowMobile) {
           try { dao.updateChild(bootChild.copy(allowMobileData = effectiveAllowMobile)) } catch (_: Exception) {}

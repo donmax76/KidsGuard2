@@ -1249,7 +1249,7 @@ object FirestoreCloudBridge {
         OfflineStoreAndForwardManager.flushUnsyncedHistoryToParent(appCtx, childId)
       } else {
         consecutivePulseFailures += 1
-        val allowMob = try { BootPrefs.load(appCtx).allowMobileData } catch (_: Exception) { true }
+        val allowMob = try { BootPrefs.load(appCtx).allowMobileData } catch (_: Exception) { false }
         val resSummary = XiaomiDiagnosticsHelper.collectRuntimeResourceSummary()
         DeviceControlDebugger.logEventImmediate(
           action = "FIREBASE_ПУЛЬС_ОШИБКА",

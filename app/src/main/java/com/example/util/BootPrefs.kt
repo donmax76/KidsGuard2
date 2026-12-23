@@ -25,7 +25,7 @@ object BootPrefs {
     val role: String = "",
     val permanentHardwareRole: String = "",
     val childId: Long = 0L,
-    val allowMobileData: Boolean = true,
+    val allowMobileData: Boolean = false,
     val familyId: String = "",
     val masterPin: String = "1234",
     val pairingCode: String = ""
@@ -38,7 +38,7 @@ object BootPrefs {
     context: Context,
     role: String,
     childId: Long,
-    allowMobileData: Boolean = true,
+    allowMobileData: Boolean = false,
     familyId: String = "family_default",
     permanentHardwareRole: String? = null,
     masterPin: String? = null,
@@ -1297,50 +1297,14 @@ object BootPrefs {
   }
 
   /**
-   * Одноразовая миграция v3.3.37 Pro 1: включает 4G/LTE для устройств ребёнка, обновлённых
-   * с Pro.88–99 (где стоял жёсткий режим «Только Wi-Fi» и ребёнок пропадал в офлайн на 4G).
-   * Повторно НЕ перезаписывает выбор родителя, если тот позже сам отключил 4G.
+   * Pro 32: Все автоматические миграции принудительного включения 4G (v3.3.37 Pro 1/20/22/24) отключены.
+   * Режим сети «Только Wi-Fi» / «Wi-Fi + 4G» меняется ИСКЛЮЧИТЕЛЬНО вручную родителем.
    */
-  fun consumeV3337EnableMobileDataMigrationOnce(context: Context): Boolean {
-    return try {
-      val p = prefs(context)
-      val done = p.getBoolean("v3337_mobile_data_enabled_once", false)
-      if (!done) {
-        p.edit()
-          .putBoolean("v3337_mobile_data_enabled_once", true)
-          .putBoolean(KEY_ALLOW_MOBILE, true)
-          .commit()
-        true
-      } else {
-        false
-      }
-    } catch (_: Exception) {
-      false
-    }
-  }
+  @Suppress("UNUSED_PARAMETER")
+  fun consumeV3337EnableMobileDataMigrationOnce(context: Context): Boolean = false
 
-  /**
-   * Одноразовая миграция Pro 20: переводит устройства ребёнка со старого режима «Только Wi-Fi»
-   * в «Wi-Fi + 4G», чтобы связь не обрывалась при выходе из зоны домашнего Wi-Fi.
-   * Последующее ручное выключение 4G родителем сохраняется и не перезаписывается.
-   */
-  fun consumePro20EnableMobileDataMigrationOnce(context: Context): Boolean {
-    return try {
-      val p = prefs(context)
-      val done = p.getBoolean("v3337_pro20_mobile_data_enabled_once", false)
-      if (!done) {
-        p.edit()
-          .putBoolean("v3337_pro20_mobile_data_enabled_once", true)
-          .putBoolean(KEY_ALLOW_MOBILE, true)
-          .commit()
-        true
-      } else {
-        false
-      }
-    } catch (_: Exception) {
-      false
-    }
-  }
+  @Suppress("UNUSED_PARAMETER")
+  fun consumePro20EnableMobileDataMigrationOnce(context: Context): Boolean = false
 
   internal fun resolveEffectiveAllowMobileDataForPro20(
     migratedPro20Now: Boolean,
@@ -1349,32 +1313,8 @@ object BootPrefs {
     return if (migratedPro20Now) true else persistedAllowMobile
   }
 
-  /**
-   * Одноразовая миграция Pro 22 (раздельно для Родителя и Ребёнка):
-   * переводит режим сети в «Wi-Fi + 4G» на обоих телефонах, чтобы при подключении
-   * родитель не откатывал ребёнка обратно в «Только Wi-Fi».
-   * Последующее ручное переключение родителем на «Только Wi-Fi» сохраняется.
-   */
-  fun consumePro22MobileDataMigrationOnce(context: Context, roleTag: String): Boolean {
-    val cleanRole = roleTag.trim().uppercase().let { if (it == "PARENT") "parent" else "child" }
-    val key = "v3337_pro22_mobile_data_${cleanRole}_once"
-    return try {
-      val p = prefs(context)
-      val done = p.getBoolean(key, false)
-      if (!done) {
-        val editor = p.edit().putBoolean(key, true)
-        if (cleanRole == "child") {
-          editor.putBoolean(KEY_ALLOW_MOBILE, true)
-        }
-        editor.commit()
-        true
-      } else {
-        false
-      }
-    } catch (_: Exception) {
-      false
-    }
-  }
+  @Suppress("UNUSED_PARAMETER")
+  fun consumePro22MobileDataMigrationOnce(context: Context, roleTag: String): Boolean = false
 
   internal fun resolvePro22ParentMobileDataMigrationTargets(
     migratedParentNow: Boolean,
@@ -1384,31 +1324,8 @@ object BootPrefs {
     return childrenAllowMobileState.filter { !it.second }.map { it.first }
   }
 
-  /**
-   * Одноразовая коррекция Pro 24 (раздельно для Родителя и Ребёнка):
-   * восстанавливает режим «Wi-Fi + 4G» после случайного отката старой командой NET_WIFI_ONLY из очереди Pro 23.
-   * Последующее ручное переключение родителем на «Только Wi-Fi» сохраняется.
-   */
-  fun consumePro24MobileDataMigrationOnce(context: Context, roleTag: String): Boolean {
-    val cleanRole = roleTag.trim().uppercase().let { if (it == "PARENT") "parent" else "child" }
-    val key = "v3337_pro24_mobile_data_${cleanRole}_once"
-    return try {
-      val p = prefs(context)
-      val done = p.getBoolean(key, false)
-      if (!done) {
-        val editor = p.edit().putBoolean(key, true)
-        if (cleanRole == "child") {
-          editor.putBoolean(KEY_ALLOW_MOBILE, true)
-        }
-        editor.commit()
-        true
-      } else {
-        false
-      }
-    } catch (_: Exception) {
-      false
-    }
-  }
+  @Suppress("UNUSED_PARAMETER")
+  fun consumePro24MobileDataMigrationOnce(context: Context, roleTag: String): Boolean = false
 
   // --- v3.3.37 Pro 13: Детектор фонового автозапуска после обновления APK (Xiaomi MIUI/HyperOS) ---
   private const val KEY_LAST_BG_START_VER = "pro13_last_bg_start_ver"
@@ -1591,7 +1508,7 @@ object BootPrefs {
         role = r,
         permanentHardwareRole = perm,
         childId = p.getLong(KEY_CHILD_ID, 0L),
-        allowMobileData = p.getBoolean(KEY_ALLOW_MOBILE, true),
+        allowMobileData = p.getBoolean(KEY_ALLOW_MOBILE, false),
         familyId = p.getString(KEY_FAMILY_ID, "").orEmpty(),
         masterPin = p.getString(KEY_MASTER_PIN, "1234")?.takeIf { it.isNotBlank() } ?: "1234",
         pairingCode = p.getString(KEY_PAIRING_CODE, "")?.trim().orEmpty()

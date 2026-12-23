@@ -292,7 +292,7 @@ class SecurityAndAuditPro90Test {
     assertEquals(55_000L, DirectP2pSocketEngine.computeChildPingIntervalMs(isChildRole = true, isScreenOff = true))
     assertEquals(40_000L, DirectP2pSocketEngine.computeChildPingIntervalMs(isChildRole = true, isScreenOff = false))
 
-    // v3.3.37 Pro 1: 4G/LTE разрешён по умолчанию для стабильного онлайна в разных сетях
-    assertTrue(BootPrefs.BootConfig().allowMobileData)
+    // Pro 32: «Только Wi-Fi» по умолчанию до явного ручного включения 4G родителем
+    assertFalse(BootPrefs.BootConfig().allowMobileData)
   }
 }

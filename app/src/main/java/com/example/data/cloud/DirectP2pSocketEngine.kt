@@ -635,7 +635,7 @@ object DirectP2pSocketEngine {
   // v3.3.37 Pro 1: По умолчанию 4G/LTE разрешён, чтобы ребёнок не уходил в постоянный офлайн
   // вне домашнего Wi-Fi (родитель всегда может переключить обратно на «Только Wi-Fi»).
   @Volatile
-  private var allowMobileData = true
+  private var allowMobileData = false
 
   @Volatile
   private var hasWifi = false

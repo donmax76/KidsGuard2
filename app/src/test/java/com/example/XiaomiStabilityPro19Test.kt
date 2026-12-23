@@ -1777,4 +1777,31 @@ class XiaomiStabilityPro19Test {
     assertEquals(setOf(insta), explicitDecision.effectiveBlockedPackages)
     assertTrue(explicitDecision.protectedFromUnblock.isEmpty())
   }
+
+  @Test
+  fun pro32WifiOnlyDefaultAndNoAuto4gMigrationsWork() {
+    // 1. Fresh ChildProfileEntity and BootConfig default strictly to Wi-Fi-only (allowMobileData = false)
+    val child = com.example.data.model.ChildProfileEntity(
+      name = "Наза",
+      age = 10,
+      pairingCode = "122-394"
+    )
+    assertFalse("ChildProfileEntity must default to Wi-Fi-only", child.allowMobileData)
+    assertFalse("BootConfig must default to Wi-Fi-only", com.example.util.BootPrefs.BootConfig().allowMobileData)
+
+    // 2. Child allowMobileData resolver preserves false when migratedForceEnableNow = false
+    assertFalse(
+      com.example.util.BootPrefs.resolveAuthoritativeChildAllowMobileData(
+        bootPrefsAllowMobile = false,
+        migratedForceEnableNow = false
+      )
+    )
+    // 3. Explicit true in BootPrefs (only when parent manually enabled 4G) is still preserved
+    assertTrue(
+      com.example.util.BootPrefs.resolveAuthoritativeChildAllowMobileData(
+        bootPrefsAllowMobile = true,
+        migratedForceEnableNow = false
+      )
+    )
+  }
 }

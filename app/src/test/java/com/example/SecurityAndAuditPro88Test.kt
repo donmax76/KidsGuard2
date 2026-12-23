@@ -97,16 +97,16 @@ class SecurityAndAuditPro88Test {
   }
 
   @Test
-  fun networkModeDefaultsToWifiPlusMobileData() {
+  fun networkModeDefaultsToWifiOnly() {
     val newChild = ChildProfileEntity(
       name = "naza",
       age = 10,
       pairingCode = "101-701"
     )
-    assertTrue("ChildProfileEntity must default to Wi-Fi + 4G (allowMobileData = true)", newChild.allowMobileData)
+    assertFalse("ChildProfileEntity must default to Wi-Fi-only (allowMobileData = false)", newChild.allowMobileData)
 
     val defaultBoot = BootPrefs.BootConfig()
-    assertTrue("BootPrefs.BootConfig must default to Wi-Fi + 4G (allowMobileData = true)", defaultBoot.allowMobileData)
+    assertFalse("BootPrefs.BootConfig must default to Wi-Fi-only (allowMobileData = false)", defaultBoot.allowMobileData)
   }
 
   @Test

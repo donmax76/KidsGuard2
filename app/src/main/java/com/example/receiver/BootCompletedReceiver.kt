@@ -369,14 +369,10 @@ class BootCompletedReceiver : BroadcastReceiver() {
             if (resolvedCode.length >= 6) {
               com.example.util.BootPrefs.savePairingCode(appContext, resolvedCode)
             }
-            val migratedMobile = com.example.util.BootPrefs.consumeV3337EnableMobileDataMigrationOnce(appContext) ||
-              com.example.util.BootPrefs.consumePro20EnableMobileDataMigrationOnce(appContext) ||
-              com.example.util.BootPrefs.consumePro22MobileDataMigrationOnce(appContext, "CHILD") ||
-              com.example.util.BootPrefs.consumePro24MobileDataMigrationOnce(appContext, "CHILD")
-            // Pro 28: BootPrefs авторитетен для allowMobileData на ребёнке (не даём устаревшей Room откатить его!)
+            // Pro 32: 4G/LTE никогда не включается автоматически при обновлении/загрузке — строго уважаем BootPrefs.
             val effectiveAllowMobile = com.example.util.BootPrefs.resolveAuthoritativeChildAllowMobileData(
               bootPrefsAllowMobile = bootCfg.allowMobileData,
-              migratedForceEnableNow = migratedMobile
+              migratedForceEnableNow = false
             )
             if (bootChild != null && bootChild.allowMobileData != effectiveAllowMobile) {
               try { dao.updateChild(bootChild.copy(allowMobileData = effectiveAllowMobile)) } catch (_: Exception) {}

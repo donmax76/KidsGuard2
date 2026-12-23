@@ -114,28 +114,7 @@ class MainActivity : ComponentActivity() {
         val cfg = dao.getFamilyConfigOnce()
         if (cfg?.selectedRole != "PARENT") return@launch
 
-        val initialChildren = dao.getAllChildrenOnce()
-        val childrenNeedingMobileData = if (initialChildren.isNotEmpty()) {
-          val migratedParentNow = com.example.util.BootPrefs.consumePro22MobileDataMigrationOnce(
-            applicationContext,
-            "PARENT"
-          ) || com.example.util.BootPrefs.consumePro24MobileDataMigrationOnce(
-            applicationContext,
-            "PARENT"
-          )
-          com.example.util.BootPrefs.resolvePro22ParentMobileDataMigrationTargets(
-            migratedParentNow = migratedParentNow,
-            childrenAllowMobileState = initialChildren.map { it.id to it.allowMobileData }
-          )
-        } else {
-          emptyList()
-        }
-        if (childrenNeedingMobileData.isNotEmpty()) {
-          for (cid in childrenNeedingMobileData) {
-            try { dao.setChildAllowMobileData(cid, true) } catch (_: Exception) {}
-            com.example.data.cloud.RealtimeCloudRelay.setAuthoritativeParentToggle(cid, allowMobileData = true)
-          }
-        }
+        val allChildren = dao.getAllChildrenOnce()
 
         com.example.data.cloud.DirectP2pSocketEngine.appContext = applicationContext
         com.example.data.cloud.RealtimeCloudRelay.hydrateParentPresenceFromDisk(applicationContext)
@@ -143,7 +122,6 @@ class MainActivity : ComponentActivity() {
         com.example.data.cloud.RealtimeCloudRelay.hydrateCacheFromLocalDbIfEmpty()
 
         com.example.data.cloud.FirestoreCloudBridge.verifyOrRetryConnection(applicationContext, force = false)
-        val allChildren = if (childrenNeedingMobileData.isNotEmpty()) dao.getAllChildrenOnce() else initialChildren
         allChildren.forEach { child ->
           val code = child.pairingCode.trim()
           if (code.length >= 6) {

@@ -238,8 +238,8 @@ class SecurityAndAuditPro91Test {
     // 1. GPS-трекинг ВЫКЛ по умолчанию (0% расхода до явной команды родителя)
     assertFalse(LiveLocationTracker.isGpsTrackingAllowed)
 
-    // 2. v3.3.37 Pro 1: 4G/LTE разрешён по умолчанию (GPS остаётся выключенным до команды родителя)
-    assertTrue(BootPrefs.BootConfig().allowMobileData)
+    // 2. Pro 32: «Только Wi-Fi» по умолчанию (и GPS, и 4G выключены до явной команды родителя)
+    assertFalse(BootPrefs.BootConfig().allowMobileData)
 
     // 3. Ребёнок НЕ шлёт UDP LAN-маяки во сне или когда WAN-сокет уже подключён
     assertFalse(

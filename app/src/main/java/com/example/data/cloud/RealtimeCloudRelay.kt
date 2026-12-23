@@ -1908,8 +1908,8 @@ object RealtimeCloudRelay {
             updated = updated.copy(allowMobileData = v)
             val pt = authoritativeParentToggles[id] ?: ParentAuthoritativeToggles()
             authoritativeParentToggles[id] = pt.copy(allowMobileData = v, updatedAtMs = now)
-            // Pro 23: На телефоне ребёнка сразу сохраняем allowMobileData в BootPrefs, чтобы
-            // Watchdog / JobScheduler / A11y не откатывали режим сети на «Только Wi-Fi»!
+            val senderModel = msg.optString("senderModel", "").trim().ifBlank { "Родитель" }
+            // Pro 23/32: На телефоне ребёнка сразу сохраняем allowMobileData в BootPrefs и фиксируем модель родителя
             try {
               val ctx = DirectP2pSocketEngine.appContext
               if (ctx != null) {
@@ -1919,7 +1919,7 @@ object RealtimeCloudRelay {
                   snap.permanentHardwareRole == "CHILD"
                 if (isLocalChild) {
                   com.example.util.BootPrefs.setAllowMobileData(ctx, v)
-                  DirectP2pSocketEngine.setAllowMobileData(v, "PARENT_STATE_SYNC")
+                  DirectP2pSocketEngine.setAllowMobileData(v, "PARENT_STATE_SYNC($senderModel)")
                 }
               }
             } catch (_: Exception) {}
@@ -2974,6 +2974,9 @@ object RealtimeCloudRelay {
         put(k, v)
       }
       put("isChildDevice", isFromChild)
+      if (!isFromChild) {
+        put("senderModel", com.example.util.DeviceControlDebugger.currentDeviceLabel())
+      }
       put("lanIp", DirectP2pSocketEngine.getLocalIpv4Address())
       put("ts", System.currentTimeMillis())
     }

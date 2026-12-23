@@ -1838,11 +1838,25 @@ class ParentalControlRepository(private val context: Context) {
 
   // --- Network Control (Wi-Fi vs Mobile Data) ---
   suspend fun setChildAllowMobileData(childId: Long, allow: Boolean) {
+    val prevAllow = dao.getChildByIdOnce(childId)?.allowMobileData
     com.example.data.cloud.RealtimeCloudRelay.setAuthoritativeParentToggle(childId, allowMobileData = allow)
     dao.setChildAllowMobileData(childId, allow)
     cloudSync.updateAllowMobileData(childId, allow)
     val child = dao.getChildByIdOnce(childId)
     val name = child?.name ?: "ребенка"
+    val parentModel = com.example.util.DeviceControlDebugger.currentDeviceLabel()
+    val prevLabel = when (prevAllow) {
+      true -> "Wi-Fi + 4G"
+      false -> "Только Wi-Fi"
+      null -> "?"
+    }
+    val nextLabel = if (allow) "Wi-Fi + 4G" else "Только Wi-Fi"
+    com.example.util.DeviceControlDebugger.logEventImmediate(
+      action = "ПРАВИЛО_РОДИТЕЛЬ",
+      details = "Родитель ($parentModel) вручную переключил сеть ребёнка «$name» (#$childId): $prevLabel → $nextLabel (allowMobileData=$allow)",
+      status = if (allow) "SUCCESS" else "WARNING",
+      source = "PARENT"
+    )
     addAlert(
       childId = childId,
       type = if (allow) "NETWORK_MOBILE_ENABLED" else "NETWORK_WIFI_ONLY",
