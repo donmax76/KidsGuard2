@@ -1650,7 +1650,7 @@ class XiaomiStabilityPro19Test {
     // 5. Adaptive parent PING avoids waking fresh online/sleeping children every 60s
     assertEquals(180_000L, com.example.ui.ParentControlViewModel.PARENT_HEARTBEAT_PING_INTERVAL_MS)
     assertTrue(
-      DirectP2pSocketEngine.PARENT_PRESENCE_TIMEOUT_MS >=
+      com.example.data.cloud.DirectP2pSocketEngine.PARENT_PRESENCE_TIMEOUT_MS >=
         com.example.ui.ParentControlViewModel.PARENT_HEARTBEAT_PING_INTERVAL_MS * 2 + 30_000L
     )
     assertFalse(
