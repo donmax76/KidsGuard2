@@ -2388,9 +2388,26 @@ class KidsGuardAccessibilityService : AccessibilityService() {
               if (pkg in protectedExplicitBlocked) {
                 // Свежая блокировка ещё не дошла до Room — догоняем Room вместо отката BootPrefs!
                 if (pkg !in dbBlocked) {
+                  val appLabel = DeviceUsageTracker.getFriendlyAppLabel(applicationContext, pkg)
+                  DeviceControlDebugger.logAppBlockAutoResetPrevented(
+                    packageName = pkg,
+                    appLabel = appLabel,
+                    channel = "Room->BootPrefs",
+                    reason = "Защищена свежая команда BLOCK_APP до записи в Room"
+                  )
                   try { dao.setAppBlockedByPackageGlobal(pkg, true) } catch (_: Exception) {}
                 }
               } else if (pkg in dbKnownPkgs && pkg !in dbBlocked) {
+                val appLabel = DeviceUsageTracker.getFriendlyAppLabel(applicationContext, pkg)
+                DeviceControlDebugger.logAppBlockAudit(
+                  packageName = pkg,
+                  appLabel = appLabel,
+                  oldBlocked = true,
+                  newBlocked = false,
+                  actor = "Система (синхронизация Room→BootPrefs)",
+                  channel = "AccessibilityService",
+                  source = "CHILD"
+                )
                 com.example.util.BootPrefs.saveBlockedPackage(applicationContext, pkg, false)
               }
             }
@@ -2724,6 +2741,17 @@ class KidsGuardAccessibilityService : AccessibilityService() {
                   "BLOCK_APP" -> {
                     val pkg = payload.trim()
                     if (pkg.isNotBlank()) {
+                      val prevBlocked = com.example.util.BootPrefs.isPackageBlocked(applicationContext, pkg)
+                      val appLabel = DeviceUsageTracker.getFriendlyAppLabel(applicationContext, pkg)
+                      DeviceControlDebugger.logAppBlockAudit(
+                        packageName = pkg,
+                        appLabel = appLabel,
+                        oldBlocked = prevBlocked,
+                        newBlocked = true,
+                        actor = "Родитель (команда BLOCK_APP)",
+                        channel = "AccessibilityService (Firebase/P2P)",
+                        source = "CHILD"
+                      )
                       setPackageBlockedImmediate(pkg, true)
                       serviceScope.launch(a11yIoDispatcher) {
                         if (dao != null) {
@@ -2752,6 +2780,17 @@ class KidsGuardAccessibilityService : AccessibilityService() {
                   "UNBLOCK_APP" -> {
                     val pkg = payload.trim()
                     if (pkg.isNotBlank()) {
+                      val prevBlocked = com.example.util.BootPrefs.isPackageBlocked(applicationContext, pkg)
+                      val appLabel = DeviceUsageTracker.getFriendlyAppLabel(applicationContext, pkg)
+                      DeviceControlDebugger.logAppBlockAudit(
+                        packageName = pkg,
+                        appLabel = appLabel,
+                        oldBlocked = prevBlocked,
+                        newBlocked = false,
+                        actor = "Родитель (команда UNBLOCK_APP)",
+                        channel = "AccessibilityService (Firebase/P2P)",
+                        source = "CHILD"
+                      )
                       setPackageBlockedImmediate(pkg, false)
                       serviceScope.launch(a11yIoDispatcher) {
                         if (dao != null) {
@@ -3740,13 +3779,23 @@ class KidsGuardAccessibilityService : AccessibilityService() {
       val appUsed = limitInfo?.second ?: 0
       val dailyLim = dailyScreenLimitMinutesCached
       val dailyUsed = dailyScreenUsedMinutesCached
+      val isTempPinUnlockedNow = isPackageTemporarilyUnlockedByPin(pkgLower)
+      if (isBlockedByParent && isTempPinUnlockedNow) {
+        val untilMs = maxOf(
+          temporaryPinUnlockedPackages[pkgLower] ?: 0L,
+          sharedTemporaryPinUnlockedPackages[pkgLower] ?: 0L
+        )
+        val remMin = ((untilMs - nowMs) / 60_000L).coerceAtLeast(1L)
+        val friendlyPinApp = DeviceUsageTracker.getFriendlyAppLabel(applicationContext, packageName)
+        DeviceControlDebugger.logTemporaryPinAppAccess(pkgLower, friendlyPinApp, remMin)
+      }
       val restriction = com.example.util.BootPrefs.evaluateAutonomousAppRestriction(
         isAppBlocked = isBlockedByParent,
         appLimitMinutes = appLim,
         appUsedMinutesToday = appUsed,
         dailyScreenLimitMinutes = dailyLim,
         dailyScreenUsedMinutesToday = dailyUsed,
-        isTemporarilyUnlockedByPin = isPackageTemporarilyUnlockedByPin(pkgLower)
+        isTemporarilyUnlockedByPin = isTempPinUnlockedNow
       )
       if (restriction != null) {
         if (restriction == com.example.util.BootPrefs.AutonomousRestrictionReason.BLOCKED && !blockedPackageNames.contains(pkgLower)) {

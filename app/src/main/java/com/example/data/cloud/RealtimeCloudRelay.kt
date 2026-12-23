@@ -2146,6 +2146,7 @@ object RealtimeCloudRelay {
         val pkgKey = pkg.lowercase()
         val blockedVal = if (m.has("isBlocked")) m.optBoolean("isBlocked") else null
         val limitVal = if (m.has("dailyLimitMinutes")) m.optInt("dailyLimitMinutes") else null
+        val senderModel = m.optString("senderModel", "").trim().ifBlank { "Телефон родителя" }
         if (pkgKey.isNotBlank()) {
           val prevRule = authoritativeAppRules["${cid}_$pkgKey"]
           authoritativeAppRules["${cid}_$pkgKey"] = Triple(
@@ -2169,6 +2170,17 @@ object RealtimeCloudRelay {
         val ctx = DirectP2pSocketEngine.appContext
         if (ctx != null && pkg.isNotBlank()) {
           if (DirectP2pSocketEngine.currentRole == "CHILD" && blockedVal != null) {
+            val prevBlocked = com.example.util.BootPrefs.isPackageBlocked(ctx, pkg)
+            val appLabel = com.example.util.DeviceUsageTracker.getFriendlyAppLabel(ctx, pkg)
+            com.example.util.DeviceControlDebugger.logAppBlockAudit(
+              packageName = pkg,
+              appLabel = appLabel,
+              oldBlocked = prevBlocked,
+              newBlocked = blockedVal,
+              actor = "Родитель ($senderModel)",
+              channel = "APP_PATCH (P2P/MQTT)",
+              source = "CHILD"
+            )
             com.example.util.BootPrefs.saveBlockedPackage(ctx, pkg, blockedVal, explicit = true)
             com.example.service.KidsGuardAccessibilityService.instance?.setPackageBlockedImmediate(pkg, blockedVal)
           } else if (DirectP2pSocketEngine.currentRole != "CHILD" && blockedVal != null) {
@@ -2197,6 +2209,8 @@ object RealtimeCloudRelay {
       }
       "PARENT_POLICY_SYNC" -> {
         val policyTs = m.optLong("timestamp", now)
+        val isExplicitUserChange = m.optBoolean("isExplicitUserChange", false)
+        val senderModel = m.optString("senderModel", "").trim().ifBlank { "Телефон родителя" }
         val blockedArr = m.optJSONArray("blockedPackages") ?: JSONArray()
         val limitsObj = m.optJSONObject("appLimits") ?: JSONObject()
         val blockedSet = HashSet<String>()
@@ -2211,27 +2225,6 @@ object RealtimeCloudRelay {
           if (k.isNotBlank()) {
             limitsMap[k] = limitsObj.optInt(k, 0).coerceAtLeast(0)
           }
-        }
-        // Обновляем authoritativeAppRules и appsCache для обоих родителей и ребёнка
-        val allKnownPkgs = HashSet<String>()
-        allKnownPkgs.addAll(blockedSet)
-        allKnownPkgs.addAll(limitsMap.keys)
-        appsCache[cid]?.forEach { allKnownPkgs.add(it.packageName.trim().lowercase()) }
-        for (pkgKey in allKnownPkgs) {
-          val isBlk = blockedSet.contains(pkgKey)
-          val lim = limitsMap[pkgKey] ?: 0
-          authoritativeAppRules["${cid}_$pkgKey"] = Triple(isBlk, lim, policyTs)
-          authoritativeAppRules["${rawCid}_$pkgKey"] = Triple(isBlk, lim, policyTs)
-        }
-        for (targetCid in linkedSetOf(cid, rawCid)) {
-          val current = appsCache[targetCid]?.toMutableList() ?: continue
-          for (i in current.indices) {
-            val pkgKey = current[i].packageName.trim().lowercase()
-            val isBlk = blockedSet.contains(pkgKey)
-            val lim = limitsMap[pkgKey] ?: current[i].dailyLimitMinutes
-            current[i] = current[i].copy(isBlocked = isBlk, dailyLimitMinutes = lim)
-          }
-          appsCache[targetCid] = current
         }
         val ctx = DirectP2pSocketEngine.appContext
         val hasLockField = m.has("isDeviceLocked")
@@ -2249,101 +2242,184 @@ object RealtimeCloudRelay {
           m.optInt("dailyScreenLimitMinutes", -1).takeIf { it >= 0 }
         } else null
 
-        if (ctx != null) {
-          if (DirectP2pSocketEngine.currentRole == "CHILD") {
-            val localLockTs = com.example.util.BootPrefs.getDeviceLockUpdatedAtMs(ctx)
-            val localLockedNow = com.example.util.BootPrefs.isDeviceLocked(ctx)
-            val shouldApplyPolicyLock = policyLocked != null && shouldApplyIncomingLockState(
-              incomingLocked = policyLocked,
-              incomingTs = policyLockTs,
-              localLocked = localLockedNow,
-              localLockTs = localLockTs,
-              nowMs = now
+        if (ctx != null && DirectP2pSocketEngine.currentRole == "CHILD") {
+          val localBlockedBefore = com.example.util.BootPrefs.getBlockedPackages(ctx)
+          val localPolicyTs = com.example.util.BootPrefs.getPolicyUpdatedAtMs(ctx)
+          val mergeDecision = evaluateIncomingParentPolicyApps(
+            currentBlockedPackages = localBlockedBefore,
+            incomingBlockedPackages = blockedSet,
+            policyTs = policyTs,
+            localPolicyUpdatedAtMs = localPolicyTs,
+            isExplicitUserChange = isExplicitUserChange
+          )
+          // Логируем каждую отклонённую попытку авто-разблокировки (устаревший пакет или фоновый sync со 2-го телефона!)
+          for (protectedPkg in mergeDecision.protectedFromUnblock) {
+            val appLabel = com.example.util.DeviceUsageTracker.getFriendlyAppLabel(ctx, protectedPkg)
+            com.example.util.DeviceControlDebugger.logAppBlockAutoResetPrevented(
+              packageName = protectedPkg,
+              appLabel = appLabel,
+              channel = "PARENT_POLICY_SYNC ($senderModel)",
+              reason = mergeDecision.reason
             )
-            com.example.util.BootPrefs.applyAuthoritativeParentPolicy(
-              context = ctx,
-              blockedPackages = blockedSet,
-              limitsMap = limitsMap,
-              policyTimestampMs = policyTs,
-              isDeviceLocked = if (shouldApplyPolicyLock) policyLocked else null,
-              lockReason = policyLockReason,
-              protectSettings = policyProtectSettings,
-              allowLocalPinUnlock = policyAllowLocalPin,
-              masterPin = policyMasterPin,
-              a11yTamperShield = policyA11yShield,
-              dohBlockEnabled = policyDohBlock,
-              shadeGuardEnabled = policyShadeGuard,
-              dnsFilterEnabled = policyDnsFilter,
-              dailyScreenLimitMinutes = policyDailyScreenLimit
+          }
+          val effectiveBlocked = mergeDecision.effectiveBlockedPackages
+          val allKnownPkgs = HashSet<String>().apply {
+            addAll(effectiveBlocked)
+            addAll(localBlockedBefore)
+            addAll(blockedSet)
+            addAll(limitsMap.keys)
+            appsCache[cid]?.forEach { add(it.packageName.trim().lowercase()) }
+          }
+          // Аудит реальных переходов блокировок (только если что-то действительно изменилось!)
+          for (addedPkg in (effectiveBlocked - localBlockedBefore)) {
+            val appLabel = com.example.util.DeviceUsageTracker.getFriendlyAppLabel(ctx, addedPkg)
+            com.example.util.DeviceControlDebugger.logAppBlockAudit(
+              packageName = addedPkg,
+              appLabel = appLabel,
+              oldBlocked = false,
+              newBlocked = true,
+              actor = "Родитель ($senderModel)",
+              channel = if (isExplicitUserChange) "PARENT_POLICY_SYNC (ручное)" else "PARENT_POLICY_SYNC (авто-синк)",
+              source = "CHILD"
             )
-            // Pro 30: Синхронизируем чёрный список и лимиты из PARENT_POLICY_SYNC напрямую в Room DB ребёнка,
-            // чтобы последующий Flow/REFRESH_APPS не увидел старый isBlocked=false в Room и не снял блокировку!
+          }
+          for (removedPkg in (localBlockedBefore - effectiveBlocked)) {
+            val appLabel = com.example.util.DeviceUsageTracker.getFriendlyAppLabel(ctx, removedPkg)
+            com.example.util.DeviceControlDebugger.logAppBlockAudit(
+              packageName = removedPkg,
+              appLabel = appLabel,
+              oldBlocked = true,
+              newBlocked = false,
+              actor = "Родитель ($senderModel)",
+              channel = "PARENT_POLICY_SYNC (явная разблокировка)",
+              source = "CHILD",
+              details = "explicit=$isExplicitUserChange"
+            )
+          }
+
+          for (pkgKey in allKnownPkgs) {
+            val isBlk = effectiveBlocked.contains(pkgKey)
+            val lim = limitsMap[pkgKey] ?: 0
+            authoritativeAppRules["${cid}_$pkgKey"] = Triple(isBlk, lim, maxOf(policyTs, localPolicyTs))
+            authoritativeAppRules["${rawCid}_$pkgKey"] = Triple(isBlk, lim, maxOf(policyTs, localPolicyTs))
+          }
+          val localLockTs = com.example.util.BootPrefs.getDeviceLockUpdatedAtMs(ctx)
+          val localLockedNow = com.example.util.BootPrefs.isDeviceLocked(ctx)
+          val shouldApplyPolicyLock = policyLocked != null && shouldApplyIncomingLockState(
+            incomingLocked = policyLocked,
+            incomingTs = policyLockTs,
+            localLocked = localLockedNow,
+            localLockTs = localLockTs,
+            nowMs = now
+          )
+          com.example.util.BootPrefs.applyAuthoritativeParentPolicy(
+            context = ctx,
+            blockedPackages = effectiveBlocked,
+            limitsMap = limitsMap,
+            policyTimestampMs = maxOf(policyTs, localPolicyTs),
+            isDeviceLocked = if (shouldApplyPolicyLock) policyLocked else null,
+            lockReason = policyLockReason,
+            protectSettings = policyProtectSettings,
+            allowLocalPinUnlock = policyAllowLocalPin,
+            masterPin = policyMasterPin,
+            a11yTamperShield = policyA11yShield,
+            dohBlockEnabled = policyDohBlock,
+            shadeGuardEnabled = policyShadeGuard,
+            dnsFilterEnabled = policyDnsFilter,
+            dailyScreenLimitMinutes = policyDailyScreenLimit
+          )
+          // Pro 30/32: Синхронизируем итоговый чёрный список и лимиты напрямую в Room DB ребёнка,
+          // чтобы последующий Flow/REFRESH_APPS не увидел старый isBlocked в Room!
+          try {
+            val dao = com.example.data.local.KidsGuardDatabase.getDatabase(ctx).kidsGuardDao()
+            if (policyDailyScreenLimit != null) {
+              dao.setChildDailyLimit(cid, policyDailyScreenLimit)
+            }
+            val roomApps = dao.getAllAppsOnce()
+            val roomPkgs = roomApps.map { it.packageName.trim().lowercase() }.toSet()
+            for (pkgKey in (allKnownPkgs + roomPkgs)) {
+              if (pkgKey.isBlank() || pkgKey.contains("kidsguard")) continue
+              val shouldBeBlocked = effectiveBlocked.contains(pkgKey)
+              val existingRow = roomApps.firstOrNull { it.packageName.trim().equals(pkgKey, ignoreCase = true) }
+              if (existingRow != null && existingRow.isBlocked != shouldBeBlocked) {
+                dao.setAppBlockedByPackageGlobal(pkgKey, shouldBeBlocked)
+              }
+              val targetLim = limitsMap[pkgKey]
+              if (existingRow != null && targetLim != null && existingRow.dailyLimitMinutes != targetLim) {
+                dao.setAppLimitByPackageGlobal(pkgKey, targetLim)
+              }
+            }
+          } catch (_: Exception) {}
+          if (policyA11yShield == false) {
+            com.example.service.LockOverlayService.hideA11yTamperShield(ctx)
+          }
+          if (policyDohBlock != null) {
+            com.example.service.KidsGuardDnsFilterVpnService.dohBlockEnabledCache = policyDohBlock
+          }
+          if (policyDnsFilter != null) {
+            com.example.service.KidsGuardDnsFilterVpnService.applyEnabledState(ctx, policyDnsFilter)
+          }
+          val a11y = com.example.service.KidsGuardAccessibilityService.instance
+          for (pkgKey in allKnownPkgs) {
+            a11y?.setPackageBlockedImmediate(pkgKey, effectiveBlocked.contains(pkgKey))
+          }
+          if (policyMasterPin != null) {
             try {
               val dao = com.example.data.local.KidsGuardDatabase.getDatabase(ctx).kidsGuardDao()
-              if (policyDailyScreenLimit != null) {
-                dao.setChildDailyLimit(cid, policyDailyScreenLimit)
-              }
-              val roomApps = dao.getAllAppsOnce()
-              val roomPkgs = roomApps.map { it.packageName.trim().lowercase() }.toSet()
-              for (pkgKey in (allKnownPkgs + roomPkgs)) {
-                if (pkgKey.isBlank() || pkgKey.contains("kidsguard")) continue
-                val shouldBeBlocked = blockedSet.contains(pkgKey)
-                val existingRow = roomApps.firstOrNull { it.packageName.trim().equals(pkgKey, ignoreCase = true) }
-                if (existingRow != null && existingRow.isBlocked != shouldBeBlocked) {
-                  dao.setAppBlockedByPackageGlobal(pkgKey, shouldBeBlocked)
-                }
-                val targetLim = limitsMap[pkgKey]
-                if (existingRow != null && targetLim != null && existingRow.dailyLimitMinutes != targetLim) {
-                  dao.setAppLimitByPackageGlobal(pkgKey, targetLim)
-                }
+              val existingCfg = dao.getFamilyConfigOnce()
+              val authoritativePin = com.example.util.BootPrefs.resolveAuthoritativePin(
+                roomMasterPin = policyMasterPin,
+                roomUninstallPin = existingCfg?.childUninstallPin,
+                bootPrefsPin = com.example.util.BootPrefs.getMasterPin(ctx)
+              )
+              com.example.util.BootPrefs.saveMasterPin(ctx, authoritativePin, explicitUserChange = false)
+              dao.updateMasterPin(authoritativePin)
+              dao.updateChildUninstallPin(authoritativePin)
+              if (authoritativePin != com.example.util.BootPrefs.DEFAULT_PIN) {
+                com.example.util.BootPrefs.resetPinFailures(ctx)
               }
             } catch (_: Exception) {}
-            if (policyA11yShield == false) {
-              com.example.service.LockOverlayService.hideA11yTamperShield(ctx)
+          }
+          if (shouldApplyPolicyLock && policyLocked != null) {
+            setLocalAuthoritativeLock(cid, policyLocked, policyLockTs)
+            try {
+              val dao = com.example.data.local.KidsGuardDatabase.getDatabase(ctx).kidsGuardDao()
+              dao.setChildDeviceLocked(cid, policyLocked)
+            } catch (_: Exception) {}
+            if (policyLocked) {
+              com.example.util.DeviceTotalLockManager.enforceTotalLock(
+                ctx,
+                policyLockReason ?: com.example.util.BootPrefs.getDeviceLockReason(ctx)
+              )
+            } else {
+              com.example.util.DeviceTotalLockManager.releaseTotalLock(ctx)
             }
-            if (policyDohBlock != null) {
-              com.example.service.KidsGuardDnsFilterVpnService.dohBlockEnabledCache = policyDohBlock
-            }
-            if (policyDnsFilter != null) {
-              com.example.service.KidsGuardDnsFilterVpnService.applyEnabledState(ctx, policyDnsFilter)
-            }
-            val a11y = com.example.service.KidsGuardAccessibilityService.instance
+          }
+        } else if (ctx != null) {
+          // На телефоне РОДИТЕЛЯ принимаем синхронизацию правил от второго родителя ТОЛЬКО при явном изменении!
+          if (isExplicitUserChange) {
+            val allKnownPkgs = HashSet<String>()
+            allKnownPkgs.addAll(blockedSet)
+            allKnownPkgs.addAll(limitsMap.keys)
+            appsCache[cid]?.forEach { allKnownPkgs.add(it.packageName.trim().lowercase()) }
             for (pkgKey in allKnownPkgs) {
-              a11y?.setPackageBlockedImmediate(pkgKey, blockedSet.contains(pkgKey))
+              val isBlk = blockedSet.contains(pkgKey)
+              val lim = limitsMap[pkgKey] ?: 0
+              authoritativeAppRules["${cid}_$pkgKey"] = Triple(isBlk, lim, policyTs)
+              authoritativeAppRules["${rawCid}_$pkgKey"] = Triple(isBlk, lim, policyTs)
             }
-            if (policyMasterPin != null) {
-              try {
-                val dao = com.example.data.local.KidsGuardDatabase.getDatabase(ctx).kidsGuardDao()
-                val existingCfg = dao.getFamilyConfigOnce()
-                val authoritativePin = com.example.util.BootPrefs.resolveAuthoritativePin(
-                  roomMasterPin = policyMasterPin,
-                  roomUninstallPin = existingCfg?.childUninstallPin,
-                  bootPrefsPin = com.example.util.BootPrefs.getMasterPin(ctx)
-                )
-                com.example.util.BootPrefs.saveMasterPin(ctx, authoritativePin, explicitUserChange = false)
-                dao.updateMasterPin(authoritativePin)
-                dao.updateChildUninstallPin(authoritativePin)
-                if (authoritativePin != com.example.util.BootPrefs.DEFAULT_PIN) {
-                  com.example.util.BootPrefs.resetPinFailures(ctx)
-                }
-              } catch (_: Exception) {}
-            }
-            if (shouldApplyPolicyLock && policyLocked != null) {
-              setLocalAuthoritativeLock(cid, policyLocked, policyLockTs)
-              try {
-                val dao = com.example.data.local.KidsGuardDatabase.getDatabase(ctx).kidsGuardDao()
-                dao.setChildDeviceLocked(cid, policyLocked)
-              } catch (_: Exception) {}
-              if (policyLocked) {
-                com.example.util.DeviceTotalLockManager.enforceTotalLock(
-                  ctx,
-                  policyLockReason ?: com.example.util.BootPrefs.getDeviceLockReason(ctx)
-                )
-              } else {
-                com.example.util.DeviceTotalLockManager.releaseTotalLock(ctx)
+            for (targetCid in linkedSetOf(cid, rawCid)) {
+              val current = appsCache[targetCid]?.toMutableList() ?: continue
+              for (i in current.indices) {
+                val pkgKey = current[i].packageName.trim().lowercase()
+                val isBlk = blockedSet.contains(pkgKey)
+                val lim = limitsMap[pkgKey] ?: current[i].dailyLimitMinutes
+                current[i] = current[i].copy(isBlocked = isBlk, dailyLimitMinutes = lim)
               }
+              appsCache[targetCid] = current
             }
-          } else if (policyLocked != null && policyLockTs > 0L) {
+          }
+          if (policyLocked != null && policyLockTs > 0L) {
             // Второй телефон РОДИТЕЛЯ тоже синхронизирует статус блокировки экрана из PARENT_POLICY_SYNC!
             val existingParentAuth = authoritativeLockState[cid]
             val currentParentLocked = existingParentAuth?.first ?: (childrenCache[cid]?.isDeviceLocked == true)
@@ -3678,6 +3754,7 @@ object RealtimeCloudRelay {
     val cachedProfile = getCachedChild(targetId)
     val patchAuthCode = cachedProfile?.pairingCode?.takeIf { it.isNotBlank() }
       ?: resolveAuthoritativePairingCode(targetId)
+    val senderModel = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".trim()
     val json = JSONObject().apply {
       put("type", "APP_PATCH")
       put("childId", targetId)
@@ -3687,6 +3764,7 @@ object RealtimeCloudRelay {
       put("packageName", packageName)
       if (isBlocked != null) put("isBlocked", isBlocked)
       if (limitMinutes != null) put("dailyLimitMinutes", limitMinutes)
+      if (senderModel.isNotBlank()) put("senderModel", senderModel)
       put("timestamp", now)
     }
     DirectP2pSocketEngine.publishTcpSocketPacket(
@@ -3696,41 +3774,94 @@ object RealtimeCloudRelay {
     )
     DirectP2pSocketEngine.pushDirectLanPacket(json)
     DirectP2pSocketEngine.broadcastUdpJson(json)
-    // Публикуем полный авторитетный чёрный список и лимиты родителя (retain=true),
-    // чтобы второй родитель (Мать/Отец) и телефон ребёнка после обновления APK всегда имели 100% актуальный чёрный список!
-    publishAuthoritativeParentPolicy(targetId)
+    // Публикуем полный авторитетный чёрный список и лимиты родителя (явное действие родителя!),
+    // чтобы второй родитель (Мать/Отец) и телефон ребёнка всегда имели 100% актуальный чёрный список!
+    publishAuthoritativeParentPolicy(targetId, isExplicitUserChange = true)
+  }
+
+  internal data class PolicyAppsMergeDecision(
+    val effectiveBlockedPackages: Set<String>,
+    val protectedFromUnblock: Set<String>,
+    val reason: String
+  )
+
+  /**
+   * Pro 32: Защита чёрного списка ребёнка от самопроизвольного снятия блокировок устаревшими или фоновыми
+   * пакетами `PARENT_POLICY_SYNC` (например, со 2-го телефона родителя или после переподключения брокера):
+   * 1) Если `policyTs < localPolicyUpdatedAtMs` → устаревший пакет не может снять ни одну текущую блокировку!
+   * 2) Если `isExplicitUserChange == false` (автоматический фоновый ре-синк при CHILD_PONG) →
+   *    объединяем списки ТОЛЬКО аддитивно (`current + incoming`), никогда не снимая существующие блокировки!
+   * 3) Снять блокировку может ТОЛЬКО явное действие родителя (`isExplicitUserChange == true` с актуальным `policyTs`).
+   */
+  internal fun evaluateIncomingParentPolicyApps(
+    currentBlockedPackages: Set<String>,
+    incomingBlockedPackages: Set<String>,
+    policyTs: Long,
+    localPolicyUpdatedAtMs: Long,
+    isExplicitUserChange: Boolean
+  ): PolicyAppsMergeDecision {
+    val cleanCurrent = currentBlockedPackages.map { it.trim().lowercase() }.filter { it.isNotBlank() }.toSet()
+    val cleanIncoming = incomingBlockedPackages.map { it.trim().lowercase() }.filter { it.isNotBlank() }.toSet()
+    val wouldUnblock = cleanCurrent - cleanIncoming
+
+    if (policyTs > 0L && localPolicyUpdatedAtMs > 0L && policyTs < localPolicyUpdatedAtMs) {
+      val diffSec = ((localPolicyUpdatedAtMs - policyTs) / 1000L).coerceAtLeast(1L)
+      return PolicyAppsMergeDecision(
+        effectiveBlockedPackages = cleanCurrent + cleanIncoming,
+        protectedFromUnblock = wouldUnblock,
+        reason = "Устаревший пакет PARENT_POLICY_SYNC (старше локальной политики на ${diffSec}с)"
+      )
+    }
+
+    if (!isExplicitUserChange) {
+      return PolicyAppsMergeDecision(
+        effectiveBlockedPackages = cleanCurrent + cleanIncoming,
+        protectedFromUnblock = wouldUnblock,
+        reason = "Фоновый авто-синк PARENT_POLICY_SYNC (explicit=false) не имеет права снимать действующие блокировки"
+      )
+    }
+
+    return PolicyAppsMergeDecision(
+      effectiveBlockedPackages = cleanIncoming,
+      protectedFromUnblock = emptySet(),
+      reason = "Явная синхронизация политики родителя"
+    )
   }
 
   /**
-   * Публикует авторитетную политику блокировок и лимитов программ от родителя (retain = true),
+   * Публикует авторитетную политику блокировок и лимитов программ от родителя,
    * чтобы чёрный список программ НИКОГДА не сбрасывался после обновления APK на телефоне ребёнка
    * и мгновенно синхронизировался между обоими родителями (Мать ⇄ Отец ⇄ Ребёнок).
    */
-  suspend fun publishAuthoritativeParentPolicy(childId: Long) {
+  suspend fun publishAuthoritativeParentPolicy(childId: Long, isExplicitUserChange: Boolean = false) {
     val rawId = if (childId > 0L) childId else 1L
     val targetId = resolveCanonicalChildId(rawId)
     val ctx = DirectP2pSocketEngine.appContext
     val blockedSet = HashSet<String>()
     val limitsMap = HashMap<String, Int>()
 
-    // Собираем из Room DB + appsCache + authoritativeAppRules
+    // Собираем из Room DB родителя + persisted BootPrefs overrides + authoritativeAppRules
     try {
       if (ctx != null) {
         val dao = com.example.data.local.KidsGuardDatabase.getDatabase(ctx).kidsGuardDao()
         for (app in dao.getAppsForChildOnce(targetId)) {
           val k = app.packageName.trim().lowercase()
           if (k.isBlank()) continue
-          if (app.isBlocked) blockedSet.add(k)
+          val persistedOv = com.example.util.BootPrefs.getParentAppBlockOverride(ctx, targetId, k)
+          val effectiveBlk = persistedOv ?: app.isBlocked
+          if (effectiveBlk) blockedSet.add(k)
           if (app.dailyLimitMinutes > 0) limitsMap[k] = app.dailyLimitMinutes
         }
       }
     } catch (_: Exception) {}
 
+    // Pro 32: КРИТИЧЕСКОЕ ИСПРАВЛЕНИЕ! Устаревший `appsCache` (из retained APPS_LIST на MQTT-брокере)
+    // больше НИКОГДА не делает `blockedSet.remove(k)` поверх Room DB родителя — может только добавлять блокировки!
     appsCache[targetId]?.forEach { app ->
       val k = app.packageName.trim().lowercase()
       if (k.isNotBlank()) {
-        if (app.isBlocked) blockedSet.add(k) else blockedSet.remove(k)
-        if (app.dailyLimitMinutes > 0) limitsMap[k] = app.dailyLimitMinutes
+        if (app.isBlocked) blockedSet.add(k)
+        if (app.dailyLimitMinutes > 0 && !limitsMap.containsKey(k)) limitsMap[k] = app.dailyLimitMinutes
       }
     }
 
@@ -3758,9 +3889,14 @@ object RealtimeCloudRelay {
     val now = System.currentTimeMillis()
     val authLock = getAuthoritativeLock(targetId)
     val includeLockInPolicy = shouldIncludeLockStateInParentPolicySync(authLock)
+    val senderModel = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".trim()
     val policyJson = JSONObject().apply {
       put("type", "PARENT_POLICY_SYNC")
       put("childId", targetId)
+      put("isExplicitUserChange", isExplicitUserChange)
+      if (senderModel.isNotBlank()) {
+        put("senderModel", senderModel)
+      }
       val authCode = cachedProfile?.pairingCode?.takeIf { it.isNotBlank() }
         ?: resolveAuthoritativePairingCode(targetId)
       if (authCode.isNotBlank()) {

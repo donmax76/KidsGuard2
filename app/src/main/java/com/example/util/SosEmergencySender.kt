@@ -344,10 +344,11 @@ object SosEmergencySender {
                 minIntervalMs = 5_000L
               )
             }
+            val friendlyApp = DeviceUsageTracker.getFriendlyAppLabel(appContext, targetPkg)
             DeviceControlDebugger.logEventImmediate(
               "РАЗБЛОКИРОВКА_ПО_PIN",
-              "Приложение «$targetPkg» временно открыто по PIN на 15 мин$netSuffix (правило сохранено)",
-              "SUCCESS",
+              "На телефоне ребёнка ВВЕДЁН ВЕРНЫЙ PIN! Программа «$friendlyApp» ($targetPkg) открыта на 15 мин$netSuffix (правило блокировки сохранено)",
+              "WARNING",
               "CHILD"
             )
             CoroutineScope(Dispatchers.Main).launch {
@@ -385,8 +386,8 @@ object SosEmergencySender {
               }
               DeviceControlDebugger.logEventImmediate(
                 "РАЗБЛОКИРОВКА_ПО_PIN",
-                "Доступ к защищённым Настройкам открыт по PIN на 5 мин$netSuffix",
-                "SUCCESS",
+                "На телефоне ребёнка введён ВЕРНЫЙ PIN для доступа к Настройкам Android (5 мин)$netSuffix",
+                "WARNING",
                 "CHILD"
               )
               CoroutineScope(Dispatchers.Main).launch {
@@ -414,8 +415,8 @@ object SosEmergencySender {
               }
               DeviceControlDebugger.logEventImmediate(
                 "РАЗБЛОКИРОВКА_ПО_PIN",
-                "Полная блокировка экрана снята локально по PIN$netSuffix",
-                "SUCCESS",
+                "На телефоне ребёнка введён ВЕРНЫЙ PIN — снята полная блокировка экрана$netSuffix",
+                "WARNING",
                 "CHILD"
               )
               CoroutineScope(Dispatchers.Main).launch {
@@ -427,6 +428,16 @@ object SosEmergencySender {
           }
         } else {
           val (remainingAttempts, newLockoutMs) = BootPrefs.recordFailedPinAttempt(appContext)
+          val failTarget = blockedPackageName?.trim()?.takeIf { it.isNotBlank() }?.let { pkg ->
+            if (pkg == "__settings_guard__") "Настройки Android"
+            else "«${DeviceUsageTracker.getFriendlyAppLabel(appContext, pkg)}» ($pkg)"
+          } ?: if (isTotalDeviceLock) "Полная блокировка экрана" else "Экран блокировки"
+          DeviceControlDebugger.logEventImmediate(
+            "PIN_НЕВЕРНЫЙ_ВВОД",
+            "На телефоне ребёнка введён НЕВЕРНЫЙ PIN на экране $failTarget (осталось попыток: $remainingAttempts${if (newLockoutMs > 0L) ", пауза 5 мин" else ""})",
+            "INTERCEPTED",
+            "CHILD"
+          )
           val errMsg = if (newLockoutMs > 0L) {
             runCatching {
               sendTamperAlert(

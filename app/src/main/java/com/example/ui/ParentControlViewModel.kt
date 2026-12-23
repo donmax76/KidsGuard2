@@ -708,6 +708,12 @@ class ParentControlViewModel(application: Application) : AndroidViewModel(applic
       _isPinDialogVisible.value = false
       if (_isPermanentChildPhone.value) {
         _isTemporaryParentSessionOnChildPhone.value = true
+        com.example.util.DeviceControlDebugger.logEventImmediate(
+          action = "РЕЖИМ_РОДИТЕЛЯ_PIN",
+          details = "На телефоне ребёнка введён ВЕРНЫЙ PIN — открыт временный режим родителя в KidsGuard!",
+          status = "WARNING",
+          source = "CHILD"
+        )
       }
       com.example.util.DeviceSecurityPermissionHelper.setUninstallBlocked(getApplication(), false)
       setDeviceRole(AppRole.PARENT)
@@ -717,6 +723,14 @@ class ParentControlViewModel(application: Application) : AndroidViewModel(applic
       )
       true
     } else {
+      if (_isPermanentChildPhone.value) {
+        com.example.util.DeviceControlDebugger.logEventImmediate(
+          action = "PIN_НЕВЕРНЫЙ_ВВОД",
+          details = "На телефоне ребёнка введён НЕВЕРНЫЙ PIN при попытке входа в режим родителя KidsGuard",
+          status = "INTERCEPTED",
+          source = "CHILD"
+        )
+      }
       false
     }
   }

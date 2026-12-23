@@ -195,6 +195,93 @@ object DeviceControlDebugger {
     forceLogInternal(action, details, status, source, appVersion, forceFlushDisk = true)
   }
 
+  private val lastAppBlockAuditByKey = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+  /**
+   * Pro 32: Точный аудит ЛЮБОГО изменения статуса блокировки приложения (кто, откуда, по какому каналу и почему).
+   * Дедуплицирует одинаковый переход (pkg, newBlocked) в пределах 3.5с (чтобы 3 параллельных слушателя
+   * не писали 3 копии одной команды), но ВСЕГДА фиксирует реальный переход на диск немедленно!
+   */
+  fun logAppBlockAudit(
+    packageName: String,
+    appLabel: String,
+    oldBlocked: Boolean?,
+    newBlocked: Boolean,
+    actor: String,
+    channel: String,
+    source: String = "CHILD",
+    details: String = ""
+  ) {
+    if (!_isLoggingEnabled.value) return
+    val cleanPkg = packageName.trim().lowercase()
+    if (cleanPkg.isBlank()) return
+    if (oldBlocked != null && oldBlocked == newBlocked) return
+    val now = System.currentTimeMillis()
+    val dedupKey = "$source|$cleanPkg|$newBlocked"
+    val prevMs = lastAppBlockAuditByKey[dedupKey] ?: 0L
+    if (now - prevMs in 0L..3_500L) return
+    lastAppBlockAuditByKey[dedupKey] = now
+
+    val friendly = appLabel.trim().ifBlank { cleanPkg }
+    val action = if (newBlocked) "ПРАВИЛО_БЛОК" else "ПРАВИЛО_СНЯТО"
+    val transition = if (newBlocked) "ОТКРЫТО → ЗАБЛОК" else "ЗАБЛОК → ОТКРЫТО"
+    val status = if (newBlocked) "SUCCESS" else "WARNING"
+    val extra = if (details.isNotBlank()) " | $details" else ""
+    forceLogInternal(
+      action = action,
+      details = "«$friendly» ($cleanPkg): $transition | Кто=$actor | Канал=$channel$extra",
+      status = status,
+      source = source,
+      forceFlushDisk = true
+    )
+  }
+
+  fun logAppBlockAutoResetPrevented(
+    packageName: String,
+    appLabel: String,
+    channel: String,
+    reason: String,
+    source: String = "CHILD"
+  ) {
+    if (!_isLoggingEnabled.value) return
+    val cleanPkg = packageName.trim().lowercase()
+    val friendly = appLabel.trim().ifBlank { cleanPkg }
+    val now = System.currentTimeMillis()
+    val dedupKey = "PROTECT|$source|$cleanPkg|$channel"
+    val prevMs = lastAppBlockAuditByKey[dedupKey] ?: 0L
+    if (now - prevMs in 0L..15_000L) return
+    lastAppBlockAuditByKey[dedupKey] = now
+    forceLogInternal(
+      action = "ПРАВИЛО_ЗАЩИТА",
+      details = "Отклонён авто-сброс блокировки «$friendly» ($cleanPkg) | Канал=$channel | Причина=$reason",
+      status = "INTERCEPTED",
+      source = source,
+      forceFlushDisk = true
+    )
+  }
+
+  fun logTemporaryPinAppAccess(
+    packageName: String,
+    appLabel: String,
+    remainingMinutes: Long
+  ) {
+    if (!_isLoggingEnabled.value) return
+    val cleanPkg = packageName.trim().lowercase()
+    val now = System.currentTimeMillis()
+    val dedupKey = "PIN_ACCESS|$cleanPkg"
+    val prevMs = lastAppBlockAuditByKey[dedupKey] ?: 0L
+    if (now - prevMs in 0L..120_000L) return
+    lastAppBlockAuditByKey[dedupKey] = now
+    val friendly = appLabel.trim().ifBlank { cleanPkg }
+    forceLogInternal(
+      action = "ДОСТУП_ПО_PIN",
+      details = "Заблокированная программа «$friendly» ($cleanPkg) открыта по временному PIN-пропуску на телефоне ребёнка (осталось ~${remainingMinutes.coerceAtLeast(1L)} мин)",
+      status = "WARNING",
+      source = "CHILD",
+      forceFlushDisk = true
+    )
+  }
+
   internal fun formatA11ySnapshotLabel(
     a11yLive: Boolean,
     a11ySettingInSecure: Boolean,

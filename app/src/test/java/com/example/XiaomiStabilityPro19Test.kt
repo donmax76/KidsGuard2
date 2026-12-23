@@ -1737,4 +1737,44 @@ class XiaomiStabilityPro19Test {
       )
     )
   }
+
+  @Test
+  fun pro32ParentPolicyAntiRollbackAndAdditiveSyncGuardWork() {
+    val tiktok = "com.zhiliaoapp.musically"
+    val insta = "com.instagram.android"
+    val youtube = "com.google.android.youtube"
+
+    // 1. Background auto-sync (isExplicitUserChange = false) NEVER removes existing blocks (additive only)
+    val bgDecision = com.example.data.cloud.RealtimeCloudRelay.evaluateIncomingParentPolicyApps(
+      currentBlockedPackages = setOf(tiktok, insta),
+      incomingBlockedPackages = setOf(youtube),
+      policyTs = 2_000_000L,
+      localPolicyUpdatedAtMs = 1_000_000L,
+      isExplicitUserChange = false
+    )
+    assertEquals(setOf(tiktok, insta, youtube), bgDecision.effectiveBlockedPackages)
+    assertEquals(setOf(tiktok, insta), bgDecision.protectedFromUnblock)
+
+    // 2. Older/stale PARENT_POLICY_SYNC (policyTs < localPolicyUpdatedAtMs) NEVER removes blocks even if explicit=true
+    val staleDecision = com.example.data.cloud.RealtimeCloudRelay.evaluateIncomingParentPolicyApps(
+      currentBlockedPackages = setOf(tiktok, insta),
+      incomingBlockedPackages = emptySet(),
+      policyTs = 1_000_000L,
+      localPolicyUpdatedAtMs = 2_000_000L,
+      isExplicitUserChange = true
+    )
+    assertEquals(setOf(tiktok, insta), staleDecision.effectiveBlockedPackages)
+    assertEquals(setOf(tiktok, insta), staleDecision.protectedFromUnblock)
+
+    // 3. Explicit newer parent change (isExplicitUserChange = true, policyTs >= local) DOES allow genuine unblock
+    val explicitDecision = com.example.data.cloud.RealtimeCloudRelay.evaluateIncomingParentPolicyApps(
+      currentBlockedPackages = setOf(tiktok, insta),
+      incomingBlockedPackages = setOf(insta),
+      policyTs = 3_000_000L,
+      localPolicyUpdatedAtMs = 2_000_000L,
+      isExplicitUserChange = true
+    )
+    assertEquals(setOf(insta), explicitDecision.effectiveBlockedPackages)
+    assertTrue(explicitDecision.protectedFromUnblock.isEmpty())
+  }
 }

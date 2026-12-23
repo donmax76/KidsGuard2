@@ -819,6 +819,17 @@ class ParentalControlRepository(private val context: Context) {
                     "BLOCK_APP" -> {
                       val pkg = payload.trim()
                       if (pkg.isNotBlank()) {
+                        val prevBlocked = com.example.util.BootPrefs.isPackageBlocked(context, pkg)
+                        val appLabel = com.example.util.DeviceUsageTracker.getFriendlyAppLabel(context, pkg)
+                        com.example.util.DeviceControlDebugger.logAppBlockAudit(
+                          packageName = pkg,
+                          appLabel = appLabel,
+                          oldBlocked = prevBlocked,
+                          newBlocked = true,
+                          actor = "Родитель (команда BLOCK_APP)",
+                          channel = "Repository (Firebase/P2P)",
+                          source = "CHILD"
+                        )
                         com.example.util.BootPrefs.saveBlockedPackage(context, pkg, true, explicit = true)
                         com.example.service.KidsGuardAccessibilityService.instance?.setPackageBlockedImmediate(pkg, true)
                         dao.setAppBlockedByPackageGlobal(pkg, true)
@@ -832,6 +843,17 @@ class ParentalControlRepository(private val context: Context) {
                     "UNBLOCK_APP" -> {
                       val pkg = payload.trim()
                       if (pkg.isNotBlank()) {
+                        val prevBlocked = com.example.util.BootPrefs.isPackageBlocked(context, pkg)
+                        val appLabel = com.example.util.DeviceUsageTracker.getFriendlyAppLabel(context, pkg)
+                        com.example.util.DeviceControlDebugger.logAppBlockAudit(
+                          packageName = pkg,
+                          appLabel = appLabel,
+                          oldBlocked = prevBlocked,
+                          newBlocked = false,
+                          actor = "Родитель (команда UNBLOCK_APP)",
+                          channel = "Repository (Firebase/P2P)",
+                          source = "CHILD"
+                        )
                         com.example.util.BootPrefs.saveBlockedPackage(context, pkg, false, explicit = true)
                         com.example.service.KidsGuardAccessibilityService.instance?.setPackageBlockedImmediate(pkg, false)
                         dao.setAppBlockedByPackageGlobal(pkg, false)
@@ -1914,6 +1936,13 @@ class ParentalControlRepository(private val context: Context) {
     dao.setAppBlocked(appId, isBlocked)
     val app = dao.getAppByIdOnce(appId)
     if (app != null) {
+      val parentModel = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".trim()
+      com.example.util.DeviceControlDebugger.logEventImmediate(
+        action = "ПРАВИЛО_РОДИТЕЛЬ",
+        details = "Родитель ($parentModel) ${if (isBlocked) "ЗАБЛОКИРОВАЛ" else "РАЗБЛОКИРОВАЛ"} «${app.appName}» (${app.packageName}) для #${app.childId}",
+        status = if (isBlocked) "SUCCESS" else "WARNING",
+        source = "PARENT"
+      )
       com.example.util.BootPrefs.saveParentAppBlockOverride(context, app.childId, app.packageName, isBlocked)
       cloudSync.updateAppBlocked(app.childId, app.packageName, isBlocked)
     }

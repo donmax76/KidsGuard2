@@ -1646,6 +1646,17 @@ class KidsGuardBackgroundService : Service() {
                         val isBlocked = cmd == "BLOCK_APP"
                         val pkg = payload.trim()
                         if (pkg.isNotBlank()) {
+                          val prevBlocked = com.example.util.BootPrefs.isPackageBlocked(applicationContext, pkg)
+                          val appLabel = DeviceUsageTracker.getFriendlyAppLabel(applicationContext, pkg)
+                          com.example.util.DeviceControlDebugger.logAppBlockAudit(
+                            packageName = pkg,
+                            appLabel = appLabel,
+                            oldBlocked = prevBlocked,
+                            newBlocked = isBlocked,
+                            actor = "Родитель (команда $cmd)",
+                            channel = "BackgroundService (Firebase/P2P)",
+                            source = "CHILD"
+                          )
                           com.example.util.BootPrefs.saveBlockedPackage(applicationContext, pkg, isBlocked, explicit = true)
                           com.example.util.PrivilegedRightsController.applyOsPackageSuspension(applicationContext, pkg, isBlocked)
                           com.example.receiver.AppBlockGuardReceiver.sendEnforceBroadcast(applicationContext, pkg, isBlocked)
