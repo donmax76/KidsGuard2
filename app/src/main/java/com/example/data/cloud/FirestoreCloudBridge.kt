@@ -96,7 +96,8 @@ object FirestoreCloudBridge {
     Log.w(TAG, "FirestoreCloudBridge coroutine exception: ${e.message}")
   }
   @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-  private val bridgeScope = CoroutineScope(Dispatchers.IO.limitedParallelism(4) + SupervisorJob() + bridgeExceptionHandler)
+  private val bridgeIoDispatcher = Dispatchers.IO.limitedParallelism(4)
+  private val bridgeScope = CoroutineScope(bridgeIoDispatcher + SupervisorJob() + bridgeExceptionHandler)
   private val pulseInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
 
   @Volatile

@@ -168,8 +168,10 @@ object DirectP2pSocketEngine {
   }
   // Pro 28 (Bug #3): Ограничиваем параллелизм рабочих задач (вместо голого Dispatchers.IO на 64 потока),
   // чтобы на Xiaomi ребёнка количество JVM-потоков оставалось в безопасных 25–40 и не вызывало onLowMemory!
+  @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+  private val ioDispatcher = Dispatchers.IO.limitedParallelism(8)
   private val scope = CoroutineScope(
-    Dispatchers.IO.limitedParallelism(8) + SupervisorJob() + engineExceptionHandler
+    ioDispatcher + SupervisorJob() + engineExceptionHandler
   )
 
   private val _status = MutableStateFlow(P2pConnectionStatus(localDeviceIp = getLocalIpv4Address()))
