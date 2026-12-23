@@ -55,6 +55,8 @@ private const val TAG = "FirestoreCloudBridge"
 object FirestoreCloudBridge {
   private const val COLLECTION_DEVICES = "kg_devices"
   private const val SUBCOL_COMMANDS = "commands"
+  // Должно строго соответствовать firestore.rules: `request.query.limit <= 30` для `/commands`!
+  internal const val MAX_PENDING_COMMANDS_QUERY_LIMIT = 30
   private const val SUBCOL_DIAGNOSTICS = "diagnostics"
   private const val SUBCOL_LOCATIONS = "locations"
 
@@ -949,7 +951,7 @@ object FirestoreCloudBridge {
         val encDb = java.net.URLEncoder.encode(cfg.databaseId, "UTF-8")
         val encCode = java.net.URLEncoder.encode(normCode, "UTF-8")
         val encKey = java.net.URLEncoder.encode(cfg.apiKey, "UTF-8")
-        val urlStr = "https://firestore.googleapis.com/v1/projects/${cfg.projectId}/databases/$encDb/documents/$COLLECTION_DEVICES/$encCode/$SUBCOL_COMMANDS?pageSize=50&orderBy=createdClientMs%20desc&key=$encKey"
+        val urlStr = "https://firestore.googleapis.com/v1/projects/${cfg.projectId}/databases/$encDb/documents/$COLLECTION_DEVICES/$encCode/$SUBCOL_COMMANDS?pageSize=$MAX_PENDING_COMMANDS_QUERY_LIMIT&orderBy=createdClientMs%20desc&key=$encKey"
         conn = (java.net.URL(urlStr).openConnection() as java.net.HttpURLConnection).apply {
           requestMethod = "GET"
           connectTimeout = timeoutMs.coerceIn(2_000, 6_000)
@@ -1458,7 +1460,7 @@ object FirestoreCloudBridge {
       .document(normCode)
       .collection(SUBCOL_COMMANDS)
       .whereEqualTo("status", "PENDING")
-      .limit(50)
+      .limit(MAX_PENDING_COMMANDS_QUERY_LIMIT.toLong())
 
     childCmdListener = query.addSnapshotListener { snap, err ->
       if (err != null) {
@@ -1537,7 +1539,7 @@ object FirestoreCloudBridge {
           .document(normCode)
           .collection(SUBCOL_COMMANDS)
           .whereEqualTo("status", "PENDING")
-          .limit(50)
+          .limit(MAX_PENDING_COMMANDS_QUERY_LIMIT.toLong())
           .get(Source.SERVER)
           .awaitResult()
       }

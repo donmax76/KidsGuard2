@@ -2353,7 +2353,7 @@ object DirectP2pSocketEngine {
           try { sock.close() } catch (_: Exception) {}
           com.example.util.DeviceControlDebugger.logEvent(
             "LAN_ХОСТ_ОТКЛОНЁН",
-            "Хост $cleanIp:$TCP_PORT не подтвердил роль CHILD/код $resolvedPairingCode (вероятно, второй телефон родителя)",
+            "Хост $cleanIp:$TCP_PORT не подтвердил роль CHILD/код $resolvedPairingCode (стороннее устройство на порту 49152: DVR/роутер/ТВ или другой телефон)",
             "INTERCEPTED",
             "P2P"
           )
@@ -2498,9 +2498,29 @@ object DirectP2pSocketEngine {
   @Volatile private var lastLanSubnetScanMs: Long = 0L
 
   /**
-   * v3.3.37 Pro 5: Активный быстрый поиск телефона ребёнка в текущей Wi-Fi подсети (/24) по TCP-порту 49152.
-   * Работает даже на роутерах, которые режут широковещательные UDP-пакеты (AP Isolation / IGMP snooping)
-   * и без доступа к интернету/облачным брокерам!
+   * Pro 31: Определяет, допустимо ли слепое сканирование всей /24 Wi-Fi подсети по порту 49152.
+   * Порт 49152 — стандартный порт UPnP/ONVIF у видеорегистраторов (DVR/NVR), роутеров и Smart TV,
+   * поэтому слепое сканирование 254 адресов при наличии облака или когда ребёнок в другой подсети
+   * (например 192.168.0.x vs 192.168.1.x) запрещено — адрес ребёнка берётся напрямую из Firebase/MQTT/UDP.
+   */
+  internal fun shouldRunBlindLanSubnetScan(
+    myIp: String,
+    knownChildLanIp: String?,
+    hasLiveWanOrCloud: Boolean,
+    explicitManualForce: Boolean
+  ): Boolean {
+    if (!explicitManualForce) return false
+    if (hasLiveWanOrCloud) return false
+    val cleanChildIp = knownChildLanIp?.trim().orEmpty()
+    if (cleanChildIp.isNotBlank() && !isSameLocalSubnet(myIp, cleanChildIp)) {
+      return false
+    }
+    return true
+  }
+
+  /**
+   * Pro 31: Подключается к известному IP ребёнка (из Firebase Rendezvous / MQTT / UDP-маяка) в той же Wi-Fi подсети.
+   * Больше НЕ сканирует вслепую все 254 адреса подсети на порту 49152 (чтобы не дёргать DVR-регистраторы, роутеры и ТВ!).
    */
   fun scanLocalWifiSubnetForChild(knownChildId: Long = 0L, force: Boolean = false) {
     if (currentRole == "CHILD") return
@@ -2527,8 +2547,19 @@ object DirectP2pSocketEngine {
           return isRejectedNonChildLanIpFresh(ts, nowScanMs)
         }
 
-        // 1. Сначала мгновенно пробуем последний известный IP ребёнка (из кэша LAN или статуса)
+        // 1. Сначала мгновенно пробуем точный известный IP ребёнка (из Firebase, кэша LAN или статуса)
+        val cloudLanIp = try {
+          FirestoreCloudBridge.getBrokerRendezvousForChild(targetCid)?.activeLanIp?.trim().orEmpty()
+        } catch (_: Exception) {
+          ""
+        }
+        val knownChildIp = cloudLanIp.ifBlank {
+          childLanIps[targetCid].orEmpty().ifBlank { _status.value.childLanIp }
+        }.trim()
         val priorityIps = linkedSetOf<String>()
+        if (cloudLanIp.isNotBlank() && isSameLocalSubnet(myIp, cloudLanIp) && cloudLanIp != myIp && !isRejectedNonChild(cloudLanIp)) {
+          priorityIps.add(cloudLanIp)
+        }
         childLanIps[targetCid]?.let { if (isSameLocalSubnet(myIp, it) && it != myIp && !isRejectedNonChild(it)) priorityIps.add(it) }
         _status.value.childLanIp.takeIf { isSameLocalSubnet(myIp, it) && it != myIp && !isRejectedNonChild(it) }?.let { priorityIps.add(it) }
         for (ip in priorityIps) {
@@ -2539,7 +2570,20 @@ object DirectP2pSocketEngine {
           }
         }
 
-        // 2. Если на старом IP тишина (DHCP выдал новый адрес) — быстрый параллельный опрос всей /24 подсети
+        // 2. Pro 31: Слепой опрос всей /24 подсети выполняется ТОЛЬКО при полном отсутствии облачной/WAN связи
+        // и ручном принудительном поиске (и никогда, если известный IP ребёнка в другой подсети!).
+        val hasLiveWanOrCloud = _status.value.isGlobalTcpSocketConnected ||
+          FirestoreCloudBridge.cloudConnectedFlow.value
+        if (!shouldRunBlindLanSubnetScan(
+            myIp = myIp,
+            knownChildLanIp = knownChildIp,
+            hasLiveWanOrCloud = hasLiveWanOrCloud,
+            explicitManualForce = force
+          )
+        ) {
+          return@launch
+        }
+
         val wifi = wifiNetwork()
         val foundIps = java.util.Collections.synchronizedList(mutableListOf<String>())
         val candidates = (1..254).filter { it != myLastOctet }.map { "$prefix.$it" }.filterNot { isRejectedNonChild(it) }
@@ -2559,7 +2603,7 @@ object DirectP2pSocketEngine {
         val discovered = synchronized(foundIps) { foundIps.toList() }
         for (ip in discovered) {
           if (_status.value.isLanSocketConnected) break
-          Log.d(TAG, "Active LAN /24 scan discovered candidate on $ip:$TCP_PORT — verifying CHILD handshake...")
+          Log.d(TAG, "Offline LAN /24 scan discovered candidate on $ip:$TCP_PORT — verifying CHILD handshake...")
           lastLanConnectAttemptByIp.remove(ip)
           connectToChildLanIp(ip, targetCid)
           delay(1_200L)

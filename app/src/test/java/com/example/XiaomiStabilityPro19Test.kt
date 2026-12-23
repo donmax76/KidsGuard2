@@ -1687,4 +1687,54 @@ class XiaomiStabilityPro19Test {
     assertEquals(300_000L, com.example.util.DeviceControlDebugger.cooldownForRateLimitedActionMs("FIREBASE_СТАТУС_РЕБЁНКА"))
     assertEquals(60_000L, com.example.util.DeviceControlDebugger.cooldownForRateLimitedActionMs("СТАТУС_ОНЛАЙН"))
   }
+
+  @Test
+  fun pro31FirestoreCommandsLimitAndBlindLanDvrScanGuardWork() {
+    // 1. Firestore /commands list query limit MUST strictly satisfy firestore.rules (request.query.limit <= 30)
+    assertTrue(FirestoreCloudBridge.MAX_PENDING_COMMANDS_QUERY_LIMIT in 1..30)
+
+    // 2. Blind /24 LAN scan on port 49152 (UPnP/DVR port) is NEVER allowed when cloud/WAN is online
+    //    or when known Child IP is in a different subnet (e.g. Child 192.168.0.187 vs Parent 192.168.1.71)
+    assertFalse(
+      com.example.data.cloud.DirectP2pSocketEngine.shouldRunBlindLanSubnetScan(
+        myIp = "192.168.1.71",
+        knownChildLanIp = "192.168.0.187",
+        hasLiveWanOrCloud = true,
+        explicitManualForce = true
+      )
+    )
+    assertFalse(
+      com.example.data.cloud.DirectP2pSocketEngine.shouldRunBlindLanSubnetScan(
+        myIp = "192.168.1.71",
+        knownChildLanIp = "192.168.0.187",
+        hasLiveWanOrCloud = false,
+        explicitManualForce = true
+      )
+    )
+    assertFalse(
+      com.example.data.cloud.DirectP2pSocketEngine.shouldRunBlindLanSubnetScan(
+        myIp = "192.168.1.71",
+        knownChildLanIp = "192.168.1.150",
+        hasLiveWanOrCloud = true,
+        explicitManualForce = true
+      )
+    )
+    assertFalse(
+      com.example.data.cloud.DirectP2pSocketEngine.shouldRunBlindLanSubnetScan(
+        myIp = "192.168.1.71",
+        knownChildLanIp = "",
+        hasLiveWanOrCloud = false,
+        explicitManualForce = false
+      )
+    )
+    // Allowed ONLY on explicit manual offline fallback when child is not known to be in another subnet
+    assertTrue(
+      com.example.data.cloud.DirectP2pSocketEngine.shouldRunBlindLanSubnetScan(
+        myIp = "192.168.1.71",
+        knownChildLanIp = "192.168.1.150",
+        hasLiveWanOrCloud = false,
+        explicitManualForce = true
+      )
+    )
+  }
 }
