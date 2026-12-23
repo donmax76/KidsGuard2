@@ -1844,7 +1844,7 @@ class ParentalControlRepository(private val context: Context) {
     cloudSync.updateAllowMobileData(childId, allow)
     val child = dao.getChildByIdOnce(childId)
     val name = child?.name ?: "ребенка"
-    val parentModel = com.example.util.DeviceControlDebugger.currentDeviceLabel()
+    val parentModel = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".trim().ifBlank { "Телефон родителя" }
     val prevLabel = when (prevAllow) {
       true -> "Wi-Fi + 4G"
       false -> "Только Wi-Fi"

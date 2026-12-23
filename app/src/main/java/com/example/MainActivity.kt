@@ -150,17 +150,6 @@ class MainActivity : ComponentActivity() {
         }
 
         val cloud = com.example.data.cloud.CloudSyncManager(applicationContext)
-        if (childrenNeedingMobileData.isNotEmpty()) {
-          for (cid in childrenNeedingMobileData) {
-            try { cloud.updateAllowMobileData(cid, true) } catch (_: Exception) {}
-          }
-          com.example.util.DeviceControlDebugger.logEvent(
-            action = "СЕТЬ_МИГРАЦИЯ_PRO22",
-            details = "Однократно включён режим Wi-Fi + 4G на родителе для детей: ${childrenNeedingMobileData.joinToString()}",
-            status = "SUCCESS",
-            source = "PARENT"
-          )
-        }
         cloud.sendRemoteCommand(childId, "PING", "WAKE")
         cloud.sendRemoteCommand(childId, "REQUEST_POWER_STATS", "1")
         com.example.data.cloud.DirectP2pSocketEngine.scanLocalWifiSubnetForChild(childId, force = false)

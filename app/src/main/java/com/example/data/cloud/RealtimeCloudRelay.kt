@@ -2975,7 +2975,8 @@ object RealtimeCloudRelay {
       }
       put("isChildDevice", isFromChild)
       if (!isFromChild) {
-        put("senderModel", com.example.util.DeviceControlDebugger.currentDeviceLabel())
+        val senderModel = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".trim()
+        if (senderModel.isNotBlank()) put("senderModel", senderModel)
       }
       put("lanIp", DirectP2pSocketEngine.getLocalIpv4Address())
       put("ts", System.currentTimeMillis())
