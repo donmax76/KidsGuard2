@@ -33,6 +33,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -189,9 +190,30 @@ class ParentControlViewModel(application: Application) : AndroidViewModel(applic
     }
   }
 
-  // Family Config & Children
+  // Family Config & Children (Pro 36: SharingStarted.Eagerly, чтобы пользовательский PIN из Room читался
+  // мгновенно даже пока показан экран ввода PIN и никогда не откатывался к 1234!)
   val familyConfig: StateFlow<FamilyConfigEntity?> = repository.familyConfig
-    .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+    .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+  val unifiedMasterPin: StateFlow<String> = familyConfig
+    .map { cfg ->
+      val appCtx = getApplication<Application>()
+      val bootPin = com.example.util.BootPrefs.getMasterPin(appCtx)
+      val resolved = com.example.util.BootPrefs.resolveAuthoritativePin(
+        roomMasterPin = cfg?.parentMasterPin,
+        roomUninstallPin = cfg?.childUninstallPin,
+        bootPrefsPin = bootPin
+      )
+      if (resolved != com.example.util.BootPrefs.DEFAULT_PIN && resolved != bootPin) {
+        com.example.util.BootPrefs.saveMasterPin(appCtx, resolved, explicitUserChange = false)
+      }
+      resolved
+    }
+    .stateIn(
+      viewModelScope,
+      SharingStarted.Eagerly,
+      com.example.util.BootPrefs.getMasterPin(application)
+    )
 
   val allChildren: StateFlow<List<ChildProfileEntity>> = repository.allChildren
     .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())

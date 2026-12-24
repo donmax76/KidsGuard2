@@ -43,7 +43,6 @@ import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.CyanLight
 import com.example.ui.theme.EmeraldShieldLight
 import com.example.ui.theme.RoseLock
-import com.example.ui.theme.Slate200
 import com.example.ui.theme.Slate400
 import com.example.ui.theme.Slate800
 import com.example.ui.theme.Slate900
@@ -76,9 +75,7 @@ fun ParentAppEntryPinScreen(
   }
 
   val isLockedOut = lockoutRemainingMs > 0L
-  val expectedDots = knownMasterPin.trim().length.coerceIn(4, 8)
-  val shownDots = maxOf(expectedDots, pinInput.length).coerceIn(4, 8)
-  val isDefaultPinStillUsed = knownMasterPin.trim() == BootPrefs.DEFAULT_PIN
+  val shownDots = maxOf(4, pinInput.length).coerceIn(4, 8)
 
   fun submitCurrentPin(candidate: String) {
     if (isLockedOut) return
@@ -151,7 +148,7 @@ fun ParentAppEntryPinScreen(
           fontWeight = FontWeight.Bold
         )
         Text(
-          text = "Введите единый PIN-код KidsGuard Pro",
+          text = "Введите ваш единый PIN-код (4–8 цифр)",
           color = Slate400,
           fontSize = 13.sp,
           textAlign = TextAlign.Center
@@ -221,7 +218,7 @@ fun ParentAppEntryPinScreen(
           }
           else -> {
             Text(
-              text = "Общий пароль для входа, настроек и разблокировки",
+              text = "Общий PIN-код для входа, настроек и разблокировки",
               color = Slate400.copy(alpha = 0.8f),
               fontSize = 11.5.sp,
               textAlign = TextAlign.Center
@@ -295,7 +292,7 @@ fun ParentAppEntryPinScreen(
                           val next = pinInput + key
                           pinInput = next
                           errorText = null
-                          // Авто-вход ТОЛЬКО при точном совпадении с известным актуальным PIN (поддержка 4–8 цифр!)
+                          // Авто-вход ТОЛЬКО при точном совпадении с актуальным PIN
                           if (BootPrefs.shouldAutoSubmitPinDigit(next, knownMasterPin)) {
                             submitCurrentPin(next)
                           }
@@ -316,16 +313,6 @@ fun ParentAppEntryPinScreen(
             }
           }
         }
-      }
-
-      if (isDefaultPinStillUsed) {
-        Spacer(modifier = Modifier.height(4.dp))
-        Text(
-          text = "Стандартный PIN: 1234 • Рекомендуем изменить его после входа",
-          color = Slate200.copy(alpha = 0.7f),
-          fontSize = 11.sp,
-          textAlign = TextAlign.Center
-        )
       }
     }
   }

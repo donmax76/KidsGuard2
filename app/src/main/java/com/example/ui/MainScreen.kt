@@ -132,6 +132,7 @@ fun MainScreen(viewModel: ParentControlViewModel = viewModel()) {
   val isPermanentChildPhone by viewModel.isPermanentChildPhone.collectAsState()
   val isTemporaryParentSessionOnChildPhone by viewModel.isTemporaryParentSessionOnChildPhone.collectAsState()
   val isParentAppUnlocked by viewModel.isParentAppUnlocked.collectAsState()
+  val unifiedMasterPin by viewModel.unifiedMasterPin.collectAsState()
 
   var isPairingScreenVisible by remember { mutableStateOf(false) }
   var isConnectExistingChildByCodeVisible by remember { mutableStateOf(false) }
@@ -244,7 +245,7 @@ fun MainScreen(viewModel: ParentControlViewModel = viewModel()) {
 
     if (isChangePinDialogVisible) {
       ChangeMasterPinDialog(
-        currentMasterPin = viewModel.resolveUnifiedMasterPin(),
+        currentMasterPin = unifiedMasterPin,
         onDismiss = { isChangePinDialogVisible = false },
         onPinChanged = { newPin ->
           viewModel.changeMasterPin(newPin)
@@ -275,7 +276,7 @@ fun MainScreen(viewModel: ParentControlViewModel = viewModel()) {
     return
   }
 
-  // 3.5. Pro 35: Вход в родительский режим на телефоне родителя защищён единым PIN-кодом
+  // 3.5. Pro 35/36: Вход в родительский режим на телефоне родителя защищён единым PIN-кодом
   if (
     ParentControlViewModel.shouldRequireParentAppEntryPin(
       deviceRole = deviceRole,
@@ -284,7 +285,7 @@ fun MainScreen(viewModel: ParentControlViewModel = viewModel()) {
     )
   ) {
     com.example.ui.screens.ParentAppEntryPinScreen(
-      knownMasterPin = viewModel.resolveUnifiedMasterPin(),
+      knownMasterPin = unifiedMasterPin,
       initialLockoutRemainingMs = com.example.util.BootPrefs.getPinLockoutRemainingMs(context),
       onVerifyPin = { enteredPin -> viewModel.verifyParentAppEntryPin(enteredPin) }
     )
@@ -753,7 +754,7 @@ fun MainScreen(viewModel: ParentControlViewModel = viewModel()) {
 
   if (isChangePinDialogVisible) {
     com.example.ui.screens.ChangeMasterPinDialog(
-      currentMasterPin = viewModel.resolveUnifiedMasterPin(),
+      currentMasterPin = unifiedMasterPin,
       onDismiss = { isChangePinDialogVisible = false },
       onPinChanged = { newPin ->
         viewModel.changeMasterPin(newPin)
