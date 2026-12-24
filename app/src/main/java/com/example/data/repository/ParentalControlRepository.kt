@@ -1255,8 +1255,22 @@ class ParentalControlRepository(private val context: Context) {
     dao.updateChildUninstallPin(cleanPin)
     com.example.util.BootPrefs.saveMasterPin(context, cleanPin, explicitUserChange = true)
     com.example.util.BootPrefs.resetPinFailures(context)
-    for (child in dao.getAllChildrenOnce()) {
+    val parentModel = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".trim().ifBlank { "Родитель" }
+    com.example.util.DeviceControlDebugger.logEventImmediate(
+      action = "СМЕНА_PIN",
+      details = "Родитель ($parentModel) изменил единый PIN-код (длина ${cleanPin.length} цифр) — синхронизация на все устройства",
+      status = "SUCCESS",
+      source = "PARENT"
+    )
+    val children = dao.getAllChildrenOnce()
+    for (child in children) {
       cloudSync.sendRemoteCommand(child.id, "SET_MASTER_PIN", cleanPin)
+      com.example.data.cloud.RealtimeCloudRelay.publishAuthoritativeParentPolicy(
+        childId = child.id,
+        isExplicitUserChange = false,
+        explicitUnblockedPackages = emptySet(),
+        pinExplicitlyUpdated = true
+      )
     }
   }
 

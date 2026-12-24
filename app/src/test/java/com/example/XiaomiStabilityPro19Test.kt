@@ -1945,4 +1945,56 @@ class XiaomiStabilityPro19Test {
     assertEquals(idleOk.idlePctPerHour, liveProfile.idlePctPerHour, 0.01f)
     assertTrue(liveProfile.liveScreenPctPerHour > idleOk.idlePctPerHour)
   }
+
+  @Test
+  fun pro35ParentEntryPinLockAndUnifiedPinGateWork() {
+    // 1. Parent phone on cold start / after ON_STOP (unlocked = false) MUST require unified PIN entry
+    assertTrue(
+      com.example.ui.ParentControlViewModel.shouldRequireParentAppEntryPin(
+        deviceRole = com.example.ui.AppRole.PARENT,
+        isParentAppUnlocked = false,
+        isTemporaryParentSessionOnChildPhone = false
+      )
+    )
+    // 2. Once Parent entered the unified PIN -> unlocked
+    assertFalse(
+      com.example.ui.ParentControlViewModel.shouldRequireParentAppEntryPin(
+        deviceRole = com.example.ui.AppRole.PARENT,
+        isParentAppUnlocked = true,
+        isTemporaryParentSessionOnChildPhone = false
+      )
+    )
+    // 3. Temporary parent session on Child phone (already verified via SecurityPinDialog) -> no double PIN prompt
+    assertFalse(
+      com.example.ui.ParentControlViewModel.shouldRequireParentAppEntryPin(
+        deviceRole = com.example.ui.AppRole.PARENT,
+        isParentAppUnlocked = false,
+        isTemporaryParentSessionOnChildPhone = true
+      )
+    )
+    // 4. Child and unconfigured roles do not show Parent entry lock screen
+    assertFalse(
+      com.example.ui.ParentControlViewModel.shouldRequireParentAppEntryPin(
+        deviceRole = com.example.ui.AppRole.CHILD,
+        isParentAppUnlocked = false,
+        isTemporaryParentSessionOnChildPhone = false
+      )
+    )
+    assertFalse(
+      com.example.ui.ParentControlViewModel.shouldRequireParentAppEntryPin(
+        deviceRole = com.example.ui.AppRole.UNCONFIGURED,
+        isParentAppUnlocked = false,
+        isTemporaryParentSessionOnChildPhone = false
+      )
+    )
+    // 5. Unified PIN resolution prefers custom non-default PIN identically across Parent entry & Child unlock
+    assertEquals(
+      "774499",
+      com.example.util.BootPrefs.resolveAuthoritativePin(
+        roomMasterPin = "1234",
+        roomUninstallPin = "1234",
+        bootPrefsPin = "774499"
+      )
+    )
+  }
 }

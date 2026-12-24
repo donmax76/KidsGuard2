@@ -2391,15 +2391,25 @@ object RealtimeCloudRelay {
             try {
               val dao = com.example.data.local.KidsGuardDatabase.getDatabase(ctx).kidsGuardDao()
               val existingCfg = dao.getFamilyConfigOnce()
-              val authoritativePin = com.example.util.BootPrefs.resolveAuthoritativePin(
-                roomMasterPin = policyMasterPin,
-                roomUninstallPin = existingCfg?.childUninstallPin,
-                bootPrefsPin = com.example.util.BootPrefs.getMasterPin(ctx)
+              val pinExplicitlyUpdated = m.optBoolean("pinExplicitlyUpdated", false)
+              val isFreshPolicy = policyTs <= 0L || localPolicyTs <= 0L || policyTs >= localPolicyTs
+              val authoritativePin = if (pinExplicitlyUpdated && isFreshPolicy) {
+                policyMasterPin
+              } else {
+                com.example.util.BootPrefs.resolveAuthoritativePin(
+                  roomMasterPin = policyMasterPin,
+                  roomUninstallPin = existingCfg?.childUninstallPin,
+                  bootPrefsPin = com.example.util.BootPrefs.getMasterPin(ctx)
+                )
+              }
+              com.example.util.BootPrefs.saveMasterPin(
+                ctx,
+                authoritativePin,
+                explicitUserChange = pinExplicitlyUpdated && isFreshPolicy
               )
-              com.example.util.BootPrefs.saveMasterPin(ctx, authoritativePin, explicitUserChange = false)
               dao.updateMasterPin(authoritativePin)
               dao.updateChildUninstallPin(authoritativePin)
-              if (authoritativePin != com.example.util.BootPrefs.DEFAULT_PIN) {
+              if (pinExplicitlyUpdated && isFreshPolicy || authoritativePin != com.example.util.BootPrefs.DEFAULT_PIN) {
                 com.example.util.BootPrefs.resetPinFailures(ctx)
               }
             } catch (_: Exception) {}
@@ -2420,6 +2430,33 @@ object RealtimeCloudRelay {
             }
           }
         } else if (ctx != null) {
+          // Pro 35: Синхронизируем единый PIN-код и на втором телефоне РОДИТЕЛЯ!
+          if (policyMasterPin != null) {
+            try {
+              val pinExplicitlyUpdated = m.optBoolean("pinExplicitlyUpdated", false)
+              val dao = com.example.data.local.KidsGuardDatabase.getDatabase(ctx).kidsGuardDao()
+              val existingCfg = dao.getFamilyConfigOnce()
+              val localPin = com.example.util.BootPrefs.resolveAuthoritativePin(
+                roomMasterPin = existingCfg?.parentMasterPin,
+                roomUninstallPin = existingCfg?.childUninstallPin,
+                bootPrefsPin = com.example.util.BootPrefs.getMasterPin(ctx)
+              )
+              val shouldApplyPinOnParent = pinExplicitlyUpdated ||
+                (localPin == com.example.util.BootPrefs.DEFAULT_PIN && policyMasterPin != com.example.util.BootPrefs.DEFAULT_PIN)
+              if (shouldApplyPinOnParent && policyMasterPin != localPin) {
+                com.example.util.BootPrefs.saveMasterPin(ctx, policyMasterPin, explicitUserChange = true)
+                com.example.util.BootPrefs.resetPinFailures(ctx)
+                dao.updateMasterPin(policyMasterPin)
+                dao.updateChildUninstallPin(policyMasterPin)
+                com.example.util.DeviceControlDebugger.logEventImmediate(
+                  action = "СМЕНА_PIN",
+                  details = "Получен обновлённый единый PIN-код от родителя ($senderModel) — применён на этом устройстве",
+                  status = "SUCCESS",
+                  source = "PARENT"
+                )
+              }
+            } catch (_: Exception) {}
+          }
           // На телефоне РОДИТЕЛЯ принимаем синхронизацию правил от второго родителя ТОЛЬКО при явном изменении!
           if (isExplicitUserChange) {
             val allKnownPkgs = HashSet<String>()
@@ -3991,7 +4028,8 @@ object RealtimeCloudRelay {
   suspend fun publishAuthoritativeParentPolicy(
     childId: Long,
     isExplicitUserChange: Boolean = false,
-    explicitUnblockedPackages: Set<String> = emptySet()
+    explicitUnblockedPackages: Set<String> = emptySet(),
+    pinExplicitlyUpdated: Boolean = false
   ) {
     val rawId = if (childId > 0L) childId else 1L
     val targetId = resolveCanonicalChildId(rawId)
@@ -4056,6 +4094,7 @@ object RealtimeCloudRelay {
       put("type", "PARENT_POLICY_SYNC")
       put("childId", targetId)
       put("isExplicitUserChange", isExplicitUserChange)
+      put("pinExplicitlyUpdated", pinExplicitlyUpdated)
       put("explicitUnblockedPackages", explicitUnblockedArr)
       if (senderModel.isNotBlank()) {
         put("senderModel", senderModel)
@@ -4086,12 +4125,17 @@ object RealtimeCloudRelay {
         val roomCfg = try {
           com.example.data.local.KidsGuardDatabase.getDatabase(ctx).kidsGuardDao().getFamilyConfigOnce()
         } catch (_: Exception) { null }
-        val pin = com.example.util.BootPrefs.resolveAuthoritativePin(
-          roomMasterPin = roomCfg?.parentMasterPin,
-          roomUninstallPin = roomCfg?.childUninstallPin,
-          bootPrefsPin = com.example.util.BootPrefs.getMasterPin(ctx)
-        )
-        com.example.util.BootPrefs.saveMasterPin(ctx, pin, explicitUserChange = false)
+        val pin = if (pinExplicitlyUpdated) {
+          roomCfg?.parentMasterPin?.filter { it.isDigit() }?.takeIf { it.length in 4..8 }
+            ?: com.example.util.BootPrefs.getMasterPin(ctx)
+        } else {
+          com.example.util.BootPrefs.resolveAuthoritativePin(
+            roomMasterPin = roomCfg?.parentMasterPin,
+            roomUninstallPin = roomCfg?.childUninstallPin,
+            bootPrefsPin = com.example.util.BootPrefs.getMasterPin(ctx)
+          )
+        }
+        com.example.util.BootPrefs.saveMasterPin(ctx, pin, explicitUserChange = pinExplicitlyUpdated)
         if (pin.length >= 4) put("masterPin", pin)
       }
       put("timestamp", now)

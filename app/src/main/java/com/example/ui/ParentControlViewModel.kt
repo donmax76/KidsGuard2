@@ -324,6 +324,10 @@ class ParentControlViewModel(application: Application) : AndroidViewModel(applic
   private val _isPinDialogVisible = MutableStateFlow(false)
   val isPinDialogVisible: StateFlow<Boolean> = _isPinDialogVisible.asStateFlow()
 
+  // Pro 35: Родительский режим на телефоне родителя всегда открывается только после ввода единого PIN-кода
+  private val _isParentAppUnlocked = MutableStateFlow(false)
+  val isParentAppUnlocked: StateFlow<Boolean> = _isParentAppUnlocked.asStateFlow()
+
   private val _isPairingModalVisible = MutableStateFlow(false)
   val isPairingModalVisible: StateFlow<Boolean> = _isPairingModalVisible.asStateFlow()
 
@@ -695,17 +699,71 @@ class ParentControlViewModel(application: Application) : AndroidViewModel(applic
     }
   }
 
-  fun verifyPin(pin: String): Boolean {
-    val cleanInput = pin.trim()
+  fun resolveUnifiedMasterPin(): String {
     val bootPin = com.example.util.BootPrefs.getMasterPin(getApplication())
-    val masterPin = com.example.util.BootPrefs.resolveAuthoritativePin(
+    return com.example.util.BootPrefs.resolveAuthoritativePin(
       roomMasterPin = familyConfig.value?.parentMasterPin,
       roomUninstallPin = familyConfig.value?.childUninstallPin,
       bootPrefsPin = bootPin
     )
+  }
+
+  fun lockParentAppSession() {
+    _isParentAppUnlocked.value = false
+  }
+
+  fun unlockParentSessionOnInitialSetup() {
+    _isParentAppUnlocked.value = true
+  }
+
+  /**
+   * Pro 35: Проверка единого PIN-кода при открытии приложения на телефоне родителя.
+   * Использует тот же общий PIN, что и разблокировка экрана ребёнка / защита удаления.
+   */
+  fun verifyParentAppEntryPin(pin: String): Pair<Boolean, String?> {
+    val appCtx = getApplication<Application>()
+    val lockoutMs = com.example.util.BootPrefs.getPinLockoutRemainingMs(appCtx)
+    if (lockoutMs > 0L) {
+      val mins = ((lockoutMs + 59_999L) / 60_000L).coerceAtLeast(1L)
+      return Pair(false, "Ввод заблокирован на $mins мин после неверных попыток")
+    }
+    val cleanInput = pin.filter { it.isDigit() }
+    val masterPin = resolveUnifiedMasterPin()
+    return if (cleanInput.length in 4..8 && cleanInput == masterPin) {
+      com.example.util.BootPrefs.resetPinFailures(appCtx)
+      _isParentAppUnlocked.value = true
+      com.example.util.DeviceControlDebugger.logEvent(
+        action = "ВХОД_РОДИТЕЛЯ_PIN",
+        details = "Успешный вход в родительский режим по единому PIN-коду",
+        status = "SUCCESS",
+        source = "PARENT"
+      )
+      Pair(true, null)
+    } else {
+      val (remaining, newLockoutMs) = com.example.util.BootPrefs.recordFailedPinAttempt(appCtx)
+      com.example.util.DeviceControlDebugger.logEventImmediate(
+        action = "PIN_НЕВЕРНЫЙ_ВВОД",
+        details = "Неверный единый PIN при попытке открыть KidsGuard на телефоне родителя (осталось попыток: $remaining)",
+        status = "INTERCEPTED",
+        source = "PARENT"
+      )
+      val errMsg = if (newLockoutMs > 0L) {
+        val mins = ((newLockoutMs + 59_999L) / 60_000L).coerceAtLeast(1L)
+        "Слишком много попыток! Ввод заблокирован на $mins мин"
+      } else {
+        "Неверный PIN-код! Осталось попыток: $remaining"
+      }
+      Pair(false, errMsg)
+    }
+  }
+
+  fun verifyPin(pin: String): Boolean {
+    val cleanInput = pin.trim()
+    val masterPin = resolveUnifiedMasterPin()
     val uninstallPin = familyConfig.value?.childUninstallPin?.takeIf { it.isNotBlank() && it != com.example.util.BootPrefs.DEFAULT_PIN } ?: masterPin
     return if (cleanInput.length in 4..8 && (cleanInput == masterPin || cleanInput == uninstallPin)) {
       _isPinDialogVisible.value = false
+      _isParentAppUnlocked.value = true
       if (_isPermanentChildPhone.value) {
         _isTemporaryParentSessionOnChildPhone.value = true
         com.example.util.DeviceControlDebugger.logEventImmediate(
@@ -1528,6 +1586,18 @@ class ParentControlViewModel(application: Application) : AndroidViewModel(applic
       if (!isChildOnlineNow) return true
       val quietWindowMs = if (isChildScreenOn) PARENT_HEARTBEAT_PING_INTERVAL_MS else PARENT_PING_SLEEPING_QUIET_MS
       return lastPulseAgeMs !in 0L until quietWindowMs
+    }
+
+    /**
+     * Pro 35: Родительский интерфейс на телефоне родителя всегда закрыт экраном ввода единого PIN-кода,
+     * пока родитель не введёт верный PIN в текущей сессии (и автоматически блокируется при сворачивании).
+     */
+    internal fun shouldRequireParentAppEntryPin(
+      deviceRole: AppRole,
+      isParentAppUnlocked: Boolean,
+      isTemporaryParentSessionOnChildPhone: Boolean
+    ): Boolean {
+      return deviceRole == AppRole.PARENT && !isParentAppUnlocked && !isTemporaryParentSessionOnChildPhone
     }
   }
 }

@@ -55,13 +55,13 @@ fun ChangeMasterPinDialog(
     title = {
       Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Icon(Icons.Default.Pin, contentDescription = null, tint = CyanLight)
-        Text("Изменение мастер PIN-кода", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+        Text("Единый PIN-код KidsGuard", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 18.sp)
       }
     },
     text = {
       Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text(
-          text = "Мастер PIN-код используется для переключения режимов, смены настроек и защиты приложения от удаления.",
+          text = "Один общий PIN-код используется везде: для входа в приложение родителя, разблокировки экрана ребёнка, смены настроек и защиты от удаления. При смене он обновится сразу у родителя и у ребёнка.",
           color = Slate400,
           fontSize = 12.sp
         )

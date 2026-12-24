@@ -131,12 +131,30 @@ fun MainScreen(viewModel: ParentControlViewModel = viewModel()) {
   val filteredPcTotalSeconds by viewModel.filteredPcTotalSeconds.collectAsState()
   val isPermanentChildPhone by viewModel.isPermanentChildPhone.collectAsState()
   val isTemporaryParentSessionOnChildPhone by viewModel.isTemporaryParentSessionOnChildPhone.collectAsState()
+  val isParentAppUnlocked by viewModel.isParentAppUnlocked.collectAsState()
 
   var isPairingScreenVisible by remember { mutableStateOf(false) }
   var isConnectExistingChildByCodeVisible by remember { mutableStateOf(false) }
   var isChangePinDialogVisible by remember { mutableStateOf(false) }
   var isDebugLogsDialogVisible by remember { mutableStateOf(false) }
   var isPcFullscreenActive by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+
+  // Pro 35: Авто-блокировка родительского режима при сворачивании приложения или выключении экрана
+  val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+  androidx.compose.runtime.DisposableEffect(lifecycleOwner, deviceRole, isTemporaryParentSessionOnChildPhone) {
+    val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+      if (event == androidx.lifecycle.Lifecycle.Event.ON_STOP &&
+        deviceRole == AppRole.PARENT &&
+        !isTemporaryParentSessionOnChildPhone
+      ) {
+        viewModel.lockParentAppSession()
+      }
+    }
+    lifecycleOwner.lifecycle.addObserver(observer)
+    onDispose {
+      lifecycleOwner.lifecycle.removeObserver(observer)
+    }
+  }
 
   LaunchedEffect(activeTab) {
     if (activeTab != ParentTab.PC_CONTROL) {
@@ -156,7 +174,7 @@ fun MainScreen(viewModel: ParentControlViewModel = viewModel()) {
   }
 
   // Handle Android back button
-  BackHandler(enabled = deviceRole == AppRole.PARENT && activeTab != ParentTab.DASHBOARD) {
+  BackHandler(enabled = deviceRole == AppRole.PARENT && isParentAppUnlocked && activeTab != ParentTab.DASHBOARD) {
     viewModel.setActiveParentTab(ParentTab.DASHBOARD)
   }
 
@@ -188,7 +206,10 @@ fun MainScreen(viewModel: ParentControlViewModel = viewModel()) {
   // 2. Initial Role Selection if unconfigured (shown ONLY once on first install before role is chosen)
   if (deviceRole == AppRole.UNCONFIGURED) {
     RoleSelectionScreen(
-      onSelectParent = { viewModel.setDeviceRole(AppRole.PARENT) },
+      onSelectParent = {
+        viewModel.unlockParentSessionOnInitialSetup()
+        viewModel.setDeviceRole(AppRole.PARENT)
+      },
       onSelectChild = { isPairingScreenVisible = true }
     )
     return
@@ -222,11 +243,8 @@ fun MainScreen(viewModel: ParentControlViewModel = viewModel()) {
     }
 
     if (isChangePinDialogVisible) {
-      val currentMasterPin = viewModel.familyConfig.value?.parentMasterPin
-        ?.takeIf { it.isNotBlank() }
-        ?: com.example.util.BootPrefs.getMasterPin(context)
       ChangeMasterPinDialog(
-        currentMasterPin = currentMasterPin,
+        currentMasterPin = viewModel.resolveUnifiedMasterPin(),
         onDismiss = { isChangePinDialogVisible = false },
         onPinChanged = { newPin ->
           viewModel.changeMasterPin(newPin)
@@ -254,6 +272,22 @@ fun MainScreen(viewModel: ParentControlViewModel = viewModel()) {
         }
       )
     }
+    return
+  }
+
+  // 3.5. Pro 35: Вход в родительский режим на телефоне родителя защищён единым PIN-кодом
+  if (
+    ParentControlViewModel.shouldRequireParentAppEntryPin(
+      deviceRole = deviceRole,
+      isParentAppUnlocked = isParentAppUnlocked,
+      isTemporaryParentSessionOnChildPhone = isTemporaryParentSessionOnChildPhone
+    )
+  ) {
+    com.example.ui.screens.ParentAppEntryPinScreen(
+      knownMasterPin = viewModel.resolveUnifiedMasterPin(),
+      initialLockoutRemainingMs = com.example.util.BootPrefs.getPinLockoutRemainingMs(context),
+      onVerifyPin = { enteredPin -> viewModel.verifyParentAppEntryPin(enteredPin) }
+    )
     return
   }
 
@@ -718,11 +752,8 @@ fun MainScreen(viewModel: ParentControlViewModel = viewModel()) {
   }
 
   if (isChangePinDialogVisible) {
-    val currentMasterPin = viewModel.familyConfig.value?.parentMasterPin
-      ?.takeIf { it.isNotBlank() }
-      ?: com.example.util.BootPrefs.getMasterPin(context)
     com.example.ui.screens.ChangeMasterPinDialog(
-      currentMasterPin = currentMasterPin,
+      currentMasterPin = viewModel.resolveUnifiedMasterPin(),
       onDismiss = { isChangePinDialogVisible = false },
       onPinChanged = { newPin ->
         viewModel.changeMasterPin(newPin)
