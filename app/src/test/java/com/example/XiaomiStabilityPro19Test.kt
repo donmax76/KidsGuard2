@@ -1858,7 +1858,7 @@ class XiaomiStabilityPro19Test {
       byteArrayOf(0x00, 0x01, 0x05, 0x1A, 0x10) +
       "u:r:untrusted_app:s0".toByteArray()
     // Without signal/lib info -> returns null (falls back to clean Russian text, NEVER binary garbage!)
-    assertNull(
+    org.junit.Assert.assertNull(
       com.example.util.XiaomiDiagnosticsHelper.extractCrashSummaryFromExitBytes(5, rawGarbageHeader)
     )
 
@@ -1869,7 +1869,7 @@ class XiaomiStabilityPro19Test {
       byteArrayOf(0x00, 0x22, 0x1F) + "Abort message: Check failed: ok".toByteArray() +
       byteArrayOf(0x00, 0x00)
     val parsedNative = com.example.util.XiaomiDiagnosticsHelper.extractCrashSummaryFromExitBytes(5, binaryWithCrash)
-    assertNotNull(parsedNative)
+    org.junit.Assert.assertNotNull(parsedNative)
     assertTrue(parsedNative!!.contains("SIGABRT"))
     assertTrue(parsedNative.contains("libgrpc.so"))
     assertTrue(parsedNative.contains("Check failed"))
