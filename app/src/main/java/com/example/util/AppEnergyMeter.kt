@@ -425,4 +425,350 @@ object AppEnergyMeter {
       0.0
     }
   }
+
+  // --- Pro 34: Реальное энергопотребление по режимам (Покой / Просмотр / Живой экран) и ресурсам с НОРМАМИ ---
+
+  enum class OperatingMode(
+    val code: String,
+    val labelRu: String,
+    val normMaxPctPerHour: Float,
+    val elevatedMaxPctPerHour: Float,
+    val normMaxCpuPct: Float,
+    val elevatedMaxCpuPct: Float
+  ) {
+    IDLE(
+      code = "IDLE",
+      labelRu = "Покой (фон)",
+      normMaxPctPerHour = 1.5f,
+      elevatedMaxPctPerHour = 3.0f,
+      normMaxCpuPct = 3.0f,
+      elevatedMaxCpuPct = 6.0f
+    ),
+    PARENT_VIEW(
+      code = "PARENT_VIEW",
+      labelRu = "Просмотр родителя",
+      normMaxPctPerHour = 3.5f,
+      elevatedMaxPctPerHour = 6.0f,
+      normMaxCpuPct = 8.0f,
+      elevatedMaxCpuPct = 14.0f
+    ),
+    LIVE_SCREEN(
+      code = "LIVE_SCREEN",
+      labelRu = "Живой экран (LIVE)",
+      normMaxPctPerHour = 8.0f,
+      elevatedMaxPctPerHour = 13.0f,
+      normMaxCpuPct = 22.0f,
+      elevatedMaxCpuPct = 35.0f
+    );
+
+    companion object {
+      fun fromCode(code: String?): OperatingMode {
+        return entries.firstOrNull { it.code.equals(code?.trim(), ignoreCase = true) } ?: IDLE
+      }
+    }
+  }
+
+  enum class NormStatus(val code: String, val labelRu: String) {
+    OK("OK", "В норме"),
+    ELEVATED("ELEVATED", "Повышен"),
+    OVER_NORM("OVER_NORM", "Превышение нормы");
+
+    companion object {
+      fun fromCode(code: String?): NormStatus {
+        return entries.firstOrNull { it.code.equals(code?.trim(), ignoreCase = true) } ?: OK
+      }
+    }
+  }
+
+  data class ResourceBreakdown(
+    val screenMah: Float,
+    val gpsMah: Float,
+    val networkMah: Float,
+    val controlMah: Float,
+    val dnsMah: Float
+  ) {
+    val totalMah: Float
+      get() = (screenMah + gpsMah + networkMah + controlMah + dnsMah).coerceAtLeast(0f)
+
+    fun topConsumerLabelRu(): String {
+      val items = listOf(
+        "Экран/LIVE" to screenMah,
+        "GPS/Локация" to gpsMah,
+        "Сеть (MQTT/Cloud)" to networkMah,
+        "Контроль (A11y/Фон)" to controlMah,
+        "DNS-фильтр" to dnsMah
+      )
+      val best = items.maxByOrNull { it.second } ?: return "Сеть"
+      return if (best.second <= 0.5f) "Покой (~0 мА)" else "${best.first} (${best.second.roundToInt()} мА)"
+    }
+  }
+
+  data class EnergyProfile(
+    val mode: OperatingMode,
+    val totalMahPerHour: Float,
+    val totalPercentPerHour: Float,
+    val normMaxPercentPerHour: Float,
+    val normMaxMahPerHour: Float,
+    val cpuPercent1m: Float,
+    val normStatus: NormStatus,
+    val breakdown: ResourceBreakdown,
+    val idlePctPerHour: Float,
+    val idleMahPerHour: Float,
+    val parentViewPctPerHour: Float,
+    val parentViewMahPerHour: Float,
+    val liveScreenPctPerHour: Float,
+    val liveScreenMahPerHour: Float,
+    val batteryCapacityMah: Int,
+    val isCharging: Boolean,
+    val measurementSource: String
+  ) {
+    fun formatLogSummary(childId: Long): String {
+      val badge = when (normStatus) {
+        NormStatus.OK -> "✅ В НОРМЕ"
+        NormStatus.ELEVATED -> "⚠️ ПОВЫШЕН"
+        NormStatus.OVER_NORM -> "🔴 ПРЕВЫШЕНИЕ НОРМЫ"
+      }
+      val idleTxt = if (idlePctPerHour >= 0f) "%.1f%%/ч".format(java.util.Locale.US, idlePctPerHour) else "—"
+      val viewTxt = if (parentViewPctPerHour >= 0f) "%.1f%%/ч".format(java.util.Locale.US, parentViewPctPerHour) else "—"
+      val liveTxt = if (liveScreenPctPerHour >= 0f) "%.1f%%/ч".format(java.util.Locale.US, liveScreenPctPerHour) else "—"
+      val chargeTag = if (isCharging) " [Зарядка]" else ""
+      return buildString {
+        append("Ребёнок #").append(childId)
+        append(" | Режим=").append(mode.labelRu).append(chargeTag)
+        append(" | Расход=").append("%.1f%%/ч (%dмА)".format(java.util.Locale.US, totalPercentPerHour, totalMahPerHour.roundToInt()))
+        append(" | Норма≤").append("%.1f%%/ч → %s".format(java.util.Locale.US, normMaxPercentPerHour, badge))
+        append(" | CPU=").append("%.1f%%".format(java.util.Locale.US, cpuPercent1m.coerceAtLeast(0f)))
+        append(" | Покой=").append(idleTxt)
+        append(", Просмотр=").append(viewTxt)
+        append(", LIVE=").append(liveTxt)
+        append(" | Ресурсы: Экран=").append(breakdown.screenMah.roundToInt()).append("мА")
+        append(", GPS=").append(breakdown.gpsMah.roundToInt()).append("мА")
+        append(", Сеть=").append(breakdown.networkMah.roundToInt()).append("мА")
+        append(", Контроль=").append(breakdown.controlMah.roundToInt()).append("мА")
+        append(", DNS=").append(breakdown.dnsMah.roundToInt()).append("мА")
+      }
+    }
+  }
+
+  private const val KEY_IDLE_PCT_HR = "pro34_idle_pct_hr"
+  private const val KEY_IDLE_MAH_HR = "pro34_idle_mah_hr"
+  private const val KEY_VIEW_PCT_HR = "pro34_view_pct_hr"
+  private const val KEY_VIEW_MAH_HR = "pro34_view_mah_hr"
+  private const val KEY_LIVE_PCT_HR = "pro34_live_pct_hr"
+  private const val KEY_LIVE_MAH_HR = "pro34_live_mah_hr"
+
+  @Volatile private var lastIdlePctHr: Float = -1f
+  @Volatile private var lastIdleMahHr: Float = -1f
+  @Volatile private var lastViewPctHr: Float = -1f
+  @Volatile private var lastViewMahHr: Float = -1f
+  @Volatile private var lastLivePctHr: Float = -1f
+  @Volatile private var lastLiveMahHr: Float = -1f
+  @Volatile private var baselinesLoadedFromDisk: Boolean = false
+  @Volatile private var lastCollectedProfile: EnergyProfile? = null
+
+  fun lastEnergyProfileOrNull(): EnergyProfile? = lastCollectedProfile
+
+  /**
+   * Чистая тестируемая функция расчёта энергопотребления KidsGuard по текущему режиму и ресурсам
+   * с явной оценкой относительно нормы (В норме / Повышен / Превышение нормы).
+   */
+  internal fun computeEnergyProfile(
+    liveStreamActive: Boolean,
+    parentWatchingActive: Boolean,
+    gpsSatelliteEnabled: Boolean,
+    networkLocationEnabled: Boolean,
+    dnsVpnActive: Boolean,
+    cpuPercent1m: Float,
+    moduleSnapshot: ModuleActivitySnapshot,
+    systemReading: Reading?,
+    batteryCapacityMah: Int = 4500,
+    isCharging: Boolean = false,
+    prevIdlePctHr: Float = -1f,
+    prevIdleMahHr: Float = -1f,
+    prevViewPctHr: Float = -1f,
+    prevViewMahHr: Float = -1f,
+    prevLivePctHr: Float = -1f,
+    prevLiveMahHr: Float = -1f
+  ): EnergyProfile {
+    val cap = batteryCapacityMah.coerceIn(3000, 7000)
+    val mode = when {
+      liveStreamActive -> OperatingMode.LIVE_SCREEN
+      parentWatchingActive -> OperatingMode.PARENT_VIEW
+      else -> OperatingMode.IDLE
+    }
+
+    val safeCpu = cpuPercent1m.coerceIn(0f, 100f)
+    val winScale = (60f / moduleSnapshot.windowSeconds.coerceIn(10, 60).toFloat()).coerceIn(1f, 6f)
+    val screenRate = moduleSnapshot.screenCapturesPerMin * winScale
+    val gpsRate = moduleSnapshot.gpsFixesPerMin * winScale
+    val netRate = moduleSnapshot.networkPacketsPerMin * winScale
+    val a11yRate = moduleSnapshot.a11yEventsPerMin * winScale
+    val bgRate = moduleSnapshot.bgTicksPerMin * winScale
+
+    // Физическая модель базового + активного расхода по 5 подсистемам (мА):
+    val rawScreenMah = when {
+      liveStreamActive -> (65f + (screenRate * 1.8f).coerceAtMost(140f) + (safeCpu * 4.5f).coerceAtMost(95f))
+      screenRate > 0f -> (screenRate * 1.4f).coerceAtMost(35f)
+      else -> 0f
+    }
+    val rawGpsMah = when {
+      gpsSatelliteEnabled -> (32f + (gpsRate * 6f).coerceAtMost(55f))
+      networkLocationEnabled && gpsRate > 0f -> (5f + (gpsRate * 2.5f).coerceAtMost(15f))
+      networkLocationEnabled -> 3.5f
+      else -> 0f
+    }
+    val rawNetMah = (
+      (if (mode == OperatingMode.IDLE) 4.5f else 11f) +
+        (netRate * 0.22f).coerceAtMost(42f)
+      )
+    val rawControlMah = (
+      3.5f +
+        (a11yRate * 0.08f).coerceAtMost(24f) +
+        (bgRate * 0.4f).coerceAtMost(14f) +
+        (if (!liveStreamActive) (safeCpu * 2.2f).coerceAtMost(55f) else 6f)
+      )
+    val rawDnsMah = if (dnsVpnActive) 5.5f else 0f
+
+    val modelTotalMah = (rawScreenMah + rawGpsMah + rawNetMah + rawControlMah + rawDnsMah).coerceAtLeast(4f)
+
+    // Если системный счётчик UidHealthStats дал реальный мА/ч в спокойном окне — калибруем им,
+    // но во время LIVE-стрима (мгновенная нагрузка) учитываем свежий пик, т.к. UidHealthStats усредняет за часы.
+    val (finalTotalMah, sourceLabel) = when {
+      systemReading != null && systemReading.mahPerHour > 1f && mode == OperatingMode.IDLE -> {
+        val blended = ((systemReading.mahPerHour * 0.7f) + (modelTotalMah * 0.3f)).coerceIn(3f, 260f)
+        blended to "HealthStats+CPU"
+      }
+      systemReading != null && systemReading.mahPerHour > 1f -> {
+        val peakAware = maxOf(systemReading.mahPerHour, modelTotalMah).coerceIn(5f, 480f)
+        peakAware to "HealthStats+LIVE"
+      }
+      else -> modelTotalMah.coerceIn(4f, 480f) to "CPU+Modules"
+    }
+
+    val scale = (finalTotalMah / modelTotalMah).coerceIn(0.25f, 3.0f)
+    val breakdown = ResourceBreakdown(
+      screenMah = (rawScreenMah * scale).coerceAtLeast(0f),
+      gpsMah = (rawGpsMah * scale).coerceAtLeast(0f),
+      networkMah = (rawNetMah * scale).coerceAtLeast(0f),
+      controlMah = (rawControlMah * scale).coerceAtLeast(0f),
+      dnsMah = (rawDnsMah * scale).coerceAtLeast(0f)
+    )
+
+    val totalPctPerHour = ((finalTotalMah / cap.toFloat()) * 100f).coerceIn(0.1f, 20f)
+    val normMaxMah = (mode.normMaxPctPerHour / 100f) * cap.toFloat()
+
+    val normStatus = when {
+      totalPctPerHour > mode.elevatedMaxPctPerHour || safeCpu > mode.elevatedMaxCpuPct -> NormStatus.OVER_NORM
+      totalPctPerHour > mode.normMaxPctPerHour || safeCpu > mode.normMaxCpuPct -> NormStatus.ELEVATED
+      else -> NormStatus.OK
+    }
+
+    val nextIdlePct = if (mode == OperatingMode.IDLE) totalPctPerHour else prevIdlePctHr
+    val nextIdleMah = if (mode == OperatingMode.IDLE) finalTotalMah else prevIdleMahHr
+    val nextViewPct = if (mode == OperatingMode.PARENT_VIEW) totalPctPerHour else prevViewPctHr
+    val nextViewMah = if (mode == OperatingMode.PARENT_VIEW) finalTotalMah else prevViewMahHr
+    val nextLivePct = if (mode == OperatingMode.LIVE_SCREEN) totalPctPerHour else prevLivePctHr
+    val nextLiveMah = if (mode == OperatingMode.LIVE_SCREEN) finalTotalMah else prevLiveMahHr
+
+    return EnergyProfile(
+      mode = mode,
+      totalMahPerHour = finalTotalMah,
+      totalPercentPerHour = totalPctPerHour,
+      normMaxPercentPerHour = mode.normMaxPctPerHour,
+      normMaxMahPerHour = normMaxMah,
+      cpuPercent1m = safeCpu,
+      normStatus = normStatus,
+      breakdown = breakdown,
+      idlePctPerHour = nextIdlePct,
+      idleMahPerHour = nextIdleMah,
+      parentViewPctPerHour = nextViewPct,
+      parentViewMahPerHour = nextViewMah,
+      liveScreenPctPerHour = nextLivePct,
+      liveScreenMahPerHour = nextLiveMah,
+      batteryCapacityMah = cap,
+      isCharging = isCharging,
+      measurementSource = sourceLabel
+    )
+  }
+
+  private fun ensureBaselinesLoaded(context: Context) {
+    if (baselinesLoadedFromDisk) return
+    try {
+      val p = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+      lastIdlePctHr = p.getFloat(KEY_IDLE_PCT_HR, -1f)
+      lastIdleMahHr = p.getFloat(KEY_IDLE_MAH_HR, -1f)
+      lastViewPctHr = p.getFloat(KEY_VIEW_PCT_HR, -1f)
+      lastViewMahHr = p.getFloat(KEY_VIEW_MAH_HR, -1f)
+      lastLivePctHr = p.getFloat(KEY_LIVE_PCT_HR, -1f)
+      lastLiveMahHr = p.getFloat(KEY_LIVE_MAH_HR, -1f)
+      baselinesLoadedFromDisk = true
+    } catch (_: Exception) {}
+  }
+
+  private fun estimateBatteryCapacityMah(context: Context): Int {
+    return try {
+      val bm = context.getSystemService(BatteryManager::class.java)
+      val counter = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER) ?: -1
+      val level = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
+      if (counter > 0 && level in 5..100) {
+        (((counter / 1000.0) / (level / 100.0)).roundToInt()).coerceIn(3000, 7000)
+      } else {
+        4500
+      }
+    } catch (_: Exception) {
+      4500
+    }
+  }
+
+  fun collectEnergyProfile(
+    context: Context,
+    liveStreamActive: Boolean,
+    parentWatchingActive: Boolean,
+    gpsSatelliteEnabled: Boolean,
+    networkLocationEnabled: Boolean,
+    dnsVpnActive: Boolean,
+    systemReading: Reading? = read(context),
+    cpuPercent1m: Float = measureProcessCpuPercent1m()
+  ): EnergyProfile {
+    ensureBaselinesLoaded(context)
+    val modSnap = readModuleActivitySnapshot()
+    val cap = estimateBatteryCapacityMah(context)
+    val charging = isCharging(context)
+    val profile = computeEnergyProfile(
+      liveStreamActive = liveStreamActive,
+      parentWatchingActive = parentWatchingActive,
+      gpsSatelliteEnabled = gpsSatelliteEnabled,
+      networkLocationEnabled = networkLocationEnabled,
+      dnsVpnActive = dnsVpnActive,
+      cpuPercent1m = cpuPercent1m,
+      moduleSnapshot = modSnap,
+      systemReading = systemReading,
+      batteryCapacityMah = cap,
+      isCharging = charging,
+      prevIdlePctHr = lastIdlePctHr,
+      prevIdleMahHr = lastIdleMahHr,
+      prevViewPctHr = lastViewPctHr,
+      prevViewMahHr = lastViewMahHr,
+      prevLivePctHr = lastLivePctHr,
+      prevLiveMahHr = lastLiveMahHr
+    )
+    lastIdlePctHr = profile.idlePctPerHour
+    lastIdleMahHr = profile.idleMahPerHour
+    lastViewPctHr = profile.parentViewPctPerHour
+    lastViewMahHr = profile.parentViewMahPerHour
+    lastLivePctHr = profile.liveScreenPctPerHour
+    lastLiveMahHr = profile.liveScreenMahPerHour
+    lastCollectedProfile = profile
+    try {
+      context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+        .putFloat(KEY_IDLE_PCT_HR, lastIdlePctHr)
+        .putFloat(KEY_IDLE_MAH_HR, lastIdleMahHr)
+        .putFloat(KEY_VIEW_PCT_HR, lastViewPctHr)
+        .putFloat(KEY_VIEW_MAH_HR, lastViewMahHr)
+        .putFloat(KEY_LIVE_PCT_HR, lastLivePctHr)
+        .putFloat(KEY_LIVE_MAH_HR, lastLiveMahHr)
+        .apply()
+    } catch (_: Exception) {}
+    return profile
+  }
 }

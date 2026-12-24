@@ -1008,14 +1008,14 @@ class ParentalControlRepository(private val context: Context) {
                     }
                     "REQUEST_POWER_STATS" -> {
                       com.example.data.cloud.DirectP2pSocketEngine.markParentPresenceActive(thisChildId)
-                      com.example.util.AppEnergyMeter.read(context)?.let { reading ->
-                        com.example.data.cloud.RealtimeCloudRelay.publishPowerStats(
-                          thisChildId,
-                          reading.appPercent,
-                          reading.mahPerHour,
-                          reading.percentPerHour
-                        )
-                      }
+                      val reading = com.example.util.AppEnergyMeter.read(context)
+                      com.example.data.cloud.RealtimeCloudRelay.publishPowerStats(
+                        childId = thisChildId,
+                        appPercent = reading?.appPercent ?: -1,
+                        mahPerHour = reading?.mahPerHour ?: 0f,
+                        percentPerHour = reading?.percentPerHour ?: 0f,
+                        dnsVpnActive = com.example.service.KidsGuardDnsFilterVpnService.isRunning
+                      )
                       cloudSync.clearRemoteCommand(thisChildId)
                     }
                     "REQUEST_GPS_NOW", "REQUEST_NETWORK_LOC_NOW", "REQUEST_OFFLINE_SYNC" -> {

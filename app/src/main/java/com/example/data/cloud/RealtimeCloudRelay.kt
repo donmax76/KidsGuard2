@@ -3548,18 +3548,59 @@ object RealtimeCloudRelay {
     gpsAccuracyMeters: Int = 0,
     gpsFixAgeSec: Int = -1,
     networkType: String = "",
-    dnsVpnActive: Boolean = false
+    dnsVpnActive: Boolean = false,
+    energyProfile: com.example.util.AppEnergyMeter.EnergyProfile? = null
   ) {
     if (DirectP2pSocketEngine.currentRole != "CHILD") return
     val rawId = if (childId > 0L) childId else 1L
     val authCode = resolveAuthoritativePairingCode(rawId)
     val canonicalId = resolveCanonicalChildId(rawId, authCode)
-    com.example.util.DeviceControlDebugger.logEvent(
-      "РАСХОД_ЭНЕРГИИ",
-      "Потребление KidsGuard #$canonicalId: $appPercent% • CPU=${if (cpuPercent1m >= 0f) "%.1f%%".format(cpuPercent1m) else "—"} • GPS=${gpsStatusCode.ifBlank { "—" }}",
-      "INFO",
-      "CHILD"
-    )
+    val ctx = DirectP2pSocketEngine.appContext
+    val resolvedProfile = energyProfile ?: if (ctx != null) {
+      try {
+        com.example.util.AppEnergyMeter.collectEnergyProfile(
+          context = ctx,
+          liveStreamActive = com.example.service.KidsGuardAccessibilityService.isLiveStreamingActiveNow(),
+          parentWatchingActive = DirectP2pSocketEngine.isParentActivelyConnected() || DirectP2pSocketEngine.isParentMapViewing(),
+          gpsSatelliteEnabled = com.example.location.LiveLocationTracker.isGpsTrackingAllowed,
+          networkLocationEnabled = com.example.location.LiveLocationTracker.isNetworkLocationAllowed,
+          dnsVpnActive = dnsVpnActive || com.example.service.KidsGuardDnsFilterVpnService.isRunning
+        )
+      } catch (_: Exception) {
+        null
+      }
+    } else null
+
+    val effMahPerHour = resolvedProfile?.totalMahPerHour ?: mahPerHour
+    val effPctPerHour = resolvedProfile?.totalPercentPerHour ?: percentPerHour
+    val effCpu = resolvedProfile?.cpuPercent1m ?: cpuPercent1m
+    val effAppPct = when {
+      appPercent in 0..100 -> appPercent
+      resolvedProfile != null -> resolvedProfile.totalPercentPerHour.toInt().coerceIn(0, 100)
+      else -> -1
+    }
+
+    if (resolvedProfile != null) {
+      val logStatus = when (resolvedProfile.normStatus) {
+        com.example.util.AppEnergyMeter.NormStatus.OK -> "INFO"
+        com.example.util.AppEnergyMeter.NormStatus.ELEVATED -> "WARNING"
+        com.example.util.AppEnergyMeter.NormStatus.OVER_NORM -> "WARNING"
+      }
+      val summary = resolvedProfile.formatLogSummary(canonicalId)
+      if (resolvedProfile.normStatus == com.example.util.AppEnergyMeter.NormStatus.OVER_NORM) {
+        com.example.util.DeviceControlDebugger.logEventImmediate("РАСХОД_ЭНЕРГИИ", summary, logStatus, "CHILD")
+      } else {
+        com.example.util.DeviceControlDebugger.logEvent("РАСХОД_ЭНЕРГИИ", summary, logStatus, "CHILD")
+      }
+    } else {
+      com.example.util.DeviceControlDebugger.logEvent(
+        "РАСХОД_ЭНЕРГИИ",
+        "Потребление KidsGuard #$canonicalId: $effAppPct% • CPU=${if (effCpu >= 0f) "%.1f%%".format(effCpu) else "—"} • GPS=${gpsStatusCode.ifBlank { "—" }}",
+        "INFO",
+        "CHILD"
+      )
+    }
+
     val json = JSONObject().apply {
       put("type", "POWER_STATS")
       put("childId", rawId)
@@ -3567,10 +3608,10 @@ object RealtimeCloudRelay {
       if (authCode.isNotBlank()) {
         put("pairingCode", authCode)
       }
-      put("appEnergyPercent", appPercent)
-      put("appMahPerHour", mahPerHour.toDouble())
-      put("percentPerHour", percentPerHour.toDouble())
-      if (cpuPercent1m >= 0f) put("cpuPercent1m", cpuPercent1m.toDouble())
+      put("appEnergyPercent", effAppPct)
+      put("appMahPerHour", effMahPerHour.toDouble())
+      put("percentPerHour", effPctPerHour.toDouble())
+      if (effCpu >= 0f) put("cpuPercent1m", effCpu.toDouble())
       if (gpsStatusCode.isNotBlank()) put("gpsStatusCode", gpsStatusCode)
       if (gpsStatusLabel.isNotBlank()) put("gpsStatusLabel", gpsStatusLabel)
       if (gpsProvider.isNotBlank()) put("gpsProvider", gpsProvider)
@@ -3578,6 +3619,27 @@ object RealtimeCloudRelay {
       if (gpsFixAgeSec >= 0) put("gpsFixAgeSec", gpsFixAgeSec)
       if (networkType.isNotBlank()) put("networkType", networkType)
       put("dnsVpnActive", dnsVpnActive)
+      if (resolvedProfile != null) {
+        put("energyProfileV2", true)
+        put("energyMode", resolvedProfile.mode.code)
+        put("normStatus", resolvedProfile.normStatus.code)
+        put("normMaxPctPerHour", resolvedProfile.normMaxPercentPerHour.toDouble())
+        put("normMaxMahPerHour", resolvedProfile.normMaxMahPerHour.toDouble())
+        put("idlePctPerHour", resolvedProfile.idlePctPerHour.toDouble())
+        put("idleMahPerHour", resolvedProfile.idleMahPerHour.toDouble())
+        put("parentViewPctPerHour", resolvedProfile.parentViewPctPerHour.toDouble())
+        put("parentViewMahPerHour", resolvedProfile.parentViewMahPerHour.toDouble())
+        put("liveScreenPctPerHour", resolvedProfile.liveScreenPctPerHour.toDouble())
+        put("liveScreenMahPerHour", resolvedProfile.liveScreenMahPerHour.toDouble())
+        put("screenMah", resolvedProfile.breakdown.screenMah.toDouble())
+        put("gpsMah", resolvedProfile.breakdown.gpsMah.toDouble())
+        put("networkMah", resolvedProfile.breakdown.networkMah.toDouble())
+        put("controlMah", resolvedProfile.breakdown.controlMah.toDouble())
+        put("dnsMah", resolvedProfile.breakdown.dnsMah.toDouble())
+        put("batteryCapacityMah", resolvedProfile.batteryCapacityMah)
+        put("isCharging", resolvedProfile.isCharging)
+        put("measurementSource", resolvedProfile.measurementSource)
+      }
       put("timestamp", System.currentTimeMillis())
     }
     DirectP2pSocketEngine.publishTcpSocketPacket(

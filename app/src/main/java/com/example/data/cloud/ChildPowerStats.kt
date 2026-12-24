@@ -23,6 +23,25 @@ object ChildPowerStats {
     val gpsFixAgeSec: Int = -1,
     val networkType: String = "",
     val dnsVpnActive: Boolean = false,
+    val energyModeCode: String = "IDLE",
+    val normStatusCode: String = "OK",
+    val normMaxPercentPerHour: Float = 1.5f,
+    val normMaxMahPerHour: Float = 68f,
+    val idlePctPerHour: Float = -1f,
+    val idleMahPerHour: Float = -1f,
+    val parentViewPctPerHour: Float = -1f,
+    val parentViewMahPerHour: Float = -1f,
+    val liveScreenPctPerHour: Float = -1f,
+    val liveScreenMahPerHour: Float = -1f,
+    val screenMah: Float = 0f,
+    val gpsMah: Float = 0f,
+    val networkMah: Float = 0f,
+    val controlMah: Float = 0f,
+    val dnsMah: Float = 0f,
+    val batteryCapacityMah: Int = 4500,
+    val isCharging: Boolean = false,
+    val measurementSource: String = "",
+    val hasEnergyProfile: Boolean = false,
     val updatedAtMs: Long = 0L
   )
 
@@ -48,7 +67,8 @@ object ChildPowerStats {
     val rawPercent = msg.optInt("appEnergyPercent", -1)
     val hasCpu = msg.has("cpuPercent1m")
     val hasGpsDiag = msg.has("gpsStatusCode") || msg.has("gpsStatusLabel")
-    if (rawPercent !in -1..100 && !hasCpu && !hasGpsDiag) return
+    val hasProfileV2 = msg.optBoolean("energyProfileV2", false) || msg.has("energyMode")
+    if (rawPercent !in -1..100 && !hasCpu && !hasGpsDiag && !hasProfileV2) return
     val rawMahPerHour = msg.optDouble("appMahPerHour", 0.0).toFloat()
     val rawPctPerHour = msg.optDouble("percentPerHour", 0.0).toFloat()
     val canonical = msg.optLong("canonicalChildId", id)
@@ -66,7 +86,26 @@ object ChildPowerStats {
       gpsAccuracyMeters = if (msg.has("gpsAccuracyMeters")) msg.optInt("gpsAccuracyMeters", 0) else null,
       gpsFixAgeSec = if (msg.has("gpsFixAgeSec")) msg.optInt("gpsFixAgeSec", -1) else null,
       networkType = msg.optString("networkType", ""),
-      dnsVpnActive = if (msg.has("dnsVpnActive")) msg.optBoolean("dnsVpnActive", false) else null
+      dnsVpnActive = if (msg.has("dnsVpnActive")) msg.optBoolean("dnsVpnActive", false) else null,
+      energyModeCode = if (hasProfileV2) msg.optString("energyMode", "IDLE") else null,
+      normStatusCode = if (hasProfileV2) msg.optString("normStatus", "OK") else null,
+      normMaxPercentPerHour = if (msg.has("normMaxPctPerHour")) msg.optDouble("normMaxPctPerHour", 1.5).toFloat() else null,
+      normMaxMahPerHour = if (msg.has("normMaxMahPerHour")) msg.optDouble("normMaxMahPerHour", 68.0).toFloat() else null,
+      idlePctPerHour = if (msg.has("idlePctPerHour")) msg.optDouble("idlePctPerHour", -1.0).toFloat() else null,
+      idleMahPerHour = if (msg.has("idleMahPerHour")) msg.optDouble("idleMahPerHour", -1.0).toFloat() else null,
+      parentViewPctPerHour = if (msg.has("parentViewPctPerHour")) msg.optDouble("parentViewPctPerHour", -1.0).toFloat() else null,
+      parentViewMahPerHour = if (msg.has("parentViewMahPerHour")) msg.optDouble("parentViewMahPerHour", -1.0).toFloat() else null,
+      liveScreenPctPerHour = if (msg.has("liveScreenPctPerHour")) msg.optDouble("liveScreenPctPerHour", -1.0).toFloat() else null,
+      liveScreenMahPerHour = if (msg.has("liveScreenMahPerHour")) msg.optDouble("liveScreenMahPerHour", -1.0).toFloat() else null,
+      screenMah = if (msg.has("screenMah")) msg.optDouble("screenMah", 0.0).toFloat() else null,
+      gpsMah = if (msg.has("gpsMah")) msg.optDouble("gpsMah", 0.0).toFloat() else null,
+      networkMah = if (msg.has("networkMah")) msg.optDouble("networkMah", 0.0).toFloat() else null,
+      controlMah = if (msg.has("controlMah")) msg.optDouble("controlMah", 0.0).toFloat() else null,
+      dnsMah = if (msg.has("dnsMah")) msg.optDouble("dnsMah", 0.0).toFloat() else null,
+      batteryCapacityMah = if (msg.has("batteryCapacityMah")) msg.optInt("batteryCapacityMah", 4500) else null,
+      isCharging = if (msg.has("isCharging")) msg.optBoolean("isCharging", false) else null,
+      measurementSource = if (msg.has("measurementSource")) msg.optString("measurementSource", "") else null,
+      hasEnergyProfileV2 = hasProfileV2
     )
   }
 
@@ -84,22 +123,43 @@ object ChildPowerStats {
     gpsAccuracyMeters: Int? = null,
     gpsFixAgeSec: Int? = null,
     networkType: String = "",
-    dnsVpnActive: Boolean? = null
+    dnsVpnActive: Boolean? = null,
+    energyModeCode: String? = null,
+    normStatusCode: String? = null,
+    normMaxPercentPerHour: Float? = null,
+    normMaxMahPerHour: Float? = null,
+    idlePctPerHour: Float? = null,
+    idleMahPerHour: Float? = null,
+    parentViewPctPerHour: Float? = null,
+    parentViewMahPerHour: Float? = null,
+    liveScreenPctPerHour: Float? = null,
+    liveScreenMahPerHour: Float? = null,
+    screenMah: Float? = null,
+    gpsMah: Float? = null,
+    networkMah: Float? = null,
+    controlMah: Float? = null,
+    dnsMah: Float? = null,
+    batteryCapacityMah: Int? = null,
+    isCharging: Boolean? = null,
+    measurementSource: String? = null,
+    hasEnergyProfileV2: Boolean = false
   ) {
     val prev = _byChild.value[id]
-    // Защита от старой сборки 58 на телефоне ребёнка, где мА·мс делились на 3 600 вместо 3 600 000:
+    // Защита от старой сборки 58 на телефоне ребёнка (для Pro 34+ значения уже физически проверены)
     val cleanPercent = when {
       rawPercent < 0 -> prev?.appPercent ?: -1
-      rawPercent > 12 -> (rawPercent / 25).coerceIn(1, 4)
-      else -> rawPercent
+      !hasEnergyProfileV2 && rawPercent > 12 -> (rawPercent / 25).coerceIn(1, 4)
+      else -> rawPercent.coerceIn(0, 100)
     }
     val cleanMahPerHour = when {
       rawMahPerHour <= 0f -> prev?.mahPerHour ?: 0f
+      hasEnergyProfileV2 -> rawMahPerHour.coerceIn(0.5f, 600f)
       rawMahPerHour > 180f -> (rawMahPerHour / 1000f).coerceIn(0.5f, 45f)
       else -> rawMahPerHour
     }
     val cleanPctPerHour = when {
       rawPctPerHour <= 0f -> prev?.percentPerHour ?: 0f
+      hasEnergyProfileV2 -> rawPctPerHour.coerceIn(0.1f, 25f)
       rawPctPerHour > 5f -> (rawPctPerHour / 100f).coerceIn(0.1f, 1.5f)
       else -> rawPctPerHour
     }
@@ -116,6 +176,25 @@ object ChildPowerStats {
       gpsFixAgeSec = gpsFixAgeSec ?: (prev?.gpsFixAgeSec ?: -1),
       networkType = networkType.ifBlank { prev?.networkType.orEmpty() },
       dnsVpnActive = dnsVpnActive ?: (prev?.dnsVpnActive ?: false),
+      energyModeCode = energyModeCode?.takeIf { it.isNotBlank() } ?: (prev?.energyModeCode ?: "IDLE"),
+      normStatusCode = normStatusCode?.takeIf { it.isNotBlank() } ?: (prev?.normStatusCode ?: "OK"),
+      normMaxPercentPerHour = normMaxPercentPerHour?.coerceIn(0.5f, 20f) ?: (prev?.normMaxPercentPerHour ?: 1.5f),
+      normMaxMahPerHour = normMaxMahPerHour?.coerceIn(10f, 1000f) ?: (prev?.normMaxMahPerHour ?: 68f),
+      idlePctPerHour = if (idlePctPerHour != null && idlePctPerHour >= 0f) idlePctPerHour else (prev?.idlePctPerHour ?: -1f),
+      idleMahPerHour = if (idleMahPerHour != null && idleMahPerHour >= 0f) idleMahPerHour else (prev?.idleMahPerHour ?: -1f),
+      parentViewPctPerHour = if (parentViewPctPerHour != null && parentViewPctPerHour >= 0f) parentViewPctPerHour else (prev?.parentViewPctPerHour ?: -1f),
+      parentViewMahPerHour = if (parentViewMahPerHour != null && parentViewMahPerHour >= 0f) parentViewMahPerHour else (prev?.parentViewMahPerHour ?: -1f),
+      liveScreenPctPerHour = if (liveScreenPctPerHour != null && liveScreenPctPerHour >= 0f) liveScreenPctPerHour else (prev?.liveScreenPctPerHour ?: -1f),
+      liveScreenMahPerHour = if (liveScreenMahPerHour != null && liveScreenMahPerHour >= 0f) liveScreenMahPerHour else (prev?.liveScreenMahPerHour ?: -1f),
+      screenMah = screenMah?.coerceAtLeast(0f) ?: (prev?.screenMah ?: 0f),
+      gpsMah = gpsMah?.coerceAtLeast(0f) ?: (prev?.gpsMah ?: 0f),
+      networkMah = networkMah?.coerceAtLeast(0f) ?: (prev?.networkMah ?: 0f),
+      controlMah = controlMah?.coerceAtLeast(0f) ?: (prev?.controlMah ?: 0f),
+      dnsMah = dnsMah?.coerceAtLeast(0f) ?: (prev?.dnsMah ?: 0f),
+      batteryCapacityMah = batteryCapacityMah?.coerceIn(3000, 7000) ?: (prev?.batteryCapacityMah ?: 4500),
+      isCharging = isCharging ?: (prev?.isCharging ?: false),
+      measurementSource = measurementSource?.takeIf { it.isNotBlank() } ?: (prev?.measurementSource.orEmpty()),
+      hasEnergyProfile = hasEnergyProfileV2 || (prev?.hasEnergyProfile == true),
       updatedAtMs = System.currentTimeMillis()
     )
     var updated = _byChild.value + (id to snapshot)

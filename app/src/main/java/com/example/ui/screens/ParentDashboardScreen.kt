@@ -454,6 +454,194 @@ fun ParentDashboardScreen(
       }
     }
 
+    // Pro 34: Визуальная карточка реального энергопотребления KidsGuard (нормы, Покой vs Просмотр/LIVE, разбивка по ресурсам)
+    if (hasChildren && currentChild != null) {
+      val powerSnap = childPowerStats[currentChild.id]
+      if (powerSnap != null && (powerSnap.hasEnergyProfile || powerSnap.percentPerHour > 0f || powerSnap.cpuPercent1m >= 0f)) {
+        item {
+          var isEnergyExpanded by remember(currentChild.id) { mutableStateOf(false) }
+          val modeEnum = com.example.util.AppEnergyMeter.OperatingMode.fromCode(powerSnap.energyModeCode)
+          val normEnum = com.example.util.AppEnergyMeter.NormStatus.fromCode(powerSnap.normStatusCode)
+          val normColor = when (normEnum) {
+            com.example.util.AppEnergyMeter.NormStatus.OK -> EmeraldShieldLight
+            com.example.util.AppEnergyMeter.NormStatus.ELEVATED -> AmberWarning
+            com.example.util.AppEnergyMeter.NormStatus.OVER_NORM -> RoseLock
+          }
+          val normBadgeText = when (normEnum) {
+            com.example.util.AppEnergyMeter.NormStatus.OK -> "✅ В норме"
+            com.example.util.AppEnergyMeter.NormStatus.ELEVATED -> "⚠️ Повышен"
+            com.example.util.AppEnergyMeter.NormStatus.OVER_NORM -> "🔴 Превышение нормы"
+          }
+          val curPctHr = powerSnap.percentPerHour.coerceAtLeast(0f)
+          val curMah = powerSnap.mahPerHour.coerceAtLeast(0f)
+          val normMaxPct = powerSnap.normMaxPercentPerHour.coerceAtLeast(0.5f)
+          val normRatio = (curPctHr / normMaxPct).coerceIn(0.03f, 1.0f)
+          val cpuLabel = if (powerSnap.cpuPercent1m >= 0f) "%.1f%%".format(java.util.Locale.US, powerSnap.cpuPercent1m) else "—"
+          val idleStr = if (powerSnap.idlePctPerHour >= 0f) "%.1f%%/ч".format(java.util.Locale.US, powerSnap.idlePctPerHour) else "—"
+          val viewStr = if (powerSnap.parentViewPctPerHour >= 0f) "%.1f%%/ч".format(java.util.Locale.US, powerSnap.parentViewPctPerHour) else "—"
+          val liveStr = if (powerSnap.liveScreenPctPerHour >= 0f) "%.1f%%/ч".format(java.util.Locale.US, powerSnap.liveScreenPctPerHour) else "—"
+          val capMah = powerSnap.batteryCapacityMah.coerceIn(3000, 7000).toFloat()
+
+          Card(
+            modifier = Modifier
+              .fillMaxWidth()
+              .clickable { isEnergyExpanded = !isEnergyExpanded },
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = Slate900),
+            border = androidx.compose.foundation.BorderStroke(
+              1.dp,
+              normColor.copy(alpha = if (normEnum == com.example.util.AppEnergyMeter.NormStatus.OK) 0.35f else 0.7f)
+            )
+          ) {
+            Column(
+              modifier = Modifier.padding(14.dp),
+              verticalArrangement = Arrangement.spacedBy(7.dp)
+            ) {
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+              ) {
+                Text(
+                  text = "⚡ Расход батареи KidsGuard",
+                  color = Color.White,
+                  fontWeight = FontWeight.Bold,
+                  fontSize = 13.sp,
+                  modifier = Modifier.weight(1f)
+                )
+                Row(
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                  Text(
+                    text = normBadgeText,
+                    color = normColor,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold
+                  )
+                  Text(
+                    text = if (isEnergyExpanded) "▲" else "▼",
+                    color = Slate400,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold
+                  )
+                }
+              }
+
+              // Главная сводка: текущий режим, реальный расход vs норма, CPU
+              val chargeSuffix = if (powerSnap.isCharging) " • ⚡ зарядка" else ""
+              Text(
+                text = "Режим: ${modeEnum.labelRu}$chargeSuffix • Сейчас: ${"%.1f".format(java.util.Locale.US, curPctHr)}%/ч (${curMah.toInt()} мА) • Норма ≤ ${"%.1f".format(java.util.Locale.US, normMaxPct)}%/ч • CPU $cpuLabel",
+                color = Slate200,
+                fontSize = 11.5.sp,
+                lineHeight = 15.sp
+              )
+
+              // Визуальная шкала относительно нормы
+              Box(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .height(6.dp)
+                  .clip(RoundedCornerShape(4.dp))
+                  .background(Slate800)
+              ) {
+                Box(
+                  modifier = Modifier
+                    .fillMaxWidth(normRatio)
+                    .height(6.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(normColor)
+                )
+              }
+
+              // Сравнение режимов: Покой / Просмотр родителя / Живой экран LIVE
+              Text(
+                text = "🌙 Покой: $idleStr (≤1.5%)  •  👁️ Просмотр: $viewStr (≤3.5%)  •  📺 LIVE: $liveStr (≤8.0%)",
+                color = CyanLight,
+                fontSize = 10.5.sp,
+                lineHeight = 14.sp
+              )
+
+              androidx.compose.animation.AnimatedVisibility(visible = isEnergyExpanded) {
+                val breakdownRows = listOf(
+                  Triple("📺 Экран / Живой просмотр (LIVE)", powerSnap.screenMah, RoseLock),
+                  Triple("🛰️ GPS / Геолокация", powerSnap.gpsMah, AmberWarning),
+                  Triple("🌐 Сеть (MQTT / Firebase / LAN)", powerSnap.networkMah, CyanLight),
+                  Triple("🛡️ Контроль программ (A11y / Фон)", powerSnap.controlMah, EmeraldShieldLight),
+                  Triple("🔒 DNS-фильтр сайтов (VPN)", powerSnap.dnsMah, Slate200)
+                )
+                val maxResMah = breakdownRows.maxOfOrNull { it.second }?.coerceAtLeast(10f) ?: 10f
+                val topRes = breakdownRows.maxByOrNull { it.second }
+
+                Column(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Slate800.copy(alpha = 0.72f))
+                    .padding(10.dp),
+                  verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                  Text(
+                    text = "Потребление по ресурсам (ёмкость ~${capMah.toInt()} мА·ч):",
+                    color = Color.White,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold
+                  )
+                  breakdownRows.forEach { (label, mah, barColor) ->
+                    val resPctHr = (mah / capMah) * 100f
+                    val frac = (mah / maxResMah).coerceIn(0.02f, 1f)
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                      Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                      ) {
+                        Text(
+                          text = label,
+                          color = Slate200,
+                          fontSize = 10.5.sp,
+                          modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                          text = "${mah.toInt()} мА (${"%.2f".format(java.util.Locale.US, resPctHr)}%/ч)",
+                          color = if (mah >= 30f) barColor else Slate200,
+                          fontSize = 10.5.sp,
+                          fontWeight = FontWeight.SemiBold
+                        )
+                      }
+                      Box(
+                        modifier = Modifier
+                          .fillMaxWidth()
+                          .height(4.dp)
+                          .clip(RoundedCornerShape(3.dp))
+                          .background(Slate900)
+                      ) {
+                        Box(
+                          modifier = Modifier
+                            .fillMaxWidth(if (mah <= 0.1f) 0f else frac)
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(barColor.copy(alpha = 0.85f))
+                        )
+                      }
+                    }
+                  }
+                  if (topRes != null && topRes.second > 0.5f) {
+                    Text(
+                      text = "Главный потребитель сейчас: ${topRes.first} (${topRes.second.toInt()} мА). История расхода также сохраняется в журнале диагностики (РАСХОД_ЭНЕРГИИ).",
+                      color = EmeraldShieldLight,
+                      fontSize = 10.sp,
+                      lineHeight = 13.5.sp
+                    )
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
     // REAL-TIME TAMPER & LOCK HEALTH WARNING BANNER
     if (hasChildren && currentChild != null && activeChildPerms != null) {
       val waitingForUnlockAfterReboot = activeChildPerms.waitingForFirstUnlock

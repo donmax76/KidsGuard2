@@ -1847,4 +1847,102 @@ class XiaomiStabilityPro19Test {
     assertEquals(setOf(tiktok, twitch), emptyTargeted.effectiveBlockedPackages)
     assertEquals(setOf(twitch), emptyTargeted.protectedFromUnblock)
   }
+
+  @Test
+  fun pro34BinaryTombstoneParserAndEnergyNormProfilerWork() {
+    // 1. Binary Android 16 HyperOS Tombstone protobuf with raw garbage control bytes NEVER produces garbled output
+    val rawGarbageHeader = byteArrayOf(0x0A, 0x4C) +
+      "Redmi/dew_ru/dew:16/BP2A.250605.031.A3/OS3.0.306.0.WBNRUXM:user/release-keys".toByteArray() +
+      byteArrayOf(0x12, 0x22, 0x00, 0x1B, 0x08, 0x02) +
+      "2026-12-24 01:02:35.652468960+0400".toByteArray() +
+      byteArrayOf(0x00, 0x01, 0x05, 0x1A, 0x10) +
+      "u:r:untrusted_app:s0".toByteArray()
+    // Without signal/lib info -> returns null (falls back to clean Russian text, NEVER binary garbage!)
+    assertNull(
+      com.example.util.XiaomiDiagnosticsHelper.extractCrashSummaryFromExitBytes(5, rawGarbageHeader)
+    )
+
+    // With signal + .so + abort message inside binary Tombstone -> extracts clean human-readable summary
+    val binaryWithCrash = rawGarbageHeader +
+      byteArrayOf(0x00, 0x12, 0x07) + "SIGABRT".toByteArray() +
+      byteArrayOf(0x00, 0x1A, 0x0A) + "libgrpc.so".toByteArray() +
+      byteArrayOf(0x00, 0x22, 0x1F) + "Abort message: Check failed: ok".toByteArray() +
+      byteArrayOf(0x00, 0x00)
+    val parsedNative = com.example.util.XiaomiDiagnosticsHelper.extractCrashSummaryFromExitBytes(5, binaryWithCrash)
+    assertNotNull(parsedNative)
+    assertTrue(parsedNative!!.contains("SIGABRT"))
+    assertTrue(parsedNative.contains("libgrpc.so"))
+    assertTrue(parsedNative.contains("Check failed"))
+    assertFalse("Parsed native summary must never contain control bytes", parsedNative.any { it.code < 0x20 })
+
+    // 2. Energy norm profiler: IDLE low load -> OK (<= 1.5%/h)
+    val idleMod = com.example.util.AppEnergyMeter.ModuleActivitySnapshot(
+      networkPacketsPerMin = 4,
+      a11yEventsPerMin = 6,
+      bgTicksPerMin = 1,
+      gpsFixesPerMin = 0,
+      screenCapturesPerMin = 0,
+      windowSeconds = 60
+    )
+    val idleOk = com.example.util.AppEnergyMeter.computeEnergyProfile(
+      liveStreamActive = false,
+      parentWatchingActive = false,
+      gpsSatelliteEnabled = false,
+      networkLocationEnabled = false,
+      dnsVpnActive = true,
+      cpuPercent1m = 0.7f,
+      moduleSnapshot = idleMod,
+      systemReading = null,
+      batteryCapacityMah = 4500
+    )
+    assertEquals(com.example.util.AppEnergyMeter.OperatingMode.IDLE, idleOk.mode)
+    assertEquals(com.example.util.AppEnergyMeter.NormStatus.OK, idleOk.normStatus)
+    assertTrue(idleOk.totalPercentPerHour <= 1.5f)
+    assertEquals(0f, idleOk.breakdown.screenMah, 0.01f)
+    assertEquals(0f, idleOk.breakdown.gpsMah, 0.01f)
+    assertTrue(idleOk.idlePctPerHour > 0f)
+
+    // 3. Energy norm profiler: IDLE runaway CPU / HealthStats spike -> OVER_NORM!
+    val idleSpike = com.example.util.AppEnergyMeter.computeEnergyProfile(
+      liveStreamActive = false,
+      parentWatchingActive = false,
+      gpsSatelliteEnabled = false,
+      networkLocationEnabled = false,
+      dnsVpnActive = false,
+      cpuPercent1m = 12.0f,
+      moduleSnapshot = idleMod,
+      systemReading = com.example.util.AppEnergyMeter.Reading(appPercent = 8, mahPerHour = 190f, percentPerHour = 4.2f, windowHours = 1f),
+      batteryCapacityMah = 4500
+    )
+    assertEquals(com.example.util.AppEnergyMeter.NormStatus.OVER_NORM, idleSpike.normStatus)
+    assertTrue(idleSpike.formatLogSummary(2L).contains("ПРЕВЫШЕНИЕ НОРМЫ"))
+
+    // 4. Energy norm profiler: LIVE_SCREEN active capture -> screenMah dominates, preserves IDLE baseline!
+    val liveMod = com.example.util.AppEnergyMeter.ModuleActivitySnapshot(
+      networkPacketsPerMin = 40,
+      a11yEventsPerMin = 25,
+      bgTicksPerMin = 2,
+      gpsFixesPerMin = 0,
+      screenCapturesPerMin = 30,
+      windowSeconds = 60
+    )
+    val liveProfile = com.example.util.AppEnergyMeter.computeEnergyProfile(
+      liveStreamActive = true,
+      parentWatchingActive = true,
+      gpsSatelliteEnabled = false,
+      networkLocationEnabled = true,
+      dnsVpnActive = true,
+      cpuPercent1m = 14.0f,
+      moduleSnapshot = liveMod,
+      systemReading = null,
+      batteryCapacityMah = 4500,
+      prevIdlePctHr = idleOk.idlePctPerHour,
+      prevIdleMahHr = idleOk.idleMahPerHour
+    )
+    assertEquals(com.example.util.AppEnergyMeter.OperatingMode.LIVE_SCREEN, liveProfile.mode)
+    assertEquals(com.example.util.AppEnergyMeter.NormStatus.OK, liveProfile.normStatus)
+    assertTrue("Screen capture must be top consumer during LIVE stream", liveProfile.breakdown.screenMah > liveProfile.breakdown.networkMah)
+    assertEquals(idleOk.idlePctPerHour, liveProfile.idlePctPerHour, 0.01f)
+    assertTrue(liveProfile.liveScreenPctPerHour > idleOk.idlePctPerHour)
+  }
 }

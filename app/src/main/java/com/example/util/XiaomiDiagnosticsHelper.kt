@@ -216,10 +216,17 @@ object XiaomiDiagnosticsHelper {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
     return try {
       exitInfo.traceInputStream?.use { stream ->
-        val buf = ByteArray(8192)
-        val read = stream.read(buf)
-        if (read > 0) {
-          extractCrashSummaryFromTraceText(String(buf, 0, read, Charsets.UTF_8))
+        val out = java.io.ByteArrayOutputStream()
+        val chunk = ByteArray(4096)
+        var total = 0
+        while (total < 32_768) {
+          val n = stream.read(chunk, 0, minOf(chunk.size, 32_768 - total))
+          if (n <= 0) break
+          out.write(chunk, 0, n)
+          total += n
+        }
+        if (total > 0) {
+          extractCrashSummaryFromExitBytes(exitInfo.reason, out.toByteArray())
         } else {
           null
         }
@@ -227,6 +234,91 @@ object XiaomiDiagnosticsHelper {
     } catch (_: Exception) {
       null
     }
+  }
+
+  /**
+   * Pro 34: Android 12–16 для `REASON_CRASH_NATIVE` (exit=5) отдаёт `traceInputStream`
+   * в бинарном формате Protobuf (Tombstone), а не обычным текстом UTF-8.
+   * Определяем бинарный поток и извлекаем только чистые читаемые поля (сигнал, abort, `.so`),
+   * полностью исключая вывод «кракозябр» и управляющих байт в журнал и интерфейс!
+   */
+  internal fun extractCrashSummaryFromExitBytes(reasonCode: Int, rawBytes: ByteArray): String? {
+    if (rawBytes.isEmpty()) return null
+    var nonTextCount = 0
+    val sampleLen = minOf(rawBytes.size, 512)
+    for (i in 0 until sampleLen) {
+      val b = rawBytes[i].toInt() and 0xFF
+      val isControl = b < 0x20 && b != 0x09 && b != 0x0A && b != 0x0D
+      if (isControl || b == 0x7F) nonTextCount++
+    }
+    val looksBinary = nonTextCount >= 4 || reasonCode == 5 /* REASON_CRASH_NATIVE */
+    if (!looksBinary) {
+      return extractCrashSummaryFromTraceText(String(rawBytes, Charsets.UTF_8))
+    }
+
+    // Извлекаем все чистые печатные ASCII-токены из бинарного Protobuf Tombstone
+    val printableRuns = ArrayList<String>(64)
+    val sb = StringBuilder()
+    for (byte in rawBytes) {
+      val c = byte.toInt() and 0xFF
+      if (c in 0x20..0x7E) {
+        sb.append(c.toChar())
+      } else {
+        if (sb.length >= 3) {
+          printableRuns.add(sb.toString().trim())
+        }
+        sb.setLength(0)
+      }
+    }
+    if (sb.length >= 3) printableRuns.add(sb.toString().trim())
+
+    val signalRegex = Regex("""\b(SIGSEGV|SIGABRT|SIGBUS|SIGILL|SIGFPE|SIGTRAP|SIGSYS|SIGKILL)\b""")
+    val signalName = printableRuns.firstNotNullOfOrNull { run ->
+      signalRegex.find(run)?.groupValues?.getOrNull(1)
+    }
+    val sigCodeRegex = Regex("""\b(SEGV_MAPERR|SEGV_ACCERR|SI_TKILL|SI_QUEUE|BUS_ADRALN|BUS_ADRERR|ILL_ILLOPC|FPE_INTDIV)\b""")
+    val sigCode = printableRuns.firstNotNullOfOrNull { run ->
+      sigCodeRegex.find(run)?.groupValues?.getOrNull(1)
+    }
+    val abortMsg = printableRuns.firstOrNull { run ->
+      run.length in 6..180 &&
+        !run.contains("release-keys") &&
+        !run.startsWith("u:r:") &&
+        (
+          run.contains("Abort message", ignoreCase = true) ||
+            run.contains("Check failed", ignoreCase = true) ||
+            run.contains("FORTIFY:", ignoreCase = true) ||
+            run.contains("JNI DETECTED", ignoreCase = true) ||
+            run.contains("Scudo ERROR", ignoreCase = true) ||
+            run.contains("OutOfMemory", ignoreCase = true) ||
+            run.contains("Fatal signal", ignoreCase = true)
+          )
+    }?.replace(Regex("\\s+"), " ")?.take(95)
+
+    val soRegex = Regex("""([A-Za-z0-9_.-]+\.so)\b""")
+    val allLibs = printableRuns.flatMap { run ->
+      soRegex.findAll(run).map { it.groupValues[1] }.toList()
+    }.distinct()
+    val preferredLib = allLibs.firstOrNull { lib ->
+      lib != "libc.so" && lib != "libc++.so" && lib != "libdl.so" && !lib.startsWith("ld-android")
+    } ?: allLibs.firstOrNull()
+
+    if (signalName == null && abortMsg == null && preferredLib == null) {
+      return null
+    }
+    return buildString {
+      append("Нативный сбой")
+      if (signalName != null) {
+        append(" ").append(signalName)
+        if (sigCode != null) append(" (").append(sigCode).append(")")
+      }
+      if (preferredLib != null) {
+        append(" @ ").append(preferredLib)
+      }
+      if (abortMsg != null) {
+        append(" • ").append(abortMsg)
+      }
+    }.take(210)
   }
 
   internal fun formatUncaughtCrashSummary(
@@ -262,7 +354,10 @@ object XiaomiDiagnosticsHelper {
     if (traceText.isNullOrBlank()) return null
     val lines = traceText.lineSequence()
       .map { it.trim() }
-      .filter { it.isNotBlank() }
+      .filter { line ->
+        line.isNotBlank() &&
+          line.none { ch -> (ch.code < 0x20 && ch != '\t') || ch == '\uFFFD' }
+      }
       .take(60)
       .toList()
     if (lines.isEmpty()) return null

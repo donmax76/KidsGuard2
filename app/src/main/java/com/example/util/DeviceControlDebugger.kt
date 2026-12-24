@@ -43,7 +43,6 @@ object DeviceControlDebugger {
     "ДУБЛЬ_КОМАНДЫ_ОТБРОШЕНА",
     "СТАРАЯ_КОМАНДА_ОТБРОШЕНА",
     "ЭКРАННОЕ_ВРЕМЯ",
-    "РАСХОД_ЭНЕРГИИ",
     "БАТАРЕЯ_ОБНОВЛЕНА",
     "СКРИНШОТ_СИСТЕМНЫЙ_КОД",
     "VPS_ПОВТОР_ПОДКЛЮЧЕНИЯ",
@@ -58,6 +57,7 @@ object DeviceControlDebugger {
     "СЕТЬ_ВОССТАНОВЛЕНА",
     "СЕТЬ_ПОТЕРЯНА",
     "СРЕЗ_ПАРАМЕТРОВ",
+    "РАСХОД_ЭНЕРГИИ",
     "VPS_СОЕДИНЕНИЕ_ЗАКРЫТО",
     "НЕСОВПАДЕНИЕ_КОДА",
     "СТОРОЖ_ПРОБУЖДЕНИЕ",
@@ -74,6 +74,7 @@ object DeviceControlDebugger {
     "FIREBASE_СТАТУС_РЕБЁНКА",
     "СТОРОЖ_ПРОБУЖДЕНИЕ",
     "СРЕЗ_ПАРАМЕТРОВ",
+    "РАСХОД_ЭНЕРГИИ",
     "A11Y_ВОССТАНОВЛЕНИЕ"
   )
 
@@ -403,6 +404,16 @@ object DeviceControlDebugger {
         append(", Usage=").append(if (usageOk) "OK" else "НЕТ")
         append(", Питание=").append(if (powerOk) "OK" else "ОГРАНИЧЕНО").append("]")
         append(offlineRulesInfo)
+        if (role == "CHILD") {
+          AppEnergyMeter.lastEnergyProfileOrNull()?.let { ep ->
+            val normShort = when (ep.normStatus) {
+              AppEnergyMeter.NormStatus.OK -> "НОРМА"
+              AppEnergyMeter.NormStatus.ELEVATED -> "ПОВЫШЕН"
+              AppEnergyMeter.NormStatus.OVER_NORM -> "ПРЕВЫШЕНИЕ!"
+            }
+            append(" | Энергия=").append("%.1f%%/ч(%s,%s)".format(java.util.Locale.US, ep.totalPercentPerHour, ep.mode.code, normShort))
+          }
+        }
         append(" | ").append(resSummary)
       }
       forceLogInternal(

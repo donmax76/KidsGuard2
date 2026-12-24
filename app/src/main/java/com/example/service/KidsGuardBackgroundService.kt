@@ -1525,6 +1525,28 @@ class KidsGuardBackgroundService : Service() {
                 dao.updateChildBattery(activeChildId, batteryLevel)
                 dao.updateChildAppVersion(activeChildId, apkVer)
                 cloudSync.upsertBatteryLevel(activeChildId, batteryLevel)
+                try {
+                  val bgProfile = com.example.util.AppEnergyMeter.collectEnergyProfile(
+                    context = applicationContext,
+                    liveStreamActive = KidsGuardAccessibilityService.isLiveStreamingActiveNow(),
+                    parentWatchingActive = com.example.data.cloud.DirectP2pSocketEngine.isParentActivelyConnected() ||
+                      com.example.data.cloud.DirectP2pSocketEngine.isParentMapViewing(),
+                    gpsSatelliteEnabled = com.example.location.LiveLocationTracker.isGpsTrackingAllowed,
+                    networkLocationEnabled = com.example.location.LiveLocationTracker.isNetworkLocationAllowed,
+                    dnsVpnActive = KidsGuardDnsFilterVpnService.isRunning
+                  )
+                  val bgSummary = bgProfile.formatLogSummary(activeChildId)
+                  if (bgProfile.normStatus == com.example.util.AppEnergyMeter.NormStatus.OVER_NORM) {
+                    com.example.util.DeviceControlDebugger.logEventImmediate("РАСХОД_ЭНЕРГИИ", bgSummary, "WARNING", "CHILD")
+                  } else {
+                    com.example.util.DeviceControlDebugger.logEvent(
+                      "РАСХОД_ЭНЕРГИИ",
+                      bgSummary,
+                      if (bgProfile.normStatus == com.example.util.AppEnergyMeter.NormStatus.ELEVATED) "WARNING" else "INFO",
+                      "CHILD"
+                    )
+                  }
+                } catch (_: Exception) {}
                 if (com.example.data.cloud.DirectP2pSocketEngine.isParentActivelyConnected()) {
                   cloudSync.syncChildAppVersion(activeChildId, apkVer)
                 }
@@ -2218,6 +2240,10 @@ class KidsGuardBackgroundService : Service() {
                             }
                           }
                         }
+                        serviceScope.launch(bgIoDispatcher) {
+                          kotlinx.coroutines.delay(1_200L)
+                          publishLiveDiagnostics(activeChildId)
+                        }
                       }
                       "TAKE_SCREENSHOT" -> {
                         // Одиночный снимок экрана строго по кнопке родителя (без включения Live-цикла и без дублей!)
@@ -2242,6 +2268,9 @@ class KidsGuardBackgroundService : Service() {
                       }
                       "STOP_LIVE_STREAM" -> {
                         KidsGuardAccessibilityService.stopLiveStreamingWindow()
+                        serviceScope.launch(bgIoDispatcher) {
+                          publishLiveDiagnostics(activeChildId)
+                        }
                       }
                       "UPDATE_APP", "APP_UPDATE" -> {
                         cloudSync.clearRemoteCommand(activeChildId)
@@ -2603,11 +2632,22 @@ class KidsGuardBackgroundService : Service() {
       )
       com.example.location.LiveLocationTracker.lastGpsDiagCode = diag.code
       com.example.location.LiveLocationTracker.lastGpsDiagLabel = diag.label
+      val energyProfile = com.example.util.AppEnergyMeter.collectEnergyProfile(
+        context = applicationContext,
+        liveStreamActive = KidsGuardAccessibilityService.isLiveStreamingActiveNow(),
+        parentWatchingActive = com.example.data.cloud.DirectP2pSocketEngine.isParentActivelyConnected() ||
+          com.example.data.cloud.DirectP2pSocketEngine.isParentMapViewing(),
+        gpsSatelliteEnabled = com.example.location.LiveLocationTracker.isGpsTrackingAllowed,
+        networkLocationEnabled = com.example.location.LiveLocationTracker.isNetworkLocationAllowed,
+        dnsVpnActive = KidsGuardDnsFilterVpnService.isRunning,
+        systemReading = powerReading,
+        cpuPercent1m = cpu1m
+      )
       com.example.data.cloud.RealtimeCloudRelay.publishPowerStats(
         childId = childId,
         appPercent = powerReading?.appPercent ?: -1,
-        mahPerHour = powerReading?.mahPerHour ?: 0f,
-        percentPerHour = powerReading?.percentPerHour ?: 0f,
+        mahPerHour = energyProfile.totalMahPerHour,
+        percentPerHour = energyProfile.totalPercentPerHour,
         cpuPercent1m = cpu1m,
         gpsStatusCode = diag.code,
         gpsStatusLabel = diag.label,
@@ -2615,7 +2655,8 @@ class KidsGuardBackgroundService : Service() {
         gpsAccuracyMeters = accuracyM,
         gpsFixAgeSec = fixAgeSec,
         networkType = com.example.data.cloud.DirectP2pSocketEngine.getActiveNetworkTypeLabel(),
-        dnsVpnActive = KidsGuardDnsFilterVpnService.isRunning
+        dnsVpnActive = KidsGuardDnsFilterVpnService.isRunning,
+        energyProfile = energyProfile
       )
     } catch (_: Exception) {}
   }
