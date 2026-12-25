@@ -730,11 +730,42 @@ class ParentControlViewModel(application: Application) : AndroidViewModel(applic
     )
   }
 
+  @Volatile
+  private var parentBackgroundedAtElapsedMs: Long = 0L
+
   fun lockParentAppSession() {
+    parentBackgroundedAtElapsedMs = 0L
     _isParentAppUnlocked.value = false
   }
 
+  /**
+   * Pro 37: Запоминаем момент ухода в фон (переключение на другое приложение / вкладку).
+   * Если родитель вернётся раньше 7 минут — PIN повторно не спрашиваем!
+   * Если приложение закрыли полностью (процесс завершился) — при новом старте PIN запросится сразу.
+   */
+  fun onParentAppBackgrounded() {
+    if (_isParentAppUnlocked.value) {
+      parentBackgroundedAtElapsedMs = android.os.SystemClock.elapsedRealtime()
+    }
+  }
+
+  fun onParentAppForegrounded() {
+    val bgAt = parentBackgroundedAtElapsedMs
+    parentBackgroundedAtElapsedMs = 0L
+    if (
+      shouldRelockParentAfterBackground(
+        wasUnlocked = _isParentAppUnlocked.value,
+        backgroundedAtElapsedMs = bgAt,
+        resumedAtElapsedMs = android.os.SystemClock.elapsedRealtime(),
+        timeoutMs = PARENT_ENTRY_PIN_IDLE_TIMEOUT_MS
+      )
+    ) {
+      _isParentAppUnlocked.value = false
+    }
+  }
+
   fun unlockParentSessionOnInitialSetup() {
+    parentBackgroundedAtElapsedMs = 0L
     _isParentAppUnlocked.value = true
   }
 
@@ -1610,9 +1641,12 @@ class ParentControlViewModel(application: Application) : AndroidViewModel(applic
       return lastPulseAgeMs !in 0L until quietWindowMs
     }
 
+    // Pro 37: Таймаут неактивности в фоне (7 мин) перед повторным запросом PIN у родителя
+    internal const val PARENT_ENTRY_PIN_IDLE_TIMEOUT_MS = 7L * 60_000L
+
     /**
      * Pro 35: Родительский интерфейс на телефоне родителя всегда закрыт экраном ввода единого PIN-кода,
-     * пока родитель не введёт верный PIN в текущей сессии (и автоматически блокируется при сворачивании).
+     * пока родитель не введёт верный PIN в текущей сессии (и автоматически блокируется после таймаута в фоне или закрытия).
      */
     internal fun shouldRequireParentAppEntryPin(
       deviceRole: AppRole,
@@ -1620,6 +1654,21 @@ class ParentControlViewModel(application: Application) : AndroidViewModel(applic
       isTemporaryParentSessionOnChildPhone: Boolean
     ): Boolean {
       return deviceRole == AppRole.PARENT && !isParentAppUnlocked && !isTemporaryParentSessionOnChildPhone
+    }
+
+    /**
+     * Pro 37: Возвращает true, только если родитель ушёл в фон на >= timeoutMs (7 мин).
+     * Кратковременные переключения между приложениями/вкладками (< 7 мин) НЕ требуют повторного ввода PIN.
+     */
+    internal fun shouldRelockParentAfterBackground(
+      wasUnlocked: Boolean,
+      backgroundedAtElapsedMs: Long,
+      resumedAtElapsedMs: Long,
+      timeoutMs: Long = PARENT_ENTRY_PIN_IDLE_TIMEOUT_MS
+    ): Boolean {
+      if (!wasUnlocked || backgroundedAtElapsedMs <= 0L) return false
+      val awayMs = (resumedAtElapsedMs - backgroundedAtElapsedMs).coerceAtLeast(0L)
+      return awayMs >= timeoutMs
     }
   }
 }

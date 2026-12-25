@@ -192,14 +192,16 @@ object AppEnergyMeter {
   }
 
   /**
-   * Возвращает реальный устойчивый расход CPU процесса KidsGuard в фоне (в процентах),
-   * БЕЗ пускового всплеска холодного старта (Pro.92).
+   * Возвращает реальный устойчивый расход CPU процесса KidsGuard в фоне (в % от мощности процессора),
+   * БЕЗ пускового всплеска холодного старта (Pro.92) и с нормировкой на число ядер (Pro 37:
+   * `Process.getElapsedCpuTime()` в Android суммирует время всех 8 ядер, что раньше завышало CPU в 4–8 раз!).
    */
   fun measureProcessCpuPercent1m(): Float {
     return try {
       val nowWall = android.os.SystemClock.elapsedRealtime()
       val nowCpu = android.os.Process.getElapsedCpuTime().coerceAtLeast(0L)
       val procStartWall = android.os.Process.getStartElapsedRealtime()
+      val cores = Runtime.getRuntime().availableProcessors().coerceIn(1, 8).toFloat()
       synchronized(cpuSampleLock) {
         val (samplePct, shouldResetAnchor) = computeSustainedCpuSample(
           nowWallMs = nowWall,
@@ -209,7 +211,7 @@ object AppEnergyMeter {
           windowStartCpuMs = cpuWindowStartCpuMs
         )
         if (samplePct != null) {
-          lastComputedCpuPercent1m = samplePct
+          lastComputedCpuPercent1m = (samplePct / cores).coerceIn(0f, 100f)
           isCpuSampleReady = true
         }
         if (shouldResetAnchor) {
@@ -657,9 +659,13 @@ object AppEnergyMeter {
     val totalPctPerHour = ((finalTotalMah / cap.toFloat()) * 100f).coerceIn(0.1f, 20f)
     val normMaxMah = (mode.normMaxPctPerHour / 100f) * cap.toFloat()
 
+    // Pro 37: «🔴 Превышение нормы» срабатывает только когда РЕАЛЬНЫЙ расход батареи превышает лимит режима
+    // (либо при одновременном превышении и расхода выше нормы, и высокого CPU).
+    // Если расход батареи вдвое ниже нормы (напр. 1.7%/ч при норме ≤3.5%/ч), кратковременный пик CPU больше не даёт ложную тревогу!
     val normStatus = when {
-      totalPctPerHour > mode.elevatedMaxPctPerHour || safeCpu > mode.elevatedMaxCpuPct -> NormStatus.OVER_NORM
-      totalPctPerHour > mode.normMaxPctPerHour || safeCpu > mode.normMaxCpuPct -> NormStatus.ELEVATED
+      totalPctPerHour > mode.elevatedMaxPctPerHour -> NormStatus.OVER_NORM
+      totalPctPerHour > mode.normMaxPctPerHour && safeCpu > mode.elevatedMaxCpuPct -> NormStatus.OVER_NORM
+      totalPctPerHour > mode.normMaxPctPerHour || safeCpu > mode.elevatedMaxCpuPct -> NormStatus.ELEVATED
       else -> NormStatus.OK
     }
 
@@ -770,5 +776,15 @@ object AppEnergyMeter {
         .apply()
     } catch (_: Exception) {}
     return profile
+  }
+
+  @Volatile
+  private var lastOverNormEnergyLogMs: Long = 0L
+
+  fun shouldLogOverNormEnergyNow(nowMs: Long = System.currentTimeMillis()): Boolean {
+    val prev = lastOverNormEnergyLogMs
+    if (nowMs - prev < 60_000L) return false
+    lastOverNormEnergyLogMs = nowMs
+    return true
   }
 }

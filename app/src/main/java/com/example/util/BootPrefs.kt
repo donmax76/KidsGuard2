@@ -929,6 +929,60 @@ object BootPrefs {
     return explicitAppBlockDecisions[cleanPkg]
   }
 
+  private const val KEY_CHILD_EXPLICIT_UNBLOCKED_JSON = "childExplicitUnblockedJson"
+  private const val CHILD_EXPLICIT_UNBLOCK_TTL_MS = 24L * 3600_000L
+
+  fun getExplicitlyUnblockedPackages(context: Context?, nowMs: Long = System.currentTimeMillis()): Set<String> {
+    if (context == null) return emptySet()
+    return try {
+      val raw = prefs(context).getString(KEY_CHILD_EXPLICIT_UNBLOCKED_JSON, null) ?: return emptySet()
+      val obj = org.json.JSONObject(raw)
+      val out = HashSet<String>()
+      val keys = obj.keys()
+      while (keys.hasNext()) {
+        val k = keys.next().trim().lowercase()
+        val ts = obj.optLong(k, 0L)
+        if (k.isNotBlank() && ts > 0L && (nowMs - ts) in 0L..CHILD_EXPLICIT_UNBLOCK_TTL_MS) {
+          out.add(k)
+        }
+      }
+      out
+    } catch (_: Exception) {
+      emptySet()
+    }
+  }
+
+  private fun updateExplicitUnblockedRegistry(
+    context: Context,
+    cleanPkg: String,
+    isBlocked: Boolean,
+    nowMs: Long = System.currentTimeMillis()
+  ) {
+    try {
+      val p = prefs(context)
+      val obj = try {
+        val raw = p.getString(KEY_CHILD_EXPLICIT_UNBLOCKED_JSON, null)
+        if (raw.isNullOrBlank()) org.json.JSONObject() else org.json.JSONObject(raw)
+      } catch (_: Exception) {
+        org.json.JSONObject()
+      }
+      val toRemove = ArrayList<String>()
+      val keys = obj.keys()
+      while (keys.hasNext()) {
+        val k = keys.next()
+        val ts = obj.optLong(k, 0L)
+        if (ts <= 0L || (nowMs - ts) > CHILD_EXPLICIT_UNBLOCK_TTL_MS) toRemove.add(k)
+      }
+      for (k in toRemove) obj.remove(k)
+      if (isBlocked) {
+        obj.remove(cleanPkg)
+      } else {
+        obj.put(cleanPkg, nowMs)
+      }
+      p.edit().putString(KEY_CHILD_EXPLICIT_UNBLOCKED_JSON, obj.toString()).commit()
+    } catch (_: Exception) {}
+  }
+
   fun saveBlockedPackage(
     context: Context?,
     packageName: String,
@@ -939,7 +993,9 @@ object BootPrefs {
     val cleanPkg = packageName.trim().lowercase()
     if (cleanPkg.isBlank() || cleanPkg.contains("kidsguard")) return
     if (explicit) {
-      explicitAppBlockDecisions[cleanPkg] = Pair(isBlocked, System.currentTimeMillis())
+      val nowMs = System.currentTimeMillis()
+      explicitAppBlockDecisions[cleanPkg] = Pair(isBlocked, nowMs)
+      updateExplicitUnblockedRegistry(context, cleanPkg, isBlocked, nowMs)
     }
     try {
       val current = getBlockedPackages(context).toMutableSet()

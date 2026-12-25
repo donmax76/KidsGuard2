@@ -1997,4 +1997,82 @@ class XiaomiStabilityPro19Test {
       )
     )
   }
+
+  @Test
+  fun pro37PinBackgroundGraceEnergyNormAndSecondParentUnblockGuardWork() {
+    // 1. Parent PIN background grace: brief switch (< 7 min) stays unlocked; >= 7 min relocks
+    val t0 = 1_000_000L
+    assertEquals(7L * 60_000L, com.example.ui.ParentControlViewModel.PARENT_ENTRY_PIN_IDLE_TIMEOUT_MS)
+    assertFalse(
+      com.example.ui.ParentControlViewModel.shouldRelockParentAfterBackground(
+        wasUnlocked = true,
+        backgroundedAtElapsedMs = t0,
+        resumedAtElapsedMs = t0 + 2 * 60_000L
+      )
+    )
+    assertFalse(
+      com.example.ui.ParentControlViewModel.shouldRelockParentAfterBackground(
+        wasUnlocked = true,
+        backgroundedAtElapsedMs = t0,
+        resumedAtElapsedMs = t0 + 6 * 60_000L + 59_000L
+      )
+    )
+    assertTrue(
+      com.example.ui.ParentControlViewModel.shouldRelockParentAfterBackground(
+        wasUnlocked = true,
+        backgroundedAtElapsedMs = t0,
+        resumedAtElapsedMs = t0 + 7 * 60_000L
+      )
+    )
+
+    // 2. Real battery drain (1.7%/h <= 3.5%/h norm) during Parent View NEVER triggers false red OVER_NORM!
+    val viewMod = com.example.util.AppEnergyMeter.ModuleActivitySnapshot(
+      networkPacketsPerMin = 18,
+      a11yEventsPerMin = 15,
+      bgTicksPerMin = 2,
+      gpsFixesPerMin = 0,
+      screenCapturesPerMin = 0,
+      windowSeconds = 60
+    )
+    val normalView = com.example.util.AppEnergyMeter.computeEnergyProfile(
+      liveStreamActive = false,
+      parentWatchingActive = true,
+      gpsSatelliteEnabled = false,
+      networkLocationEnabled = true,
+      dnsVpnActive = false,
+      cpuPercent1m = 4.5f,
+      moduleSnapshot = viewMod,
+      systemReading = null,
+      batteryCapacityMah = 5886
+    )
+    assertEquals(com.example.util.AppEnergyMeter.NormStatus.OK, normalView.normStatus)
+    // Even with a short CPU burst (20%) while real drain is still well under norm (1.7%/h <= 3.5%/h), max ELEVATED (never OVER_NORM!)
+    val cpuBurstUnderNorm = com.example.util.AppEnergyMeter.computeEnergyProfile(
+      liveStreamActive = false,
+      parentWatchingActive = true,
+      gpsSatelliteEnabled = false,
+      networkLocationEnabled = true,
+      dnsVpnActive = false,
+      cpuPercent1m = 20.0f,
+      moduleSnapshot = viewMod,
+      systemReading = null,
+      batteryCapacityMah = 5886
+    )
+    assertEquals(com.example.util.AppEnergyMeter.NormStatus.ELEVATED, cpuBurstUnderNorm.normStatus)
+
+    // 3. Background auto-sync (explicit=false) from 2nd parent phone NEVER re-blocks an app explicitly unblocked by Parent 1
+    val tiktok = "com.zhiliaoapp.musically"
+    val insta = "com.instagram.android"
+    val secondParentSync = com.example.data.cloud.RealtimeCloudRelay.evaluateIncomingParentPolicyApps(
+      currentBlockedPackages = setOf(insta),
+      incomingBlockedPackages = setOf(insta, tiktok),
+      policyTs = 9_000_000L,
+      localPolicyUpdatedAtMs = 8_000_000L,
+      isExplicitUserChange = false,
+      explicitUnblockedPackages = emptySet(),
+      explicitlyUnblockedLocally = setOf(tiktok)
+    )
+    assertEquals(setOf(insta), secondParentSync.effectiveBlockedPackages)
+    assertEquals(setOf(tiktok), secondParentSync.protectedFromReblock)
+  }
 }

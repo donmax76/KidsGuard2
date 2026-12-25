@@ -1536,7 +1536,9 @@ class KidsGuardBackgroundService : Service() {
                     dnsVpnActive = KidsGuardDnsFilterVpnService.isRunning
                   )
                   val bgSummary = bgProfile.formatLogSummary(activeChildId)
-                  if (bgProfile.normStatus == com.example.util.AppEnergyMeter.NormStatus.OVER_NORM) {
+                  if (bgProfile.normStatus == com.example.util.AppEnergyMeter.NormStatus.OVER_NORM &&
+                    com.example.util.AppEnergyMeter.shouldLogOverNormEnergyNow()
+                  ) {
                     com.example.util.DeviceControlDebugger.logEventImmediate("РАСХОД_ЭНЕРГИИ", bgSummary, "WARNING", "CHILD")
                   } else {
                     com.example.util.DeviceControlDebugger.logEvent(

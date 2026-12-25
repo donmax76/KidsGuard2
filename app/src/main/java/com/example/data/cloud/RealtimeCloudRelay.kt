@@ -2254,13 +2254,15 @@ object RealtimeCloudRelay {
         if (ctx != null && DirectP2pSocketEngine.currentRole == "CHILD") {
           val localBlockedBefore = com.example.util.BootPrefs.getBlockedPackages(ctx)
           val localPolicyTs = com.example.util.BootPrefs.getPolicyUpdatedAtMs(ctx)
+          val explicitlyUnblockedLocally = com.example.util.BootPrefs.getExplicitlyUnblockedPackages(ctx)
           val mergeDecision = evaluateIncomingParentPolicyApps(
             currentBlockedPackages = localBlockedBefore,
             incomingBlockedPackages = blockedSet,
             policyTs = policyTs,
             localPolicyUpdatedAtMs = localPolicyTs,
             isExplicitUserChange = isExplicitUserChange,
-            explicitUnblockedPackages = explicitUnblockedSet
+            explicitUnblockedPackages = explicitUnblockedSet,
+            explicitlyUnblockedLocally = explicitlyUnblockedLocally
           )
           // Pro 33: Если на брокере висит старый retained-пакет PARENT_POLICY_SYNC (старше 60с),
           // автоматически стираем его на всех активных MQTT-брокерах, чтобы он больше не приходил.
@@ -2284,6 +2286,16 @@ object RealtimeCloudRelay {
               appLabel = appLabel,
               channel = "PARENT_POLICY_SYNC ($senderModel)",
               reason = mergeDecision.reason
+            )
+          }
+          // Pro 37: Логируем отклонённую фоновую авто-блокировку приложения, которое другой родитель явно разблокировал!
+          for (reblockPkg in mergeDecision.protectedFromReblock) {
+            val appLabel = com.example.util.DeviceUsageTracker.getFriendlyAppLabel(ctx, reblockPkg)
+            com.example.util.DeviceControlDebugger.logAppBlockAutoResetPrevented(
+              packageName = reblockPkg,
+              appLabel = appLabel,
+              channel = "PARENT_POLICY_SYNC ($senderModel)",
+              reason = "Фоновый авто-синк от 2-го телефона родителя не может повторно заблокировать недавно разблокированное приложение"
             )
           }
           val effectiveBlocked = mergeDecision.effectiveBlockedPackages
@@ -3624,7 +3636,9 @@ object RealtimeCloudRelay {
         com.example.util.AppEnergyMeter.NormStatus.OVER_NORM -> "WARNING"
       }
       val summary = resolvedProfile.formatLogSummary(canonicalId)
-      if (resolvedProfile.normStatus == com.example.util.AppEnergyMeter.NormStatus.OVER_NORM) {
+      if (resolvedProfile.normStatus == com.example.util.AppEnergyMeter.NormStatus.OVER_NORM &&
+        com.example.util.AppEnergyMeter.shouldLogOverNormEnergyNow()
+      ) {
         com.example.util.DeviceControlDebugger.logEventImmediate("РАСХОД_ЭНЕРГИИ", summary, logStatus, "CHILD")
       } else {
         com.example.util.DeviceControlDebugger.logEvent("РАСХОД_ЭНЕРГИИ", summary, logStatus, "CHILD")
@@ -3958,16 +3972,17 @@ object RealtimeCloudRelay {
   internal data class PolicyAppsMergeDecision(
     val effectiveBlockedPackages: Set<String>,
     val protectedFromUnblock: Set<String>,
-    val reason: String
+    val reason: String,
+    val protectedFromReblock: Set<String> = emptySet()
   )
 
   /**
-   * Pro 32/33: Защита чёрного списка ребёнка от самопроизвольного снятия блокировок устаревшими, фоновыми
-   * или нецелевыми пакетами `PARENT_POLICY_SYNC`:
+   * Pro 32/33/37: Защита чёрного списка ребёнка от самопроизвольного снятия ИЛИ повторной блокировки
+   * устаревшими, фоновыми или нецелевыми пакетами `PARENT_POLICY_SYNC` (например, со 2-го телефона родителя):
    * 1) Если `policyTs < localPolicyUpdatedAtMs` → устаревший пакет не может снять ни одну текущую блокировку!
-   * 2) Если `isExplicitUserChange == false` → объединяем списки ТОЛЬКО аддитивно (`current + incoming`).
-   * 3) Если задан `explicitUnblockedPackages` (Pro 33) → снять блокировку можно ТОЛЬКО с явно перечисленных
-   *    в этом поле приложений; все остальные заблокированные программы защищены от случайного снятия!
+   * 2) Если `isExplicitUserChange == false` → фоновый авто-синк не снимает действующие блокировки И не
+   *    блокирует повторно приложения, которые родитель недавно явно разблокировал (`explicitlyUnblockedLocally`).
+   * 3) Если задан `explicitUnblockedPackages` (Pro 33) → снять блокировку можно ТОЛЬКО с явно перечисленных программ.
    */
   internal fun evaluateIncomingParentPolicyApps(
     currentBlockedPackages: Set<String>,
@@ -3975,26 +3990,33 @@ object RealtimeCloudRelay {
     policyTs: Long,
     localPolicyUpdatedAtMs: Long,
     isExplicitUserChange: Boolean,
-    explicitUnblockedPackages: Set<String>? = null
+    explicitUnblockedPackages: Set<String>? = null,
+    explicitlyUnblockedLocally: Set<String> = emptySet()
   ): PolicyAppsMergeDecision {
     val cleanCurrent = currentBlockedPackages.map { it.trim().lowercase() }.filter { it.isNotBlank() }.toSet()
     val cleanIncoming = incomingBlockedPackages.map { it.trim().lowercase() }.filter { it.isNotBlank() }.toSet()
+    val cleanUnblockedLocal = explicitlyUnblockedLocally.map { it.trim().lowercase() }.filter { it.isNotBlank() }.toSet()
     val wouldUnblock = cleanCurrent - cleanIncoming
 
     if (policyTs > 0L && localPolicyUpdatedAtMs > 0L && policyTs < localPolicyUpdatedAtMs) {
       val diffSec = ((localPolicyUpdatedAtMs - policyTs) / 1000L).coerceAtLeast(1L)
+      val filteredIncoming = cleanIncoming - cleanUnblockedLocal
       return PolicyAppsMergeDecision(
-        effectiveBlockedPackages = cleanCurrent + cleanIncoming,
+        effectiveBlockedPackages = cleanCurrent + filteredIncoming,
         protectedFromUnblock = wouldUnblock,
-        reason = "Устаревший пакет PARENT_POLICY_SYNC (старше локальной политики на ${diffSec}с)"
+        reason = "Устаревший пакет PARENT_POLICY_SYNC (старше локальной политики на ${diffSec}с)",
+        protectedFromReblock = (cleanIncoming - cleanCurrent).intersect(cleanUnblockedLocal)
       )
     }
 
     if (!isExplicitUserChange) {
+      val protectedReblock = (cleanIncoming - cleanCurrent).intersect(cleanUnblockedLocal)
+      val safeIncoming = cleanIncoming - protectedReblock
       return PolicyAppsMergeDecision(
-        effectiveBlockedPackages = cleanCurrent + cleanIncoming,
+        effectiveBlockedPackages = cleanCurrent + safeIncoming,
         protectedFromUnblock = wouldUnblock,
-        reason = "Фоновый авто-синк PARENT_POLICY_SYNC (explicit=false) не имеет права снимать действующие блокировки"
+        reason = "Фоновый авто-синк PARENT_POLICY_SYNC (explicit=false) не имеет права снимать действующие блокировки",
+        protectedFromReblock = protectedReblock
       )
     }
 

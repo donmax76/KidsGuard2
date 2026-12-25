@@ -140,15 +140,17 @@ fun MainScreen(viewModel: ParentControlViewModel = viewModel()) {
   var isDebugLogsDialogVisible by remember { mutableStateOf(false) }
   var isPcFullscreenActive by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
 
-  // Pro 35: Авто-блокировка родительского режима при сворачивании приложения или выключении экрана
+  // Pro 37: Умная авто-блокировка родительского режима: при кратковременном переключении на другое приложение
+  // (< 7 минут) PIN не запрашивается заново; после 7 минут в фоне или полного закрытия программы PIN требуется снова.
   val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
   androidx.compose.runtime.DisposableEffect(lifecycleOwner, deviceRole, isTemporaryParentSessionOnChildPhone) {
     val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
-      if (event == androidx.lifecycle.Lifecycle.Event.ON_STOP &&
-        deviceRole == AppRole.PARENT &&
-        !isTemporaryParentSessionOnChildPhone
-      ) {
-        viewModel.lockParentAppSession()
+      if (deviceRole == AppRole.PARENT && !isTemporaryParentSessionOnChildPhone) {
+        when (event) {
+          androidx.lifecycle.Lifecycle.Event.ON_STOP -> viewModel.onParentAppBackgrounded()
+          androidx.lifecycle.Lifecycle.Event.ON_START -> viewModel.onParentAppForegrounded()
+          else -> {}
+        }
       }
     }
     lifecycleOwner.lifecycle.addObserver(observer)
