@@ -2137,4 +2137,69 @@ class XiaomiStabilityPro19Test {
       )
     )
   }
+
+  @Test
+  fun pro40_antiTamperXiaomiHyperOsAndInstallerShields() {
+    // 1. All Xiaomi HyperOS / Android Settings, Installer & Permission packages are monitored with content events
+    val guardedPkgs = listOf(
+      "com.android.settings",
+      "com.xiaomi.misettings",
+      "com.miui.securitycenter",
+      "com.miui.powerkeeper",
+      "com.miui.permcenter",
+      "com.miui.cleanmaster",
+      "com.miui.guardprovider",
+      "com.google.android.packageinstaller",
+      "com.miui.packageinstaller",
+      "com.google.android.permissioncontroller",
+      "com.android.vpndialogs"
+    )
+    for (pkg in guardedPkgs) {
+      assertTrue("Expected $pkg to be guarded", KidsGuardAccessibilityService.isSettingsOrSecurityPackage(pkg))
+      val cfg = KidsGuardAccessibilityService.computeDynamicAccessibilityConfig(pkg, isBrowserApp = false, hasBlockedWebRules = false)
+      assertTrue(
+        "Expected TYPE_WINDOW_CONTENT_CHANGED enabled for $pkg",
+        (cfg.first and android.view.accessibility.AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) != 0
+      )
+    }
+
+    // 2. Any mention of KidsGuard inside Settings/Security/Installer/Permissions is immediately blocked (even HyperOS "Закрыть")
+    org.junit.Assert.assertNotNull(
+      KidsGuardAccessibilityService.detectSensitiveSettingsTamper("О приложении KidsGuard Закрыть Очистить", "com.miui.securitycenter")
+    )
+    org.junit.Assert.assertNotNull(
+      KidsGuardAccessibilityService.detectSensitiveSettingsTamper("KidsGuard Удалить приложение?", "com.miui.packageinstaller")
+    )
+    org.junit.Assert.assertNotNull(
+      KidsGuardAccessibilityService.detectSensitiveSettingsTamper("Разрешения KidsGuard Местоположение", "com.google.android.permissioncontroller")
+    )
+
+    // 3. Xiaomi Security network-cut, lock-apps removal, ultra battery saver, force-stop dialogs, and Accessibility are blocked
+    org.junit.Assert.assertNotNull(
+      KidsGuardAccessibilityService.detectSensitiveSettingsTamper("Сетевые подключения Wi-Fi Фоновые подключения", "com.miui.securitycenter")
+    )
+    org.junit.Assert.assertNotNull(
+      KidsGuardAccessibilityService.detectSensitiveSettingsTamper("Закрепить приложения в памяти", "com.miui.securitycenter")
+    )
+    org.junit.Assert.assertNotNull(
+      KidsGuardAccessibilityService.detectSensitiveSettingsTamper("Ультраэкономия заряда батареи", "com.miui.powerkeeper")
+    )
+    org.junit.Assert.assertNotNull(
+      KidsGuardAccessibilityService.detectSensitiveSettingsTamper("Принудительно остановить приложение", "com.android.settings")
+    )
+    org.junit.Assert.assertNotNull(
+      KidsGuardAccessibilityService.detectSensitiveSettingsTamper("Скачанные приложения Специальные возможности", "com.android.settings")
+    )
+
+    // 4. Harmless Settings screens (Wi-Fi list, Brightness, Sound, Bluetooth) are NOT falsely blocked!
+    org.junit.Assert.assertNull(
+      KidsGuardAccessibilityService.detectSensitiveSettingsTamper("Wi-Fi Подключено HomeNet Доступные сети", "com.android.settings")
+    )
+    org.junit.Assert.assertNull(
+      KidsGuardAccessibilityService.detectSensitiveSettingsTamper("Экран Яркость Тёмная тема Частота обновления", "com.android.settings")
+    )
+    org.junit.Assert.assertNull(
+      KidsGuardAccessibilityService.detectSensitiveSettingsTamper("Звук и вибрация Громкость мультимедиа Рингтон", "com.android.settings")
+    )
+  }
 }

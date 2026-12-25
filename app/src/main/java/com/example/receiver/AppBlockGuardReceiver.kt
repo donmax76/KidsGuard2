@@ -67,6 +67,25 @@ class AppBlockGuardReceiver : BroadcastReceiver() {
             PrivilegedRightsController.isWriteSecureSettingsGranted(appCtx)) {
           DeviceSecurityPermissionHelper.restoreAccessibilityServiceAfterOta(appCtx)
         }
+        // Pro 40: Если Xiaomi HyperOS LMK выгрузил фоновую службу во сне — поднимаем её при первой же разблокировке экрана!
+        val cid = boot.childId.takeIf { it > 0L } ?: 1L
+        if (!com.example.service.KidsGuardBackgroundService.isScopeActive()) {
+          com.example.util.DeviceControlDebugger.logEventImmediate(
+            action = "РАЗБЛОКИРОВКА_ВОССТАНОВЛЕНИЕ",
+            details = "Фоновая служба не работала при разблокировке экрана (USER_PRESENT) — немедленный перезапуск FGS + Watchdog + Firebase",
+            status = "WARNING",
+            source = "CHILD"
+          )
+          com.example.service.KidsGuardBackgroundService.start(
+            context = appCtx,
+            childId = cid,
+            enableProjectionFgs = false,
+            keepalivePulse = true
+          )
+          KidsGuardWatchdogReceiver.scheduleWatchdog(appCtx, 15_000L)
+          com.example.service.KidsGuardBootJobService.scheduleExpeditedNetworkWake(appCtx)
+          com.example.service.KidsGuardBootJobService.schedulePeriodic(appCtx)
+        }
       }
     }
   }

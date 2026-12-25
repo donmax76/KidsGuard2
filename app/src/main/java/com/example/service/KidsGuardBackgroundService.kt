@@ -667,17 +667,27 @@ class KidsGuardBackgroundService : Service() {
     // из Recents, живой просмотр в этот момент не нужен и не должен жечь батарею.
     try {
       val cfg = com.example.util.BootPrefs.load(applicationContext)
+      val cid = activeChildId.takeIf { it > 0L } ?: cfg.childId.takeIf { it > 0L } ?: 1L
       if (cfg.role == "CHILD" || cfg.permanentHardwareRole == "CHILD") {
         com.example.util.DeviceControlDebugger.logEventImmediate(
           action = "СЛУЖБА_ОСТАНОВЛЕНА",
-          details = "KidsGuard смахнули из недавних (onTaskRemoved) — запускаем авто-восстановление FGS + Watchdog (сеть=${com.example.data.cloud.DirectP2pSocketEngine.getActiveNetworkTypeLabel()}, 4G=${cfg.allowMobileData})",
+          details = "KidsGuard смахнули из недавних (onTaskRemoved) — мгновенно перезапускаем FGS + Watchdog(10с) + Expedited Job (сеть=${com.example.data.cloud.DirectP2pSocketEngine.getActiveNetworkTypeLabel()}, 4G=${cfg.allowMobileData})",
           status = "WARNING",
           source = "CHILD"
         )
+        com.example.util.SosEmergencySender.sendTamperAlert(
+          context = applicationContext,
+          alertType = "TAMPER_SWIPE_KILL",
+          title = "⚠️ Попытка закрыть KidsGuard из недавних",
+          message = "На телефоне ребёнка смахнули KidsGuard из списка недавних приложений — служба автоматически перезапущена.",
+          minIntervalMs = 10L * 60_000L
+        )
       }
-      start(applicationContext, activeChildId, enableProjectionFgs = false)
-      com.example.receiver.KidsGuardWatchdogReceiver.scheduleWatchdog(applicationContext, 30_000L)
-      KidsGuardBootJobService.scheduleImmediateNetworkWake(applicationContext, 5_000L)
+      start(applicationContext, cid, enableProjectionFgs = false)
+      com.example.receiver.KidsGuardWatchdogReceiver.scheduleWatchdog(applicationContext, 10_000L)
+      KidsGuardBootJobService.scheduleImmediateNetworkWake(applicationContext, 3_000L)
+      KidsGuardBootJobService.scheduleExpeditedNetworkWake(applicationContext)
+      KidsGuardBootJobService.schedulePeriodic(applicationContext)
     } catch (_: Exception) {}
   }
 
@@ -2792,6 +2802,8 @@ class KidsGuardBackgroundService : Service() {
         )
         com.example.receiver.KidsGuardWatchdogReceiver.scheduleWatchdog(applicationContext, 15_000L)
         KidsGuardBootJobService.scheduleImmediateNetworkWake(applicationContext, 5_000L)
+        KidsGuardBootJobService.scheduleExpeditedNetworkWake(applicationContext)
+        KidsGuardBootJobService.schedulePeriodic(applicationContext)
       }
     } catch (_: Exception) {
     }

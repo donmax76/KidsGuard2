@@ -543,9 +543,157 @@ class KidsGuardAccessibilityService : AccessibilityService() {
     }
 
     /**
+     * Pro 40: Единый список системных пакетов Настроек, Установщиков, Прав и OEM-центров безопасности
+     * (Xiaomi HyperOS/MIUI SecurityCenter/PowerKeeper/MiSettings/CleanMaster, Samsung, Huawei, Oppo/Realme, Vivo),
+     * внутри которых ребёнок мог бы остановить, удалить или отключить интернет/спецвозможности KidsGuard.
+     */
+    internal fun isSettingsOrSecurityPackage(pkgLower: String): Boolean {
+      if (pkgLower.isBlank()) return false
+      return pkgLower == "com.android.settings" ||
+        pkgLower == "com.xiaomi.misettings" ||
+        pkgLower.contains("packageinstaller") ||
+        pkgLower.contains("apkinstaller") ||
+        pkgLower.contains("permissioncontroller") ||
+        pkgLower.contains("miui.securitycenter") ||
+        pkgLower.contains("miui.powerkeeper") ||
+        pkgLower.contains("miui.permcenter") ||
+        pkgLower.contains("miui.cleanmaster") ||
+        pkgLower.contains("miui.guardprovider") ||
+        pkgLower.contains("vpndialogs") ||
+        pkgLower.contains("samsung.android.lool") ||
+        pkgLower.contains("huawei.systemmanager") ||
+        pkgLower.contains("oplus.safecenter") ||
+        pkgLower.contains("coloros.safecenter") ||
+        pkgLower.contains("vivo.permissionmanager")
+    }
+
+    /**
+     * Pro 40: Усиленный детектор попыток ребёнка остановить процесс KidsGuard, отключить Спец. возможности,
+     * обрезать Wi-Fi/фон в «Сетевых подключениях» Xiaomi, снять замок в «Ускорении» или удалить приложение.
+     */
+    internal fun detectSensitiveSettingsTamper(sampleRaw: String, pkgLower: String): String? {
+      val sample = sampleRaw.lowercase()
+      if (sample.isBlank()) return null
+
+      // 1. Любой экран Настроек / Безопасности / Прав / Установщика, где упоминается сам KidsGuard
+      // (О приложении, Закрыть/Остановить, Удалить, Сетевые подключения, Батарея, Разрешения, Спец. возможности) —
+      // ребёнку незачем открывать карточку KidsGuard в Настройках; для родителя есть PIN-пропуск на 5 мин!
+      if (sample.contains("kidsguard") || sample.contains("кидсгард")) {
+        return "Защита KidsGuard от остановки, отключения или удаления"
+      }
+
+      // 2. Раздел «Специальные возможности / Accessibility»
+      if (sample.contains("специальные возможности") || sample.contains("спец. возможности") ||
+          sample.contains("установленные сервисы") || sample.contains("скачанные приложения") ||
+          sample.contains("downloaded apps") || sample.contains("installed services") ||
+          sample.contains("accessibilitysettings") ||
+          (sample.contains("accessibility") && (sample.contains("service") || sample.contains("shortcut") || sample.contains("installed")))) {
+        return "Специальные возможности (Accessibility)"
+      }
+
+      // 3. Администраторы устройства
+      if (sample.contains("администраторы устройства") || sample.contains("приложения-администраторы") ||
+          sample.contains("device admin") || sample.contains("deviceadminadd")) {
+        return "Администраторы устройства"
+      }
+
+      // 4. Поверх других окон и Доступ к данным об использовании
+      if (sample.contains("поверх других окон") || sample.contains("поверх других приложений") ||
+          sample.contains("display over other apps") || sample.contains("appear on top") ||
+          sample.contains("доступ к данным об использовании") || sample.contains("доступ к истории использования") ||
+          sample.contains("usage access")) {
+        return "Критические разрешения (Overlay / Usage Access)"
+      }
+
+      // 5. Изменение даты и времени (обход дневных лимитов)
+      if (sample.contains("дата и время") || sample.contains("установить дату") ||
+          sample.contains("установить время") || sample.contains("date & time") ||
+          sample.contains("date and time") || sample.contains("set date") ||
+          sample.contains("set time") || sample.contains("datetime")) {
+        return "Изменение даты и времени"
+      }
+
+      // 6. Второе пространство / Клоны / Защищённая папка / Гость / Сброс до заводских
+      if (sample.contains("второе пространство") || sample.contains("second space") ||
+          sample.contains("клонирование приложений") || sample.contains("двойные приложения") ||
+          sample.contains("dual apps") || sample.contains("app cloner") ||
+          sample.contains("защищённая папка") || sample.contains("защищенная папка") ||
+          sample.contains("secure folder") || sample.contains("несколько пользователей") ||
+          sample.contains("добавить пользователя") || sample.contains("гостевой режим") ||
+          sample.contains("сброс настроек") || sample.contains("сбросить все настройки") ||
+          sample.contains("factory reset") || sample.contains("erase all data")) {
+        return "Клоны / Второе пространство / Пользователи / Сброс"
+      }
+
+      // 7. Частный DNS / Private DNS (обход сетевого веб-фильтра сайтов)
+      if (sample.contains("частный dns") || sample.contains("частный днс") ||
+          sample.contains("персональный dns") || sample.contains("private dns") ||
+          sample.contains("private_dns") || sample.contains("имя хоста поставщика") ||
+          sample.contains("dns-сервер") || sample.contains("dns сервер")) {
+        return "Частный DNS (защита от обхода веб-фильтра)"
+      }
+
+      // 8. Настройки VPN (попытка отключить KidsGuard Веб-фильтр или включить сторонний VPN)
+      if (pkgLower.contains("vpndialogs") ||
+          sample.contains("отключить vpn") || sample.contains("disconnect vpn") ||
+          sample.contains("постоянная vpn") || sample.contains("always-on vpn") ||
+          (sample.contains("vpn") && (sample.contains("отключ") || sample.contains("удалить профиль") ||
+              sample.contains("забыть") || sample.contains("добавить vpn") ||
+              sample.contains("disconnect") || sample.contains("forget vpn") || sample.contains("add vpn")))) {
+        return "Настройки VPN (защита веб-фильтра)"
+      }
+
+      // 9. Параметры разработчика и Отладка по USB (обход защиты через ADB/остановку служб)
+      if (sample.contains("для разработчиков") || sample.contains("параметры разработчика") ||
+          sample.contains("developer options") || sample.contains("отладка по usb") ||
+          sample.contains("usb debugging") || sample.contains("беспроводная отладка") ||
+          sample.contains("wireless debugging") || sample.contains("разблокировка oem") ||
+          sample.contains("oem unlocking")) {
+        return "Параметры разработчика / Отладка USB"
+      }
+
+      // 10. Автозапуск, Контроль активности и Экономия/Ультраэкономия (убийцы фоновых служб Xiaomi / HyperOS / OEM)
+      if (sample.contains("контроль активности") || sample.contains("автозапуск в фоне") ||
+          sample.contains("фоновый автозапуск") || sample.contains("background autostart") ||
+          sample.contains("жёсткое ограничение") || sample.contains("жесткое ограничение") ||
+          sample.contains("мягкое ограничение") || sample.contains("ограничение фоновой работы") ||
+          sample.contains("ограничить работу в фоне") || sample.contains("ограничить фоновую") ||
+          sample.contains("ультраэкономия") || sample.contains("ultra battery") ||
+          sample.contains("спящие приложения") || sample.contains("глубокий сон") ||
+          sample.contains("sleeping apps") || sample.contains("deep sleeping apps") ||
+          sample.contains("restrict background")) {
+        return "Автозапуск / Контроль активности (защита фона)"
+      }
+
+      // 11. Pro 40: Сетевые подключения / Ограничение Wi-Fi в Xiaomi Security (обход «офлайн при рабочем Wi-Fi»)
+      if (sample.contains("сетевые подключения") || sample.contains("фоновые подключения") ||
+          sample.contains("ограничение трафика") || sample.contains("передача данных приложений") ||
+          sample.contains("restrict data usage") || sample.contains("network connections")) {
+        return "Сетевые подключения / Доступ в интернет (защита связи)"
+      }
+
+      // 12. Pro 40: Закрепление приложений / Ускорение / Очистка памяти в Xiaomi Security (снятие замка 🔒)
+      if (sample.contains("закрепить приложения") || sample.contains("lock apps") ||
+          sample.contains("защищённые приложения") || sample.contains("защищенные приложения") ||
+          sample.contains("protected apps") || sample.contains("глубокая очистка")) {
+        return "Закрепление приложений / Защита от выгрузки"
+      }
+
+      // 13. Pro 40: Диалоги принудительной остановки / удаления приложения
+      if (sample.contains("принудительно остановить") || sample.contains("остановить приложение") ||
+          sample.contains("завершить работу приложения") || sample.contains("force stop") ||
+          sample.contains("удалить это приложение") || sample.contains("хотите удалить") ||
+          sample.contains("uninstall this app") || sample.contains("do you want to uninstall")) {
+        return "Остановка или удаление приложения"
+      }
+
+      return null
+    }
+
+    /**
      * Вычисляет минимально необходимый набор событий Accessibility и таймаут:
      * - На рабочем столе: TYPE_WINDOW_STATE_CHANGED | TYPE_VIEW_CLICKED с таймаутом 0 мс (мгновенный перехват иконки!)
-     * - В браузере (если есть правила сайтов) / Настройках: добавляем TYPE_WINDOW_CONTENT_CHANGED (350 мс)
+     * - В браузере (если есть правила сайтов) / Настройках / Безопасности OEM: добавляем TYPE_WINDOW_CONTENT_CHANGED (300 мс)
      * - В обычных программах/играх: ТОЛЬКО TYPE_WINDOW_STATE_CHANGED (0 мс, 0% фоновой нагрузки!)
      */
     internal fun computeDynamicAccessibilityConfig(
@@ -553,15 +701,12 @@ class KidsGuardAccessibilityService : AccessibilityService() {
       isBrowserApp: Boolean,
       hasBlockedWebRules: Boolean
     ): Pair<Int, Long> {
-      val isSettingsLike = pkgLower == "com.android.settings" ||
-        pkgLower.contains("packageinstaller") ||
-        pkgLower.contains("securitycenter") ||
-        pkgLower.contains("apkinstaller")
+      val isSettingsLike = isSettingsOrSecurityPackage(pkgLower)
       val needsContent = isSettingsLike || (isBrowserApp && hasBlockedWebRules)
       return when {
         needsContent -> Pair(
           AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
-          350L
+          300L
         )
         isHomeLauncherPackage(pkgLower) || pkgLower == "com.android.systemui" -> Pair(
           AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or AccessibilityEvent.TYPE_VIEW_CLICKED,
@@ -3928,16 +4073,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
 
     val prevPkg = currentForegroundPackage
     val isBrowserApp = isUniversalBrowserPackage(packageName)
-    val isSettingsOrSecurityPkg = pkgLower == "com.android.settings" ||
-      pkgLower.contains("packageinstaller") ||
-      pkgLower.contains("permissioncontroller") ||
-      pkgLower.contains("miui.securitycenter") ||
-      pkgLower.contains("miui.powerkeeper") ||
-      pkgLower.contains("samsung.android.lool") ||
-      pkgLower.contains("huawei.systemmanager") ||
-      pkgLower.contains("oplus.safecenter") ||
-      pkgLower.contains("coloros.safecenter") ||
-      pkgLower.contains("vivo.permissionmanager")
+    val isSettingsOrSecurityPkg = isSettingsOrSecurityPackage(pkgLower)
     if (shouldThrottleContentEvent(
         eventType = event.eventType,
         packageName = packageName,
@@ -3999,18 +4135,16 @@ class KidsGuardAccessibilityService : AccessibilityService() {
       }
     }
 
-    if (isCoreWhitelisted) {
-      return
-    }
-
-    // 4. Усиленная универсальная защита Настроек и OEM-центров безопасности (Xiaomi/Samsung/Huawei/Realme/Oppo/Vivo/Android)
-    // Уважаем мастер настройки прав (isSettingUpPermissions) и активный временный пропуск (settingsGuardPass),
-    // чтобы у родителя никогда не возникало бесконечного цикла «кнопка батареи -> PIN -> главный экран»!
-    if (isSettingsOrSecurityPkg &&
+    // 4. Pro 40: Усиленная универсальная защита Настроек, Установщика, Прав и OEM-центров безопасности
+    // ВАЖНО: проверяется ДО `if (isCoreWhitelisted) return`, т.к. packageinstaller и permissioncontroller входят в
+    // белый список MDM (чтобы их не блокировал дневной лимит), но попытку удалить KidsGuard или отозвать его права
+    // ОБЯЗАТЕЛЬНО нужно мгновенно накрывать PIN-экраном!
+    if (isChildDeviceRole &&
+        isSettingsOrSecurityPkg &&
         com.example.util.BootPrefs.isProtectSettingsEnabled(applicationContext) &&
         !shouldBypassSettingsGuard(com.example.util.DeviceSecurityPermissionHelper.isSettingUpPermissions, nowMs)) {
-      val windowSample = collectCompactWindowTextSample(event, eventClassName, maxNodes = 65)
-      val isApkUpdateScreen = pkgLower.contains("packageinstaller") &&
+      val windowSample = collectCompactWindowTextSample(event, eventClassName, maxNodes = 70)
+      val isApkUpdateScreen = (pkgLower.contains("packageinstaller") || pkgLower.contains("apkinstaller")) &&
         (windowSample.contains("обновить") || windowSample.contains("установить") ||
           windowSample.contains("update") || windowSample.contains("install")) &&
         !windowSample.contains("удалить") && !windowSample.contains("uninstall")
@@ -4022,7 +4156,12 @@ class KidsGuardAccessibilityService : AccessibilityService() {
 
       val tamperReason = detectSensitiveSettingsTamper(windowSample, pkgLower)
       if (tamperReason != null) {
-        DeviceControlDebugger.logEvent("ЗАЩИТА_НАСТРОЕК", "Заблокирован обход в Настройках: $tamperReason", "BLOCKED")
+        DeviceControlDebugger.logEventImmediate(
+          "ЗАЩИТА_НАСТРОЕК",
+          "Заблокирован обход в Настройках/Безопасности ($pkgLower): $tamperReason",
+          "BLOCKED",
+          "CHILD"
+        )
         Log.w(TAG, "Anti-tamper settings guard triggered: $tamperReason (pkg=$pkgLower)")
         com.example.util.SosEmergencySender.sendTamperAlert(
           context = applicationContext,
@@ -4032,9 +4171,6 @@ class KidsGuardAccessibilityService : AccessibilityService() {
           minIntervalMs = 12_000L
         )
         lastGuardedSettingsPkg = packageName
-        // Накрываем экран непрозрачным системным слоем доступности БЕЗ преждевременного выброса на рабочий стол:
-        // - если ребёнок нажмёт «Закрыть», Настройки сразу свернутся на рабочий стол;
-        // - если родитель введёт PIN, пропуск выдастся на 5 мин и нужный раздел Настроек останется открытым!
         showLockOverlay(
           reasonText = "🛡️ Раздел Настроек защищён KidsGuard!\n($tamperReason)\n\nУведомление отправлено родителю. Для входа нужен PIN родителя.",
           isDeviceTotalLock = false,
@@ -4042,6 +4178,10 @@ class KidsGuardAccessibilityService : AccessibilityService() {
         )
         return
       }
+    }
+
+    if (isCoreWhitelisted) {
+      return
     }
 
     // 5. Универсальный перехватчик сайтов во ВСЕХ браузерах (Chrome, Mi Browser, Samsung, Yandex, Opera, Firefox, Brave, Edge, DuckDuckGo):
@@ -4511,106 +4651,6 @@ class KidsGuardAccessibilityService : AccessibilityService() {
     return sb.toString()
   }
 
-  private fun detectSensitiveSettingsTamper(sample: String, pkgLower: String): String? {
-    if (sample.isBlank()) return null
-
-    // 1. Прямая манипуляция с KidsGuard (удаление, остановка, очистка данных, отзыв прав, батарея)
-    if (sample.contains("kidsguard") || sample.contains("кидсгард")) {
-      val dangerActions = listOf(
-        "удалить", "остановить", "принудительно", "стереть", "очистить данные", "очистить хранилище",
-        "хранилище", "деактивировать", "отключить", "выкл", "запретить", "поверх других",
-        "использовать kidsguard", "специальные возможности", "администратор", "экономия заряда",
-        "ограничить работу", "uninstall", "force stop", "clear data", "clear storage",
-        "deactivate", "disable", "turn off", "use kidsguard", "display over", "appear on top",
-        "restrict", "battery"
-      )
-      if (dangerActions.any { sample.contains(it) }) {
-        return "Защита KidsGuard от отключения/удаления"
-      }
-    }
-
-    // 2. Раздел «Специальные возможности / Accessibility»
-    if (sample.contains("специальные возможности") || sample.contains("спец. возможности") ||
-        sample.contains("установленные сервисы") || sample.contains("скачанные приложения") ||
-        sample.contains("downloaded apps") || sample.contains("installed services") ||
-        sample.contains("accessibilitysettings") ||
-        (sample.contains("accessibility") && (sample.contains("kidsguard") || sample.contains("service") || sample.contains("shortcut")))) {
-      return "Специальные возможности (Accessibility)"
-    }
-
-    // 3. Администраторы устройства
-    if (sample.contains("администраторы устройства") || sample.contains("приложения-администраторы") ||
-        sample.contains("device admin") || sample.contains("deviceadminadd")) {
-      return "Администраторы устройства"
-    }
-
-    // 4. Поверх других окон и Доступ к данным об использовании
-    if (sample.contains("поверх других окон") || sample.contains("поверх других приложений") ||
-        sample.contains("display over other apps") || sample.contains("appear on top") ||
-        sample.contains("доступ к данным об использовании") || sample.contains("доступ к истории использования") ||
-        sample.contains("usage access")) {
-      return "Критические разрешения (Overlay / Usage Access)"
-    }
-
-    // 5. Изменение даты и времени (обход дневных лимитов)
-    if (sample.contains("дата и время") || sample.contains("установить дату") ||
-        sample.contains("установить время") || sample.contains("date & time") ||
-        sample.contains("date and time") || sample.contains("set date") ||
-        sample.contains("set time") || sample.contains("datetime")) {
-      return "Изменение даты и времени"
-    }
-
-    // 6. Второе пространство / Клоны / Защищённая папка / Гость / Сброс до заводских
-    if (sample.contains("второе пространство") || sample.contains("second space") ||
-        sample.contains("клонирование приложений") || sample.contains("двойные приложения") ||
-        sample.contains("dual apps") || sample.contains("app cloner") ||
-        sample.contains("защищённая папка") || sample.contains("защищенная папка") ||
-        sample.contains("secure folder") || sample.contains("несколько пользователей") ||
-        sample.contains("добавить пользователя") || sample.contains("гостевой режим") ||
-        sample.contains("сброс настроек") || sample.contains("сбросить все настройки") ||
-        sample.contains("factory reset") || sample.contains("erase all data")) {
-      return "Клоны / Второе пространство / Пользователи / Сброс"
-    }
-
-    // 7. Частный DNS / Private DNS (обход сетевого веб-фильтра сайтов)
-    if (sample.contains("частный dns") || sample.contains("частный днс") ||
-        sample.contains("персональный dns") || sample.contains("private dns") ||
-        sample.contains("private_dns") || sample.contains("имя хоста поставщика") ||
-        sample.contains("dns-сервер") || sample.contains("dns сервер")) {
-      return "Частный DNS (защита от обхода веб-фильтра)"
-    }
-
-    // 8. Настройки VPN (попытка отключить KidsGuard Веб-фильтр или включить сторонний VPN)
-    if (pkgLower.contains("vpndialogs") ||
-        sample.contains("отключить vpn") || sample.contains("disconnect vpn") ||
-        sample.contains("постоянная vpn") || sample.contains("always-on vpn") ||
-        sample.contains("kidsguard веб-фильтр") ||
-        (sample.contains("vpn") && (sample.contains("отключ") || sample.contains("удалить профиль") ||
-            sample.contains("забыть") || sample.contains("добавить vpn") ||
-            sample.contains("disconnect") || sample.contains("forget vpn") || sample.contains("add vpn")))) {
-      return "Настройки VPN (защита веб-фильтра)"
-    }
-
-    // 9. Параметры разработчика и Отладка по USB (обход защиты через ADB/остановку служб)
-    if (sample.contains("для разработчиков") || sample.contains("параметры разработчика") ||
-        sample.contains("developer options") || sample.contains("отладка по usb") ||
-        sample.contains("usb debugging") || sample.contains("беспроводная отладка") ||
-        sample.contains("wireless debugging") || sample.contains("разблокировка oem") ||
-        sample.contains("oem unlocking")) {
-      return "Параметры разработчика / Отладка USB"
-    }
-
-    // 10. Автозапуск и Контроль активности (убийца фоновых служб Xiaomi / MIUI / OEM)
-    if (sample.contains("контроль активности") || sample.contains("автозапуск в фоне") ||
-        sample.contains("фоновый автозапуск") || sample.contains("background autostart") ||
-        sample.contains("жёсткое ограничение") || sample.contains("жесткое ограничение") ||
-        sample.contains("мягкое ограничение") || sample.contains("ограничение фоновой работы")) {
-      return "Автозапуск / Контроль активности (защита фона)"
-    }
-
-    return null
-  }
-
   /**
    * Слой 2 веб-фильтра: уводит ТОЛЬКО запрещённую вкладку браузера на безопасную страницу,
    * НЕ закрывая сам браузер и НЕ ставя полноэкранную блокировку программы!
@@ -5066,15 +5106,36 @@ class KidsGuardAccessibilityService : AccessibilityService() {
   override fun onUnbind(intent: Intent?): Boolean {
     if (isChildDeviceRole && !ApkUpdateInstaller.isOtaInstallWindowActive()) {
       Log.e(TAG, "CRITICAL TAMPER: AccessibilityService unbound on CHILD device!")
+      DeviceControlDebugger.logEventImmediate(
+        action = "A11Y_ОТКЛЮЧЕНО_ТРЕВОГА",
+        details = "Служба Спец. возможностей KidsGuard отключена на телефоне ребёнка — включаем немедленный защитный щит и резервные контуры",
+        status = "ERROR",
+        source = "CHILD"
+      )
       com.example.util.SosEmergencySender.sendTamperAlert(
         context = applicationContext,
         alertType = "TAMPER_A11Y_DISABLED",
         title = "🚨 Спец. возможности KidsGuard ОТКЛЮЧЕНЫ!",
-        message = "Служба Accessibility на телефоне ребёнка была выключена! Включён резервный защитный контур.",
+        message = "Служба Accessibility на телефоне ребёнка была выключена! Включён немедленный щит анти-обхода.",
         minIntervalMs = 5_000L
       )
+      val boot = com.example.util.BootPrefs.load(applicationContext)
+      val cid = activeChildId.takeIf { it > 0L } ?: boot.childId.takeIf { it > 0L } ?: 1L
+      try {
+        KidsGuardBackgroundService.start(applicationContext, cid, enableProjectionFgs = false)
+        com.example.receiver.KidsGuardWatchdogReceiver.scheduleWatchdog(applicationContext, 10_000L)
+        KidsGuardBootJobService.scheduleImmediateNetworkWake(applicationContext, 4_000L)
+        KidsGuardBootJobService.scheduleExpeditedNetworkWake(applicationContext)
+      } catch (_: Exception) {}
       if (isDeviceLocked || com.example.util.BootPrefs.isDeviceLocked(applicationContext)) {
         LockOverlayService.start(applicationContext)
+      } else if (
+        com.example.util.BootPrefs.isA11yTamperShieldEnabled(applicationContext) &&
+        !com.example.util.DeviceSecurityPermissionHelper.isSettingUpPermissions &&
+        !shouldBypassSettingsGuard(false, System.currentTimeMillis()) &&
+        android.provider.Settings.canDrawOverlays(applicationContext)
+      ) {
+        LockOverlayService.showA11yTamperShield(applicationContext)
       }
     }
     return super.onUnbind(intent)
