@@ -706,7 +706,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
       return when {
         needsContent -> Pair(
           AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
-          300L
+          350L
         )
         isHomeLauncherPackage(pkgLower) || pkgLower == "com.android.systemui" -> Pair(
           AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or AccessibilityEvent.TYPE_VIEW_CLICKED,
