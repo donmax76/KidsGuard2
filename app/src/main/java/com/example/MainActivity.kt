@@ -117,6 +117,7 @@ class MainActivity : ComponentActivity() {
         val allChildren = dao.getAllChildrenOnce()
 
         com.example.data.cloud.DirectP2pSocketEngine.appContext = applicationContext
+        com.example.data.cloud.ChildPowerStats.hydrateFromDisk(applicationContext)
         com.example.data.cloud.RealtimeCloudRelay.hydrateParentPresenceFromDisk(applicationContext)
         com.example.data.cloud.DirectP2pSocketEngine.startEngine("PARENT")
         com.example.data.cloud.RealtimeCloudRelay.hydrateCacheFromLocalDbIfEmpty()

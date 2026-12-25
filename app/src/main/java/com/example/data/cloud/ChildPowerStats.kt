@@ -201,6 +201,103 @@ object ChildPowerStats {
     if (rawId > 0L && rawId != id) updated = updated + (rawId to snapshot)
     if (canonicalId > 0L && canonicalId != id) updated = updated + (canonicalId to snapshot)
     _byChild.value = updated
+    if (snapshot.hasEnergyProfile) {
+      persistSnapshotToDisk(id, snapshot)
+    }
+  }
+
+  private const val POWER_CACHE_PREFS = "kidsguard_parent_power_cache"
+  private const val KEY_POWER_CACHE_JSON = "power_snapshots_json"
+
+  @Volatile
+  private var hydratedFromDisk: Boolean = false
+
+  private fun persistSnapshotToDisk(childId: Long, snap: Snapshot) {
+    val ctx = DirectP2pSocketEngine.appContext ?: return
+    if (DirectP2pSocketEngine.currentRole == "CHILD") return
+    try {
+      val prefs = ctx.applicationContext.getSharedPreferences(POWER_CACHE_PREFS, android.content.Context.MODE_PRIVATE)
+      val root = try {
+        val raw = prefs.getString(KEY_POWER_CACHE_JSON, null)
+        if (raw.isNullOrBlank()) JSONObject() else JSONObject(raw)
+      } catch (_: Exception) {
+        JSONObject()
+      }
+      val item = JSONObject().apply {
+        put("appEnergyPercent", snap.appPercent)
+        put("appMahPerHour", snap.mahPerHour.toDouble())
+        put("percentPerHour", snap.percentPerHour.toDouble())
+        put("cpuPercent1m", snap.cpuPercent1m.toDouble())
+        put("energyProfileV2", true)
+        put("energyMode", snap.energyModeCode)
+        put("normStatus", snap.normStatusCode)
+        put("normMaxPctPerHour", snap.normMaxPercentPerHour.toDouble())
+        put("normMaxMahPerHour", snap.normMaxMahPerHour.toDouble())
+        put("idlePctPerHour", snap.idlePctPerHour.toDouble())
+        put("idleMahPerHour", snap.idleMahPerHour.toDouble())
+        put("parentViewPctPerHour", snap.parentViewPctPerHour.toDouble())
+        put("parentViewMahPerHour", snap.parentViewMahPerHour.toDouble())
+        put("liveScreenPctPerHour", snap.liveScreenPctPerHour.toDouble())
+        put("liveScreenMahPerHour", snap.liveScreenMahPerHour.toDouble())
+        put("screenMah", snap.screenMah.toDouble())
+        put("gpsMah", snap.gpsMah.toDouble())
+        put("networkMah", snap.networkMah.toDouble())
+        put("controlMah", snap.controlMah.toDouble())
+        put("dnsMah", snap.dnsMah.toDouble())
+        put("batteryCapacityMah", snap.batteryCapacityMah)
+        put("isCharging", snap.isCharging)
+        put("measurementSource", snap.measurementSource)
+        put("updatedAtMs", snap.updatedAtMs)
+      }
+      root.put(childId.toString(), item)
+      prefs.edit().putString(KEY_POWER_CACHE_JSON, root.toString()).apply()
+    } catch (_: Exception) {}
+  }
+
+  fun hydrateFromDisk(context: android.content.Context?) {
+    if (context == null || hydratedFromDisk) return
+    hydratedFromDisk = true
+    try {
+      val prefs = context.applicationContext.getSharedPreferences(POWER_CACHE_PREFS, android.content.Context.MODE_PRIVATE)
+      val raw = prefs.getString(KEY_POWER_CACHE_JSON, null) ?: return
+      val root = JSONObject(raw)
+      val keys = root.keys()
+      var map = _byChild.value
+      while (keys.hasNext()) {
+        val k = keys.next()
+        val cid = k.toLongOrNull() ?: continue
+        if (map[cid]?.hasEnergyProfile == true) continue
+        val o = root.optJSONObject(k) ?: continue
+        val snap = Snapshot(
+          appPercent = o.optInt("appEnergyPercent", -1),
+          mahPerHour = o.optDouble("appMahPerHour", 0.0).toFloat(),
+          percentPerHour = o.optDouble("percentPerHour", 0.0).toFloat(),
+          cpuPercent1m = o.optDouble("cpuPercent1m", -1.0).toFloat(),
+          energyModeCode = o.optString("energyMode", "IDLE"),
+          normStatusCode = o.optString("normStatus", "OK"),
+          normMaxPercentPerHour = o.optDouble("normMaxPctPerHour", 1.5).toFloat(),
+          normMaxMahPerHour = o.optDouble("normMaxMahPerHour", 68.0).toFloat(),
+          idlePctPerHour = o.optDouble("idlePctPerHour", -1.0).toFloat(),
+          idleMahPerHour = o.optDouble("idleMahPerHour", -1.0).toFloat(),
+          parentViewPctPerHour = o.optDouble("parentViewPctPerHour", -1.0).toFloat(),
+          parentViewMahPerHour = o.optDouble("parentViewMahPerHour", -1.0).toFloat(),
+          liveScreenPctPerHour = o.optDouble("liveScreenPctPerHour", -1.0).toFloat(),
+          liveScreenMahPerHour = o.optDouble("liveScreenMahPerHour", -1.0).toFloat(),
+          screenMah = o.optDouble("screenMah", 0.0).toFloat(),
+          gpsMah = o.optDouble("gpsMah", 0.0).toFloat(),
+          networkMah = o.optDouble("networkMah", 0.0).toFloat(),
+          controlMah = o.optDouble("controlMah", 0.0).toFloat(),
+          dnsMah = o.optDouble("dnsMah", 0.0).toFloat(),
+          batteryCapacityMah = o.optInt("batteryCapacityMah", 4500),
+          isCharging = o.optBoolean("isCharging", false),
+          measurementSource = o.optString("measurementSource", ""),
+          hasEnergyProfile = true,
+          updatedAtMs = o.optLong("updatedAtMs", 0L)
+        )
+        map = map + (cid to snap)
+      }
+      _byChild.value = map
+    } catch (_: Exception) {}
   }
 
   /**
