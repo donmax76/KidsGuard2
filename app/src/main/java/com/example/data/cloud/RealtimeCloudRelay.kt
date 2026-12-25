@@ -204,6 +204,73 @@ object RealtimeCloudRelay {
   }
   // Авторитетные блокировки приложений родителя: "{childId}_{pkg}" -> Triple(isBlocked, dailyLimitMinutes, ts)
   private val authoritativeAppRules = ConcurrentHashMap<String, Triple<Boolean?, Int?, Long>>()
+  // Pro 39: Активные разовые разрешения приложений (для UI родителя): "{childId}_{pkgLower}" -> untilMs
+  private const val PARENT_TEMP_ALLOWS_PREFS = "kidsguard_parent_temp_allows_v39"
+  private val oneTimeAppAllowsMap = ConcurrentHashMap<String, Long>()
+  private val _oneTimeAppAllowsFlow = MutableStateFlow<Map<String, Long>>(emptyMap())
+  val oneTimeAppAllowsFlow: StateFlow<Map<String, Long>> = _oneTimeAppAllowsFlow.asStateFlow()
+  @Volatile
+  private var oneTimeAllowsHydratedFromDisk = false
+
+  fun hydrateParentOneTimeAllowsFromDisk(context: Context?) {
+    if (context == null || oneTimeAllowsHydratedFromDisk) return
+    oneTimeAllowsHydratedFromDisk = true
+    try {
+      val prefs = context.applicationContext.getSharedPreferences(PARENT_TEMP_ALLOWS_PREFS, Context.MODE_PRIVATE)
+      val raw = prefs.getString("allows_map", "").orEmpty()
+      if (raw.isBlank()) return
+      val root = JSONObject(raw)
+      val now = System.currentTimeMillis()
+      val keys = root.keys()
+      var loadedAny = false
+      while (keys.hasNext()) {
+        val k = keys.next()
+        val until = root.optLong(k, 0L)
+        if (until > now) {
+          oneTimeAppAllowsMap[k] = until
+          loadedAny = true
+        }
+      }
+      if (loadedAny) {
+        _oneTimeAppAllowsFlow.value = oneTimeAppAllowsMap.toMap()
+      }
+    } catch (_: Exception) {}
+  }
+
+  private fun persistParentOneTimeAllowsToDisk() {
+    val ctx = DirectP2pSocketEngine.appContext ?: return
+    try {
+      val now = System.currentTimeMillis()
+      val root = JSONObject()
+      for ((k, v) in oneTimeAppAllowsMap.entries.toList()) {
+        if (v > now) root.put(k, v) else oneTimeAppAllowsMap.remove(k)
+      }
+      ctx.applicationContext
+        .getSharedPreferences(PARENT_TEMP_ALLOWS_PREFS, Context.MODE_PRIVATE)
+        .edit()
+        .putString("allows_map", root.toString())
+        .apply()
+    } catch (_: Exception) {}
+  }
+
+  fun recordOneTimeAppAllow(childId: Long, packageName: String, untilMs: Long) {
+    val pkgKey = packageName.trim().lowercase()
+    if (pkgKey.isBlank()) return
+    val now = System.currentTimeMillis()
+    val canon = try { resolveCanonicalChildId(childId) } catch (_: Exception) { childId }
+    for (cid in linkedSetOf(childId, canon)) {
+      if (cid <= 0L) continue
+      val key = "${cid}_$pkgKey"
+      if (untilMs > now) {
+        oneTimeAppAllowsMap[key] = untilMs
+      } else {
+        oneTimeAppAllowsMap.remove(key)
+      }
+    }
+    _oneTimeAppAllowsFlow.value = oneTimeAppAllowsMap.filterValues { it > now }
+    persistParentOneTimeAllowsToDisk()
+  }
+
   @Volatile
   private var latestGlobalLockOverride: Pair<Boolean, Long>? = null
 
@@ -2146,14 +2213,22 @@ object RealtimeCloudRelay {
         val pkgKey = pkg.lowercase()
         val blockedVal = if (m.has("isBlocked")) m.optBoolean("isBlocked") else null
         val limitVal = if (m.has("dailyLimitMinutes")) m.optInt("dailyLimitMinutes") else null
+        val tempAllowUntilVal = if (m.has("tempAllowUntilMs")) m.optLong("tempAllowUntilMs", 0L) else null
         val senderModel = m.optString("senderModel", "").trim().ifBlank { "Телефон родителя" }
         if (pkgKey.isNotBlank()) {
-          val prevRule = authoritativeAppRules["${cid}_$pkgKey"]
-          authoritativeAppRules["${cid}_$pkgKey"] = Triple(
-            blockedVal ?: prevRule?.first,
-            limitVal ?: prevRule?.second,
-            now
-          )
+          if (blockedVal != null || limitVal != null) {
+            val prevRule = authoritativeAppRules["${cid}_$pkgKey"]
+            authoritativeAppRules["${cid}_$pkgKey"] = Triple(
+              blockedVal ?: prevRule?.first,
+              limitVal ?: prevRule?.second,
+              now
+            )
+          }
+          if (blockedVal == true) {
+            recordOneTimeAppAllow(cid, pkgKey, 0L)
+          } else if (tempAllowUntilVal != null) {
+            recordOneTimeAppAllow(cid, pkgKey, tempAllowUntilVal)
+          }
         }
         val current = appsCache[cid]?.toMutableList()
         if (current != null) {
@@ -2166,9 +2241,13 @@ object RealtimeCloudRelay {
             appsCache[cid] = current
           }
         }
-        // Мгновенно синхронизируем изменение блокировки/лимита строго для целевого childId
+        // Мгновенно синхронизируем изменение блокировки/лимита/разового разрешения строго для целевого childId
         val ctx = DirectP2pSocketEngine.appContext
         if (ctx != null && pkg.isNotBlank()) {
+          if (DirectP2pSocketEngine.currentRole == "CHILD" && tempAllowUntilVal != null) {
+            val remMin = com.example.util.BootPrefs.remainingOneTimeAppAllowMinutes(tempAllowUntilVal, now)
+            com.example.service.KidsGuardAccessibilityService.applyRemoteOneTimeAppAllow(ctx, pkg, remMin)
+          }
           if (DirectP2pSocketEngine.currentRole == "CHILD" && blockedVal != null) {
             val prevBlocked = com.example.util.BootPrefs.isPackageBlocked(ctx, pkg)
             val appLabel = com.example.util.DeviceUsageTracker.getFriendlyAppLabel(ctx, pkg)
@@ -3853,23 +3932,38 @@ object RealtimeCloudRelay {
     )
   }
 
-  suspend fun publishAppUpdate(childId: Long, packageName: String, isBlocked: Boolean?, limitMinutes: Int?) {
+  suspend fun publishAppUpdate(
+    childId: Long,
+    packageName: String,
+    isBlocked: Boolean?,
+    limitMinutes: Int?,
+    tempAllowUntilMs: Long? = null
+  ) {
     val rawId = if (childId > 0L) childId else 1L
     val targetId = resolveCanonicalChildId(rawId)
     val pkgKey = packageName.trim().lowercase()
     val now = System.currentTimeMillis()
     if (pkgKey.isNotBlank()) {
-      val prevRule = authoritativeAppRules["${targetId}_$pkgKey"]
-      authoritativeAppRules["${targetId}_$pkgKey"] = Triple(
-        isBlocked ?: prevRule?.first,
-        limitMinutes ?: prevRule?.second,
-        now
-      )
-      authoritativeAppRules["${rawId}_$pkgKey"] = Triple(
-        isBlocked ?: prevRule?.first,
-        limitMinutes ?: prevRule?.second,
-        now
-      )
+      if (isBlocked != null || limitMinutes != null) {
+        val prevRule = authoritativeAppRules["${targetId}_$pkgKey"]
+        authoritativeAppRules["${targetId}_$pkgKey"] = Triple(
+          isBlocked ?: prevRule?.first,
+          limitMinutes ?: prevRule?.second,
+          now
+        )
+        authoritativeAppRules["${rawId}_$pkgKey"] = Triple(
+          isBlocked ?: prevRule?.first,
+          limitMinutes ?: prevRule?.second,
+          now
+        )
+      }
+      if (isBlocked == true) {
+        recordOneTimeAppAllow(targetId, pkgKey, 0L)
+        if (rawId != targetId) recordOneTimeAppAllow(rawId, pkgKey, 0L)
+      } else if (tempAllowUntilMs != null) {
+        recordOneTimeAppAllow(targetId, pkgKey, tempAllowUntilMs)
+        if (rawId != targetId) recordOneTimeAppAllow(rawId, pkgKey, tempAllowUntilMs)
+      }
       if (isBlocked != null && DirectP2pSocketEngine.currentRole != "CHILD") {
         val ctxForSave = DirectP2pSocketEngine.appContext
         if (ctxForSave != null) {
@@ -3905,6 +3999,7 @@ object RealtimeCloudRelay {
       put("packageName", packageName)
       if (isBlocked != null) put("isBlocked", isBlocked)
       if (limitMinutes != null) put("dailyLimitMinutes", limitMinutes)
+      if (tempAllowUntilMs != null) put("tempAllowUntilMs", tempAllowUntilMs)
       if (senderModel.isNotBlank()) put("senderModel", senderModel)
       put("timestamp", now)
     }
@@ -3915,19 +4010,22 @@ object RealtimeCloudRelay {
     )
     DirectP2pSocketEngine.pushDirectLanPacket(json)
     DirectP2pSocketEngine.broadcastUdpJson(json)
-    // Pro 33: При блокировке одного приложения PARENT_POLICY_SYNC больше НИКОГДА не снимает блокировки других программ!
-    // Снять блокировку через PARENT_POLICY_SYNC можно ТОЛЬКО для конкретно разблокированного пакета (explicitUnblockedPackages).
-    val explicitUnblocked = if (isBlocked == false) {
-      val k = packageName.trim().lowercase()
-      if (k.isNotBlank()) setOf(k) else emptySet()
-    } else {
-      emptySet()
+    // Для чисто разового разрешения (без изменения блокировки/лимита) не перезаписываем общую политику PARENT_POLICY_SYNC
+    if (isBlocked != null || limitMinutes != null) {
+      // Pro 33: При блокировке одного приложения PARENT_POLICY_SYNC больше НИКОГДА не снимает блокировки других программ!
+      // Снять блокировку через PARENT_POLICY_SYNC можно ТОЛЬКО для конкретно разблокированного пакета (explicitUnblockedPackages).
+      val explicitUnblocked = if (isBlocked == false) {
+        val k = packageName.trim().lowercase()
+        if (k.isNotBlank()) setOf(k) else emptySet()
+      } else {
+        emptySet()
+      }
+      publishAuthoritativeParentPolicy(
+        childId = targetId,
+        isExplicitUserChange = isBlocked == false,
+        explicitUnblockedPackages = explicitUnblocked
+      )
     }
-    publishAuthoritativeParentPolicy(
-      childId = targetId,
-      isExplicitUserChange = isBlocked == false,
-      explicitUnblockedPackages = explicitUnblocked
-    )
   }
 
   private val lastRetainedPolicyPurgeAtByKey = java.util.concurrent.ConcurrentHashMap<String, Long>()

@@ -175,6 +175,21 @@ class FirebaseSyncService(context: Context) {
     sendRemoteCommand(childId, "LIMIT_APP", "$packageName|$limitMinutes")
   }
 
+  suspend fun grantOneTimeAppAllow(childId: Long, packageName: String, minutes: Int): Long {
+    val safeMin = minutes.coerceIn(0, 240)
+    val untilMs = com.example.util.BootPrefs.computeOneTimeAppAllowUntilMs(safeMin)
+    RealtimeCloudRelay.recordOneTimeAppAllow(childId, packageName, untilMs)
+    RealtimeCloudRelay.publishAppUpdate(
+      childId = childId,
+      packageName = packageName,
+      isBlocked = null,
+      limitMinutes = null,
+      tempAllowUntilMs = untilMs
+    )
+    sendRemoteCommand(childId, "TEMP_ALLOW_APP", "$packageName|$safeMin")
+    return untilMs
+  }
+
   // --- REMOTE COMMANDS (PARENT -> CHILD via P2P in REALTIME) ---
 
   suspend fun sendRemoteCommand(

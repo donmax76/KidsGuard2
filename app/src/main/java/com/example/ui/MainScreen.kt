@@ -635,6 +635,7 @@ fun MainScreen(viewModel: ParentControlViewModel = viewModel()) {
             isStudyModeActive = activeChild?.studyModeActive ?: false,
             onToggleAppBlocked = { viewModel.toggleAppBlocked(it) },
             onUpdateAppLimit = { id, limit -> viewModel.setAppLimit(id, limit) },
+            onGrantOneTimeAllow = { id, minutes -> viewModel.grantOneTimeAppAllow(id, minutes) },
             onAddNewApp = { name, cat, limit, icon -> viewModel.addNewApp(name, cat, limit, icon) },
             onSyncRealApps = { viewModel.syncRealAppsForActiveChild() },
             onBatchSetBlocked = { list, blocked -> viewModel.setAppsBlockedBatch(list, blocked) }

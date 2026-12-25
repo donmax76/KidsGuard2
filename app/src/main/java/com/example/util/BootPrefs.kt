@@ -213,6 +213,7 @@ object BootPrefs {
   private const val KEY_BLOCKED_PACKAGES_CSV = "blockedPackagesCsv"
   private const val KEY_BLOCKED_DOMAINS_CSV = "blockedDomainsCsv"
   private const val KEY_APP_LIMITS_JSON = "appLimitsJson"
+  private const val KEY_TEMP_APP_ALLOW_JSON = "tempAppAllowUntilJson"
   private const val KEY_APP_USED_MINUTES_JSON = "appUsedMinutesTodayJson"
   private const val KEY_APP_USED_DATE_ISO = "appUsedMinutesDateIso"
   private const val KEY_DAILY_SCREEN_LIMIT_MIN = "dailyScreenLimitMinutes"
@@ -600,6 +601,140 @@ object BootPrefs {
     } catch (_: Exception) {
       emptyMap()
     }
+  }
+
+  // Pro 39: Разовое временное разрешение для конкретного приложения (packageName -> untilMs).
+  // Не меняет постоянный дневной лимит и не снимает постоянную блокировку — после истечения обнуляется автоматически.
+  private val oneTimeAppAllowMemoryCache = java.util.concurrent.ConcurrentHashMap<String, Long>()
+  @Volatile
+  private var oneTimeAppAllowLoadedFromDisk = false
+
+  internal fun computeOneTimeAppAllowUntilMs(
+    minutes: Int,
+    nowMs: Long = System.currentTimeMillis(),
+    maxMinutes: Int = 240
+  ): Long {
+    val safeMin = minutes.coerceIn(0, maxMinutes)
+    return if (safeMin <= 0) 0L else nowMs + safeMin * 60_000L
+  }
+
+  internal fun isOneTimeAppAllowActive(
+    untilMs: Long,
+    nowMs: Long = System.currentTimeMillis()
+  ): Boolean = untilMs > 0L && nowMs <= untilMs
+
+  internal fun remainingOneTimeAppAllowMinutes(
+    untilMs: Long,
+    nowMs: Long = System.currentTimeMillis()
+  ): Int {
+    if (untilMs <= nowMs) return 0
+    return kotlin.math.ceil((untilMs - nowMs).toDouble() / 60_000.0).toInt().coerceAtLeast(1)
+  }
+
+  private fun ensureOneTimeAppAllowLoaded(context: Context?) {
+    if (context == null || oneTimeAppAllowLoadedFromDisk) return
+    oneTimeAppAllowLoadedFromDisk = true
+    try {
+      val raw = prefs(context).getString(KEY_TEMP_APP_ALLOW_JSON, "")?.trim().orEmpty()
+      if (raw.isBlank()) return
+      val json = org.json.JSONObject(raw)
+      val keys = json.keys()
+      while (keys.hasNext()) {
+        val k = keys.next().trim().lowercase()
+        val v = json.optLong(k, 0L)
+        if (k.isNotBlank() && !k.contains("kidsguard") && v > 0L) {
+          oneTimeAppAllowMemoryCache[k] = v
+        }
+      }
+    } catch (_: Exception) {}
+  }
+
+  private fun persistOneTimeAppAllowCache(context: Context?) {
+    if (context == null) return
+    try {
+      val json = org.json.JSONObject()
+      for ((k, v) in oneTimeAppAllowMemoryCache) {
+        if (v > 0L) json.put(k, v)
+      }
+      prefs(context).edit().putString(KEY_TEMP_APP_ALLOW_JSON, json.toString()).commit()
+    } catch (_: Exception) {}
+  }
+
+  fun saveOneTimeAppAllow(
+    context: Context?,
+    packageName: String,
+    untilMs: Long,
+    nowMs: Long = System.currentTimeMillis()
+  ) {
+    val cleanPkg = packageName.trim().lowercase()
+    if (cleanPkg.isBlank() || cleanPkg.contains("kidsguard")) return
+    ensureOneTimeAppAllowLoaded(context)
+    if (isOneTimeAppAllowActive(untilMs, nowMs)) {
+      oneTimeAppAllowMemoryCache[cleanPkg] = untilMs
+    } else {
+      oneTimeAppAllowMemoryCache.remove(cleanPkg)
+    }
+    persistOneTimeAppAllowCache(context)
+  }
+
+  fun clearOneTimeAppAllow(context: Context?, packageName: String) {
+    saveOneTimeAppAllow(context, packageName, 0L)
+  }
+
+  fun getOneTimeAppAllowUntilMs(
+    context: Context?,
+    packageName: String,
+    nowMs: Long = System.currentTimeMillis()
+  ): Long {
+    val cleanPkg = packageName.trim().lowercase()
+    if (cleanPkg.isBlank()) return 0L
+    ensureOneTimeAppAllowLoaded(context)
+    val until = oneTimeAppAllowMemoryCache[cleanPkg] ?: return 0L
+    if (isOneTimeAppAllowActive(until, nowMs)) return until
+    oneTimeAppAllowMemoryCache.remove(cleanPkg)
+    persistOneTimeAppAllowCache(context)
+    return 0L
+  }
+
+  fun getActiveOneTimeAppAllowMap(
+    context: Context?,
+    nowMs: Long = System.currentTimeMillis()
+  ): Map<String, Long> {
+    ensureOneTimeAppAllowLoaded(context)
+    var removedAny = false
+    val active = LinkedHashMap<String, Long>()
+    for ((k, v) in oneTimeAppAllowMemoryCache.entries.toList()) {
+      if (isOneTimeAppAllowActive(v, nowMs)) {
+        active[k] = v
+      } else {
+        oneTimeAppAllowMemoryCache.remove(k)
+        removedAny = true
+      }
+    }
+    if (removedAny) persistOneTimeAppAllowCache(context)
+    return active
+  }
+
+  /**
+   * Удаляет истёкшие разовые разрешения и возвращает список пакетов, чьё разовое время только что закончилось.
+   */
+  fun pruneExpiredOneTimeAppAllows(
+    context: Context?,
+    nowMs: Long = System.currentTimeMillis()
+  ): List<String> {
+    ensureOneTimeAppAllowLoaded(context)
+    val expired = mutableListOf<String>()
+    for ((k, v) in oneTimeAppAllowMemoryCache.entries.toList()) {
+      if (!isOneTimeAppAllowActive(v, nowMs)) {
+        if (oneTimeAppAllowMemoryCache.remove(k, v)) {
+          expired.add(k)
+        }
+      }
+    }
+    if (expired.isNotEmpty()) {
+      persistOneTimeAppAllowCache(context)
+    }
+    return expired
   }
 
   /**
@@ -996,6 +1131,9 @@ object BootPrefs {
       val nowMs = System.currentTimeMillis()
       explicitAppBlockDecisions[cleanPkg] = Pair(isBlocked, nowMs)
       updateExplicitUnblockedRegistry(context, cleanPkg, isBlocked, nowMs)
+      if (isBlocked) {
+        clearOneTimeAppAllow(context, cleanPkg)
+      }
     }
     try {
       val current = getBlockedPackages(context).toMutableSet()

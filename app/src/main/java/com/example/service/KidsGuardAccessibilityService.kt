@@ -205,12 +205,90 @@ class KidsGuardAccessibilityService : AccessibilityService() {
       instance?.grantTemporaryPinUnlockForPackage(cleanPkg, durationMs)
     }
 
-    fun isPackageTemporarilyUnlocked(packageName: String?): Boolean {
+    /**
+     * Pro 39: Разовое разрешение на программу от родителя (не меняет дневной лимит и блокировку,
+     * после окончания автоматически обнуляется и возвращает обычные правила).
+     */
+    fun applyRemoteOneTimeAppAllow(context: Context, packageName: String, minutes: Int): Long {
+      val cleanPkg = packageName.trim().lowercase()
+      if (cleanPkg.isBlank() || DeviceUsageTracker.isWhitelistedCoreMdmPackage(context, cleanPkg)) return 0L
+      val nowMs = System.currentTimeMillis()
+      val untilMs = com.example.util.BootPrefs.computeOneTimeAppAllowUntilMs(minutes, nowMs)
+      com.example.util.BootPrefs.saveOneTimeAppAllow(context, cleanPkg, untilMs, nowMs)
+      val friendly = DeviceUsageTracker.getFriendlyAppLabel(context, cleanPkg)
+      if (untilMs > 0L) {
+        val durMs = (untilMs - nowMs).coerceAtLeast(60_000L)
+        sharedTemporaryPinUnlockedPackages[cleanPkg] = untilMs
+        com.example.util.PrivilegedRightsController.applyOsPackageSuspension(
+          context = context,
+          packageName = packageName.trim(),
+          suspend = false
+        )
+        instance?.grantTemporaryPinUnlockForPackage(cleanPkg, durMs)
+        DeviceControlDebugger.logEvent(
+          "РАЗОВОЕ_РАЗРЕШЕНИЕ",
+          "Выдано разовое разрешение от родителя для «$friendly» ($cleanPkg) на ${minutes.coerceIn(1, 240)} мин (после истечения обнулится, дневной лимит не изменён)",
+          "SUCCESS",
+          "CHILD"
+        )
+      } else {
+        sharedTemporaryPinUnlockedPackages.remove(cleanPkg)
+        instance?.revokeTemporaryUnlockForPackage(cleanPkg)
+        if (com.example.util.BootPrefs.isPackageBlocked(context, cleanPkg)) {
+          com.example.util.PrivilegedRightsController.applyOsPackageSuspension(
+            context = context,
+            packageName = packageName.trim(),
+            suspend = true
+          )
+        }
+        DeviceControlDebugger.logEvent(
+          "РАЗОВОЕ_РАЗРЕШЕНИЕ_ОТМЕНЕНО",
+          "Разовое разрешение для «$friendly» ($cleanPkg) отменено родителем — восстановлены обычные правила",
+          "INFO",
+          "CHILD"
+        )
+      }
+      return untilMs
+    }
+
+    fun pruneExpiredOneTimeAllows(context: Context) {
+      val expired = com.example.util.BootPrefs.pruneExpiredOneTimeAppAllows(context)
+      if (expired.isEmpty()) return
+      for (cleanPkg in expired) {
+        sharedTemporaryPinUnlockedPackages.remove(cleanPkg)
+        instance?.revokeTemporaryUnlockForPackage(cleanPkg)
+        if (com.example.util.BootPrefs.isPackageBlocked(context, cleanPkg)) {
+          com.example.util.PrivilegedRightsController.applyOsPackageSuspension(
+            context = context,
+            packageName = cleanPkg,
+            suspend = true
+          )
+        }
+        val friendly = DeviceUsageTracker.getFriendlyAppLabel(context, cleanPkg)
+        DeviceControlDebugger.logEvent(
+          "РАЗОВОЕ_РАЗРЕШЕНИЕ_ИСТЕКЛО",
+          "Разовое разрешение для «$friendly» ($cleanPkg) истекло и автоматически обнулилось — восстановлены обычные правила",
+          "INTERCEPTED",
+          "CHILD"
+        )
+      }
+    }
+
+    fun isPackageTemporarilyUnlocked(packageName: String?, context: Context? = null): Boolean {
       val cleanPkg = packageName?.trim()?.lowercase().orEmpty()
       if (cleanPkg.isBlank()) return false
-      val until = sharedTemporaryPinUnlockedPackages[cleanPkg] ?: return false
-      if (System.currentTimeMillis() <= until) return true
-      sharedTemporaryPinUnlockedPackages.remove(cleanPkg)
+      val now = System.currentTimeMillis()
+      val until = sharedTemporaryPinUnlockedPackages[cleanPkg] ?: 0L
+      if (until > 0L) {
+        if (now <= until) return true
+        sharedTemporaryPinUnlockedPackages.remove(cleanPkg)
+      }
+      val ctx = context ?: instance?.applicationContext ?: com.example.data.cloud.DirectP2pSocketEngine.appContext
+      val persistedUntil = com.example.util.BootPrefs.getOneTimeAppAllowUntilMs(ctx, cleanPkg, now)
+      if (persistedUntil > 0L) {
+        sharedTemporaryPinUnlockedPackages[cleanPkg] = persistedUntil
+        return true
+      }
       return false
     }
 
@@ -1333,9 +1411,16 @@ class KidsGuardAccessibilityService : AccessibilityService() {
     }
   }
 
+  fun revokeTemporaryUnlockForPackage(packageName: String) {
+    val cleanPkg = packageName.trim().lowercase()
+    if (cleanPkg.isBlank()) return
+    temporaryPinUnlockedPackages.remove(cleanPkg)
+    sharedTemporaryPinUnlockedPackages.remove(cleanPkg)
+  }
+
   fun isPackageTemporarilyUnlockedByPin(packageName: String): Boolean {
     val cleanPkg = packageName.trim().lowercase()
-    if (isPackageTemporarilyUnlocked(cleanPkg)) return true
+    if (isPackageTemporarilyUnlocked(cleanPkg, applicationContext)) return true
     val until = temporaryPinUnlockedPackages[cleanPkg] ?: return false
     if (System.currentTimeMillis() <= until) return true
     temporaryPinUnlockedPackages.remove(cleanPkg)
@@ -2438,6 +2523,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
               }
             }
             appLimitsMap = limits
+            pruneExpiredOneTimeAllows(applicationContext)
             Log.d(TAG, "Loaded rules for child $activeChildId: blocked=${blocked.size}, withLimits=${limits.size}, dailyScreen=$dailyScreenUsedMinutesCached/$dailyScreenLimitMinutesCached")
 
             val activePkg = currentForegroundPackage?.trim()?.lowercase()
@@ -2855,6 +2941,14 @@ class KidsGuardAccessibilityService : AccessibilityService() {
                       }
                     }
                   }
+                  "TEMP_ALLOW_APP", "GRANT_TEMP_APP_ALLOW" -> {
+                    val delim = if (payload.contains("|")) "|" else ":"
+                    val pkg = payload.substringBefore(delim).trim()
+                    val allowMin = payload.substringAfter(delim, "0").trim().toIntOrNull() ?: 0
+                    if (pkg.isNotBlank()) {
+                      applyRemoteOneTimeAppAllow(applicationContext, pkg, allowMin)
+                    }
+                  }
                   "REFRESH_APPS" -> {
                     serviceScope.launch(a11yIoDispatcher) {
                       if (dao != null) {
@@ -3230,9 +3324,10 @@ class KidsGuardAccessibilityService : AccessibilityService() {
       sb.append(fallbackSample)
     }
 
-    val tempUnlocked = temporaryPinUnlockedPackages.entries
+    val tempUnlocked = (temporaryPinUnlockedPackages.entries
       .filter { it.value >= nowMs }
-      .map { it.key }
+      .map { it.key } +
+      com.example.util.BootPrefs.getActiveOneTimeAppAllowMap(applicationContext, nowMs).keys)
       .toSet()
 
     val matchedPkg = isBlockedAppMentionedInShadeSample(
@@ -3556,7 +3651,9 @@ class KidsGuardAccessibilityService : AccessibilityService() {
           eventContentDesc = event.contentDescription?.toString(),
           nodeTexts = nodeTexts
         )
-        val tempUnlocked = (temporaryPinUnlockedPackages.keys + sharedTemporaryPinUnlockedPackages.keys)
+        val tempUnlocked = (temporaryPinUnlockedPackages.keys +
+          sharedTemporaryPinUnlockedPackages.keys +
+          com.example.util.BootPrefs.getActiveOneTimeAppAllowMap(applicationContext).keys)
           .filter { isPackageTemporarilyUnlockedByPin(it) }
           .toSet()
         for (labelCandidate in candidates) {

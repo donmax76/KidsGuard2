@@ -50,6 +50,10 @@ class CloudSyncManager(private val context: Context) {
     firebaseService.updateAppLimit(childId, packageName, limitMinutes)
   }
 
+  suspend fun grantOneTimeAppAllow(childId: Long, packageName: String, minutes: Int): Long = withContext(syncIoDispatcher) {
+    firebaseService.grantOneTimeAppAllow(childId, packageName, minutes)
+  }
+
   // Remote Commands (Parent -> Child realtime commands)
   suspend fun sendRemoteCommand(childId: Long, command: String, payload: String = "") = withContext(syncIoDispatcher) {
     firebaseService.sendRemoteCommand(childId, command, payload)

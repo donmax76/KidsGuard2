@@ -444,6 +444,7 @@ class ParentControlViewModel(application: Application) : AndroidViewModel(applic
   init {
     // Pro 15: Мгновенно восстанавливаем последний статус/спящий режим из кэша диска (без «Офлайн» при старте!)
     com.example.data.cloud.RealtimeCloudRelay.hydrateParentPresenceFromDisk(getApplication())
+    com.example.data.cloud.RealtimeCloudRelay.hydrateParentOneTimeAllowsFromDisk(getApplication())
 
     // Автоматически подключаем основной облачный канал Firebase Firestore для всех привязанных детей
     viewModelScope.launch {
@@ -1398,6 +1399,19 @@ class ParentControlViewModel(application: Application) : AndroidViewModel(applic
       repository.setAppLimit(appId, limitMinutes)
       val app = repository.getAppById(appId)
       showToast("Лимит приложения «${app?.appName ?: ""}» обновлен: $limitMinutes мин")
+    }
+  }
+
+  fun grantOneTimeAppAllow(appId: Long, minutes: Int) {
+    viewModelScope.launch {
+      val safeMin = minutes.coerceIn(0, 240)
+      val app = repository.grantOneTimeAppAllow(appId, safeMin)
+      val name = app?.appName?.ifBlank { app.packageName } ?: "приложения"
+      if (safeMin > 0) {
+        showToast("⏱ Разовое разрешение для «$name» на $safeMin мин (затем обнулится)")
+      } else {
+        showToast("Разовое разрешение для «$name» отменено")
+      }
     }
   }
 

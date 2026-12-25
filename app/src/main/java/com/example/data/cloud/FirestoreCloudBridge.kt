@@ -2397,6 +2397,8 @@ object FirestoreCloudBridge {
       "APP_UPDATE" -> "Обновление KidsGuard"
       "BLOCK_APP" -> "Блокировка приложения"
       "UNBLOCK_APP" -> "Разблокировка приложения"
+      "LIMIT_APP", "SET_APP_LIMIT" -> "Дневной лимит приложения"
+      "TEMP_ALLOW_APP", "GRANT_TEMP_APP_ALLOW" -> "Разовое разрешение"
       "REQUEST_APPS" -> "Список приложений"
       "TAKE_SCREENSHOT" -> "Снимок экрана"
       "LOUD_RING" -> "Громкий сигнал"

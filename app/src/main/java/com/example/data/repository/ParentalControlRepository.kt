@@ -877,6 +877,14 @@ class ParentalControlRepository(private val context: Context) {
                         }
                       }
                     }
+                    "TEMP_ALLOW_APP", "GRANT_TEMP_APP_ALLOW" -> {
+                      val delim = if (payload.contains("|")) "|" else ":"
+                      val pkg = payload.substringBefore(delim).trim()
+                      val allowMin = payload.substringAfter(delim, "0").trim().toIntOrNull() ?: 0
+                      if (pkg.isNotBlank()) {
+                        com.example.service.KidsGuardAccessibilityService.applyRemoteOneTimeAppAllow(context, pkg, allowMin)
+                      }
+                    }
                     "REFRESH_APPS" -> {
                       com.example.util.DeviceUsageTracker.ensureDailyMidnightReset(context, thisChildId)
                       val realApps = com.example.util.DeviceAppsProvider.getInstalledLaunchableApps(context, thisChildId)
@@ -1986,6 +1994,24 @@ class ParentalControlRepository(private val context: Context) {
     if (app != null) {
       cloudSync.updateAppLimit(app.childId, app.packageName, limitMinutes)
     }
+  }
+
+  suspend fun grantOneTimeAppAllow(appId: Long, minutes: Int): AppControlEntity? {
+    val app = dao.getAppByIdOnce(appId) ?: return null
+    val safeMin = minutes.coerceIn(0, 240)
+    val sender = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".trim().ifBlank { "Телефон родителя" }
+    com.example.util.DeviceControlDebugger.logEvent(
+      action = if (safeMin > 0) "РАЗОВОЕ_РАЗРЕШЕНИЕ_РОДИТЕЛЬ" else "РАЗОВОЕ_ОТМЕНА_РОДИТЕЛЬ",
+      details = if (safeMin > 0) {
+        "Родитель ($sender) выдал разовое разрешение для «${app.appName}» (${app.packageName}) на $safeMin мин (1 раз, затем обнулится) для #${app.childId}"
+      } else {
+        "Родитель ($sender) отменил разовое разрешение для «${app.appName}» (${app.packageName}) для #${app.childId}"
+      },
+      status = if (safeMin > 0) "SUCCESS" else "INFO",
+      source = "PARENT"
+    )
+    cloudSync.grantOneTimeAppAllow(app.childId, app.packageName, safeMin)
+    return app
   }
 
   suspend fun addNewApp(app: AppControlEntity) {

@@ -15,8 +15,11 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Check
@@ -39,6 +42,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -68,6 +72,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -696,6 +701,8 @@ fun AppItemCard(
   onUpdateLimit: (Int) -> Unit,
   isSelected: Boolean = false,
   onSelectToggle: (() -> Unit)? = null,
+  oneTimeAllowRemainingMinutes: Int = 0,
+  onGrantOneTimeAllow: ((Int) -> Unit)? = null,
   modifier: Modifier = Modifier
 ) {
   var showLimitDialog by remember { mutableStateOf(false) }
@@ -716,12 +723,14 @@ fun AppItemCard(
     colors = CardDefaults.cardColors(
       containerColor = when {
         isSelected -> Color(0xFF162842)
+        oneTimeAllowRemainingMinutes > 0 -> Color(0xFF0E2924)
         app.isBlocked -> Color(0xFF24141E)
         else -> Slate900
       }
     ),
     border = when {
       isSelected -> androidx.compose.foundation.BorderStroke(1.5.dp, CyanLight)
+      oneTimeAllowRemainingMinutes > 0 -> androidx.compose.foundation.BorderStroke(1.dp, EmeraldShield.copy(alpha = 0.55f))
       app.isBlocked -> androidx.compose.foundation.BorderStroke(1.dp, RoseLock.copy(alpha = 0.4f))
       else -> null
     }
@@ -771,15 +780,19 @@ fun AppItemCard(
             )
             Spacer(modifier = Modifier.width(6.dp))
             Text(
-              text = if (app.isBlocked) "БЛОК" else "РАЗРЕШЕНО",
-              color = if (app.isBlocked) RoseLock else EmeraldShieldLight,
+              text = when {
+                oneTimeAllowRemainingMinutes > 0 -> "⏱ +${oneTimeAllowRemainingMinutes}м"
+                app.isBlocked -> "БЛОК"
+                else -> "РАЗРЕШЕНО"
+              },
+              color = if (app.isBlocked && oneTimeAllowRemainingMinutes <= 0) RoseLock else EmeraldShieldLight,
               fontSize = 9.sp,
               fontWeight = FontWeight.ExtraBold,
               maxLines = 1,
               softWrap = false,
               modifier = Modifier
                 .background(
-                  if (app.isBlocked) RoseContainer else EmeraldContainer,
+                  if (app.isBlocked && oneTimeAllowRemainingMinutes <= 0) RoseContainer else EmeraldContainer,
                   RoundedCornerShape(4.dp)
                 )
                 .padding(horizontal = 5.dp, vertical = 2.dp)
@@ -801,8 +814,13 @@ fun AppItemCard(
           }
 
           Text(
-            text = "${app.category} • Сегодня: ${app.usedMinutesToday} мин",
-            color = Slate400,
+            text = buildString {
+              append("${app.category} • Сегодня: ${app.usedMinutesToday} мин")
+              if (oneTimeAllowRemainingMinutes > 0) {
+                append(" • Разово: ~$oneTimeAllowRemainingMinutes мин")
+              }
+            },
+            color = if (oneTimeAllowRemainingMinutes > 0) EmeraldShieldLight else Slate400,
             fontSize = 12.sp,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
@@ -831,7 +849,7 @@ fun AppItemCard(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
       ) {
-        val limitText = if (app.dailyLimitMinutes == 0) "Без ограничений" else "Лимит: ${app.dailyLimitMinutes} мин"
+        val limitText = if (app.dailyLimitMinutes == 0) "Без ограничений" else "Лимит: ${app.dailyLimitMinutes} мин/день"
         Text(
           text = limitText,
           color = if (app.dailyLimitMinutes > 0 && app.usedMinutesToday >= app.dailyLimitMinutes) RoseLock else Slate400,
@@ -844,7 +862,11 @@ fun AppItemCard(
         ) {
           Icon(Icons.Default.Timer, contentDescription = null, modifier = Modifier.size(14.dp), tint = CyanLight)
           Spacer(modifier = Modifier.width(4.dp))
-          Text("Настроить лимит", fontSize = 12.sp, color = CyanLight)
+          Text(
+            text = if (oneTimeAllowRemainingMinutes > 0) "Лимит / Разово" else "Настроить лимит",
+            fontSize = 12.sp,
+            color = CyanLight
+          )
         }
       }
 
@@ -867,10 +889,17 @@ fun AppItemCard(
     AppLimitDialog(
       appName = app.appName,
       currentLimit = app.dailyLimitMinutes,
+      oneTimeAllowRemainingMinutes = oneTimeAllowRemainingMinutes,
       onDismiss = { showLimitDialog = false },
       onConfirm = { minutes ->
         onUpdateLimit(minutes)
         showLimitDialog = false
+      },
+      onGrantOneTimeAllow = onGrantOneTimeAllow?.let { grant ->
+        { minutes ->
+          grant(minutes)
+          showLimitDialog = false
+        }
       }
     )
   }
@@ -908,23 +937,39 @@ fun AppIconBadge(iconType: String, isBlocked: Boolean) {
 fun AppLimitDialog(
   appName: String,
   currentLimit: Int,
+  oneTimeAllowRemainingMinutes: Int = 0,
   onDismiss: () -> Unit,
-  onConfirm: (Int) -> Unit
+  onConfirm: (Int) -> Unit,
+  onGrantOneTimeAllow: ((Int) -> Unit)? = null
 ) {
   var sliderMinutes by remember { mutableFloatStateOf(currentLimit.toFloat().coerceIn(0f, 180f)) }
+  var customOneTimeText by remember { mutableStateOf("") }
+  val parsedCustomMinutes = customOneTimeText.trim().toIntOrNull()?.coerceIn(1, 240)
 
   AlertDialog(
     onDismissRequest = onDismiss,
     title = { Text("Лимит для $appName", color = Color.White) },
     text = {
-      Column(horizontalAlignment = Alignment.CenterHorizontally) {
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .verticalScroll(rememberScrollState()),
+        horizontalAlignment = Alignment.CenterHorizontally
+      ) {
+        Text(
+          text = "ДНЕВНОЙ ЛИМИТ (ПОВТОРЯЕТСЯ КАЖДЫЙ ДЕНЬ)",
+          color = Slate400,
+          fontSize = 10.sp,
+          fontWeight = FontWeight.Bold,
+          modifier = Modifier.fillMaxWidth()
+        )
         val mins = sliderMinutes.toInt()
         Text(
           text = if (mins == 0) "Безлимитно" else "$mins мин / в день",
           fontSize = 22.sp,
           fontWeight = FontWeight.Bold,
           color = CyanLight,
-          modifier = Modifier.padding(vertical = 12.dp)
+          modifier = Modifier.padding(vertical = 8.dp)
         )
 
         Slider(
@@ -947,6 +992,128 @@ fun AppLimitDialog(
           Text("1 час", fontSize = 11.sp, color = Slate400)
           Text("3 часа", fontSize = 11.sp, color = Slate400)
         }
+
+        if (onGrantOneTimeAllow != null) {
+          Spacer(modifier = Modifier.height(14.dp))
+          HorizontalDivider(color = Slate800)
+          Spacer(modifier = Modifier.height(12.dp))
+
+          Text(
+            text = "РАЗОВОЕ РАЗРЕШЕНИЕ (1 РАЗ И ОБНУЛИТСЯ)",
+            color = EmeraldShieldLight,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.ExtraBold,
+            modifier = Modifier.fillMaxWidth()
+          )
+          Spacer(modifier = Modifier.height(4.dp))
+          Text(
+            text = "Открывает программу один раз на выбранное время, не меняя дневной лимит и блокировку. После окончания времени обнуляется автоматически.",
+            color = Slate400,
+            fontSize = 11.sp,
+            lineHeight = 15.sp,
+            modifier = Modifier.fillMaxWidth()
+          )
+
+          if (oneTimeAllowRemainingMinutes > 0) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(EmeraldContainer)
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically
+            ) {
+              Text(
+                text = "⏱ Активно: осталось ~$oneTimeAllowRemainingMinutes мин",
+                color = EmeraldShieldLight,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold
+              )
+              TextButton(
+                onClick = { onGrantOneTimeAllow(0) },
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                modifier = Modifier.height(28.dp)
+              ) {
+                Text("Отменить", color = RoseLock, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+              }
+            }
+          }
+
+          Spacer(modifier = Modifier.height(10.dp))
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+          ) {
+            listOf(5, 10, 15, 30).forEach { presetMin ->
+              OutlinedButton(
+                onClick = { onGrantOneTimeAllow(presetMin) },
+                shape = RoundedCornerShape(10.dp),
+                border = androidx.compose.foundation.BorderStroke(1.dp, EmeraldShield.copy(alpha = 0.65f)),
+                colors = ButtonDefaults.outlinedButtonColors(
+                  containerColor = EmeraldContainer.copy(alpha = 0.55f),
+                  contentColor = EmeraldShieldLight
+                ),
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 4.dp, vertical = 6.dp),
+                modifier = Modifier
+                  .weight(1f)
+                  .height(36.dp)
+                  .testTag("one_time_allow_$presetMin")
+              ) {
+                Text(
+                  text = "${presetMin}м",
+                  fontSize = 12.sp,
+                  fontWeight = FontWeight.ExtraBold,
+                  maxLines = 1
+                )
+              }
+            }
+          }
+
+          Spacer(modifier = Modifier.height(8.dp))
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+          ) {
+            OutlinedTextField(
+              value = customOneTimeText,
+              onValueChange = { raw ->
+                val digits = raw.filter { it.isDigit() }.take(3)
+                customOneTimeText = digits
+              },
+              placeholder = { Text("Своё (мин)", color = Slate400, fontSize = 12.sp) },
+              singleLine = true,
+              keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+              shape = RoundedCornerShape(10.dp),
+              modifier = Modifier
+                .weight(1f)
+                .testTag("one_time_allow_custom_input")
+            )
+            Button(
+              onClick = {
+                if (parsedCustomMinutes != null) {
+                  onGrantOneTimeAllow(parsedCustomMinutes)
+                }
+              },
+              enabled = parsedCustomMinutes != null,
+              colors = ButtonDefaults.buttonColors(
+                containerColor = EmeraldShield,
+                contentColor = Slate950,
+                disabledContainerColor = Slate800,
+                disabledContentColor = Slate400
+              ),
+              shape = RoundedCornerShape(10.dp),
+              contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+              modifier = Modifier
+                .height(48.dp)
+                .testTag("one_time_allow_custom_btn")
+            ) {
+              Text("Выдать", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+          }
+        }
       }
     },
     confirmButton = {
@@ -954,7 +1121,7 @@ fun AppLimitDialog(
         onClick = { onConfirm(sliderMinutes.toInt()) },
         colors = ButtonDefaults.buttonColors(containerColor = CyanLight, contentColor = Slate950)
       ) {
-        Text("Сохранить")
+        Text("Сохранить лимит")
       }
     },
     dismissButton = {

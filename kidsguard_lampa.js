@@ -1,8 +1,7 @@
 /**
  * KidsGuard Parent Plugin for Lampa TV (Universal: Android TV, Samsung Tizen, LG WebOS, Web)
- * Version: 1.2.2 (Firebase Firestore REST Cloud Sync + MQTT WSS Hybrid, GPS & Network/Cell Toggles,
- *                 4G/Wi-Fi Mode, Remote Offline Master PIN, Xiaomi Diagnostics, 50m Stay Clustering,
- *                 Full-screen 100%, All Phone & PC Apps + Time Limits, Interactive Map, Session PIN)
+ * Version: 1.2.3 (Fix parent-packet false online status on TV, strict child-only presence,
+ *                 One-time temporary app allowance TEMP_ALLOW_APP, Firebase + MQTT WSS Hybrid)
  *
  * Permanent Auto-Updating URLs (add ONCE in Lampa):
  *   jsDelivr CDN:  https://cdn.jsdelivr.net/gh/donmax76/KidsGuard2@main/lampa.js
@@ -14,7 +13,7 @@
 (function (root) {
     'use strict';
 
-    var PLUGIN_VERSION = '1.2.2';
+    var PLUGIN_VERSION = '1.2.3';
     var PLUGIN_ID = 'kidsguard_lampa_parent';
 
     var TOPIC_V34 = 'kidsguard/eb6ecfcf/v34_p2p';
@@ -1527,6 +1526,9 @@
             } else {
                 state.child.cloudOnline = false;
                 state.child.cloudState = 'OFFLINE';
+                if (!state.child.lastContactMs || state.child.lastContactMs <= seenMs || (now - state.child.lastContactMs) > 95000) {
+                    state.child.online = false;
+                }
             }
         }
     }
@@ -1744,28 +1746,51 @@
 
         var pktTs = extractTimestampMs(msg) || now;
 
-        if (type === 'CHILD_PONG' || type === 'CHILD_STATE' || type === 'CHILD_PATCH' || topic.indexOf(TOPIC_V34 + '/state/') === 0) {
-            if (type === 'CHILD_DELETE') return;
-            var isLivePong = (type === 'CHILD_PONG') && (msg.live === true || Math.abs(now - pktTs) < 60000);
+        if (type === 'CHILD_DELETE' || type === 'PAIR_LOOKUP_REQ') return;
+
+        if (type === 'CHILD_OFFLINE') {
+            if (!isRetain && Math.abs(now - pktTs) < 120000) {
+                state.child.online = false;
+                state.child.cloudOnline = false;
+                state.child.cloudState = 'OFFLINE';
+                notifyUI('child_offline');
+            }
+            return;
+        }
+
+        if (type === 'CHILD_PONG' || type === 'CHILD_STATE' || type === 'CHILD_PATCH') {
+            // Строго отличаем живые пакеты РЕБЁНКА от синхронизации профиля другого РОДИТЕЛЯ (isChildDevice=false),
+            // чтобы открытие/пробуждение с телефона родителя никогда не показывало ребёнка «Онлайн (ожидание)» на ТВ!
+            var isFromChild = (type === 'CHILD_PONG')
+                ? (msg.isChildDevice !== false)
+                : (msg.isChildDevice === true);
+            var isLivePong = (type === 'CHILD_PONG') && isFromChild && !isRetain && (msg.live === true || Math.abs(now - pktTs) < 60000);
             if (msg.name && trimStr(msg.name).toLowerCase() !== 'test') {
                 state.child.name = trimStr(msg.name);
                 setStorage(STORAGE_KEYS.CHILD_NAME_CACHE, state.child.name);
             }
-            if (typeof msg.batteryLevel === 'number' && msg.batteryLevel >= 0) {
-                state.child.battery = Math.round(msg.batteryLevel);
-            } else if (typeof msg.battery === 'number' && msg.battery >= 0) {
-                state.child.battery = Math.round(msg.battery);
-            }
-            if (msg.activeAppName || msg.activeForegroundApp) {
-                state.child.activeApp = trimStr(msg.activeAppName || msg.activeForegroundApp);
-            }
-            if (typeof msg.screenOn === 'boolean') {
-                state.child.screenOn = msg.screenOn;
+            if (isFromChild) {
+                if (typeof msg.batteryLevel === 'number' && msg.batteryLevel >= 0) {
+                    state.child.battery = Math.round(msg.batteryLevel);
+                } else if (typeof msg.battery === 'number' && msg.battery >= 0) {
+                    state.child.battery = Math.round(msg.battery);
+                }
+                if (msg.activeAppName || msg.activeForegroundApp) {
+                    state.child.activeApp = trimStr(msg.activeAppName || msg.activeForegroundApp);
+                }
+                if (typeof msg.screenOn === 'boolean') {
+                    state.child.screenOn = msg.screenOn;
+                } else if (typeof msg.screenInteractive === 'boolean') {
+                    state.child.screenOn = msg.screenInteractive;
+                }
+                if (typeof msg.isCharging === 'boolean') {
+                    state.child.isCharging = msg.isCharging;
+                }
             }
             if (typeof msg.dailyScreenLimitMinutes === 'number' && msg.dailyScreenLimitMinutes >= 0) {
                 state.child.dailyScreenLimitMinutes = Math.round(msg.dailyScreenLimitMinutes);
             }
-            if (typeof msg.usedMinutesToday === 'number' && msg.usedMinutesToday >= 0) {
+            if (typeof msg.usedMinutesToday === 'number' && msg.usedMinutesToday >= 0 && isFromChild) {
                 state.child.usedMinutesToday = Math.round(msg.usedMinutesToday);
             }
             if (typeof msg.gpsTrackingEnabled === 'boolean') state.child.gpsTrackingEnabled = msg.gpsTrackingEnabled;
@@ -1773,21 +1798,24 @@
             if (typeof msg.allowMobileData === 'boolean') state.child.allowMobileData = msg.allowMobileData;
             if (typeof msg.studyModeActive === 'boolean') state.child.studyMode = msg.studyModeActive;
             if (typeof msg.studyMode === 'boolean') state.child.studyMode = msg.studyMode;
-            // Ingest GPS location from CHILD_STATE / CHILD_PATCH / CHILD_PONG
-            var sLat = msg.lastLocationLat !== undefined ? msg.lastLocationLat : (msg.lat !== undefined ? msg.lat : msg.latitude);
-            var sLng = msg.lastLocationLng !== undefined ? msg.lastLocationLng : (msg.lng !== undefined ? msg.lng : msg.longitude);
-            var sAddr = trimStr(msg.lastLocationAddress || msg.address || '');
-            if (isValidGpsCoord(sLat, sLng)) {
-                recordLocationPoint(sLat, sLng, sAddr, pktTs, 0, msg.source || '');
-            } else if (sAddr && !state.child.address) {
-                state.child.address = sAddr;
-            }
-            if (!isRetain || isLivePong || Math.abs(now - pktTs) < 90000) {
-                state.child.online = true;
-                state.child.lastContactMs = now;
+            // Ingest GPS location ONLY from actual child packets
+            if (isFromChild) {
+                var sLat = msg.lastLocationLat !== undefined ? msg.lastLocationLat : (msg.lat !== undefined ? msg.lat : msg.latitude);
+                var sLng = msg.lastLocationLng !== undefined ? msg.lastLocationLng : (msg.lng !== undefined ? msg.lng : msg.longitude);
+                var sAddr = trimStr(msg.lastLocationAddress || msg.address || '');
+                if (isValidGpsCoord(sLat, sLng)) {
+                    recordLocationPoint(sLat, sLng, sAddr, pktTs, 0, msg.source || '');
+                } else if (sAddr && !state.child.address) {
+                    state.child.address = sAddr;
+                }
+                if (!isRetain && (isLivePong || Math.abs(now - pktTs) < 90000)) {
+                    state.child.online = true;
+                    state.child.lastContactMs = now;
+                    state.child.cloudState = state.child.screenOn ? 'ACTIVE' : 'SLEEPING';
+                }
             }
             // Live CHILD_PONG lock reconciliation
-            if (type === 'CHILD_PONG' && typeof msg.isDeviceLocked === 'boolean') {
+            if (type === 'CHILD_PONG' && isFromChild && typeof msg.isDeviceLocked === 'boolean') {
                 var lockTs = Number(msg.lockUpdatedAtMs || pktTs || 0);
                 if (lockTs >= state.child.lockUpdatedAtMs || (now - state.child.lockUpdatedAtMs > 4000 && isLivePong)) {
                     state.child.isLocked = msg.isDeviceLocked;
@@ -1830,9 +1858,13 @@
                     if (state.child.apps[pi].packageName.toLowerCase() === pPkg) {
                         if (typeof msg.isBlocked === 'boolean') {
                             state.child.apps[pi].isBlocked = msg.isBlocked;
+                            if (msg.isBlocked) state.child.apps[pi].tempAllowUntilMs = 0;
                         }
                         if (typeof msg.dailyLimitMinutes === 'number') {
                             state.child.apps[pi].dailyLimitMinutes = Math.max(0, Math.round(msg.dailyLimitMinutes));
+                        }
+                        if (typeof msg.tempAllowUntilMs === 'number') {
+                            state.child.apps[pi].tempAllowUntilMs = Math.max(0, Math.round(msg.tempAllowUntilMs));
                         }
                         break;
                     }
@@ -2198,7 +2230,7 @@
         }
     }
 
-    function publishAppPatch(primaryId, cfgCode, packageName, isBlocked, limitMinutes) {
+    function publishAppPatch(primaryId, cfgCode, packageName, isBlocked, limitMinutes, tempAllowUntilMs) {
         var patch = {
             type: 'APP_PATCH',
             childId: primaryId,
@@ -2208,6 +2240,7 @@
         };
         if (isBlocked !== null && isBlocked !== undefined) patch.isBlocked = !!isBlocked;
         if (limitMinutes !== null && limitMinutes !== undefined) patch.dailyLimitMinutes = Math.max(0, parseInt(limitMinutes, 10) || 0);
+        if (tempAllowUntilMs !== null && tempAllowUntilMs !== undefined) patch.tempAllowUntilMs = Math.max(0, Number(tempAllowUntilMs) || 0);
         publishAllBrokers(TOPIC_V34 + '/data/' + primaryId, patch, false);
     }
 
@@ -2380,6 +2413,31 @@
         publishPolicySync(primaryId, cfgCode, cleanCode, state.child.isLocked, state.child.lockUpdatedAtMs);
         showLampaToast(target.appName + ': ' + (safeMin > 0 ? ('лимит ' + safeMin + ' мин/день') : 'без лимита'));
         notifyUI('app_limit');
+        return true;
+    }
+
+    function grantChildAppTempAllow(packageName, minutes) {
+        var cfgCode = formatPairingCode(getConfiguredChildCode());
+        var cleanCode = normalizeCode(cfgCode);
+        if (!cleanCode) return false;
+        var safeMin = Math.max(0, Math.min(240, parseInt(minutes, 10) || 0));
+        var i, target = null;
+        for (i = 0; i < state.child.apps.length; i++) {
+            if (state.child.apps[i].packageName === packageName) {
+                target = state.child.apps[i];
+                break;
+            }
+        }
+        if (!target) return false;
+        var untilMs = safeMin > 0 ? (nowMs() + safeMin * 60000) : 0;
+        target.tempAllowUntilMs = untilMs;
+        var primaryId = state.child.id > 0 ? state.child.id : 1;
+        sendChildCommand('TEMP_ALLOW_APP', packageName + '|' + safeMin);
+        publishAppPatch(primaryId, cfgCode, packageName, null, null, untilMs);
+        showLampaToast(safeMin > 0
+            ? (target.appName + ': разовое разрешение на ' + safeMin + ' мин (после обнулится)')
+            : (target.appName + ': разовое разрешение отменено'));
+        notifyUI('app_temp_allow');
         return true;
     }
 
@@ -3866,13 +3924,21 @@
                 var fKey = 'app-' + item.packageName;
                 row.setAttribute('data-focus-key', fKey);
 
-                var stateCls = item.isBlocked ? 'is-blocked' : (item.dailyLimitMinutes > 0 ? 'is-limited' : 'is-open');
-                var stateTxt = item.isBlocked
-                    ? 'ЗАБЛОКИРОВАНО'
-                    : (item.dailyLimitMinutes > 0 ? ('ЛИМИТ ' + item.dailyLimitMinutes + ' МИН') : 'ОТКРЫТО');
+                var tempRemMin = (item.tempAllowUntilMs && item.tempAllowUntilMs > nowMs())
+                    ? Math.max(1, Math.ceil((item.tempAllowUntilMs - nowMs()) / 60000))
+                    : 0;
+                var stateCls = tempRemMin > 0
+                    ? 'is-open'
+                    : (item.isBlocked ? 'is-blocked' : (item.dailyLimitMinutes > 0 ? 'is-limited' : 'is-open'));
+                var stateTxt = tempRemMin > 0
+                    ? ('РАЗОВО ' + tempRemMin + ' МИН')
+                    : (item.isBlocked
+                        ? 'ЗАБЛОКИРОВАНО'
+                        : (item.dailyLimitMinutes > 0 ? ('ЛИМИТ ' + item.dailyLimitMinutes + ' МИН') : 'ОТКРЫТО'));
                 var subParts = [item.packageName];
                 if (item.usedMinutesToday > 0) subParts.push('Сегодня: ' + formatMinutesRu(item.usedMinutesToday));
                 if (item.dailyLimitMinutes > 0) subParts.push('Лимит: ' + formatMinutesRu(item.dailyLimitMinutes));
+                if (tempRemMin > 0) subParts.push('Разово осталось: ~' + tempRemMin + ' мин');
 
                 row.innerHTML = '' +
                     '<div class="kg-row-main">' +
@@ -4563,12 +4629,17 @@
                 }
             }
             if (!app) { closeDrawer(); return; }
+            var activeTempRem = (app.tempAllowUntilMs && app.tempAllowUntilMs > nowMs())
+                ? Math.max(1, Math.ceil((app.tempAllowUntilMs - nowMs()) / 60000))
+                : 0;
             box.innerHTML = '' +
                 '<div class="kg-drawer-title">' + escapeHtml(app.appName) + '</div>' +
-                '<div class="kg-drawer-sub">' + escapeHtml(app.packageName) + ' • Сегодня: ' + escapeHtml(formatMinutesRu(app.usedMinutesToday)) + ' • Текущий лимит: ' + (app.dailyLimitMinutes > 0 ? escapeHtml(formatMinutesRu(app.dailyLimitMinutes)) : 'Без лимита') + '</div>' +
+                '<div class="kg-drawer-sub">' + escapeHtml(app.packageName) + ' • Сегодня: ' + escapeHtml(formatMinutesRu(app.usedMinutesToday)) + ' • Дневной лимит: ' + (app.dailyLimitMinutes > 0 ? escapeHtml(formatMinutesRu(app.dailyLimitMinutes)) : 'Без лимита') + (activeTempRem > 0 ? (' • Разово: ~' + activeTempRem + ' мин') : '') + '</div>' +
                 '<div class="kg-drawer-sec">Доступ к программе</div>' +
                 '<div class="kg-actions-grid" id="kg-dr-access"></div>' +
-                '<div class="kg-drawer-sec">Дневной лимит времени (как на телефоне родителя)</div>' +
+                '<div class="kg-drawer-sec">Разовое разрешение (1 раз, затем автоматически обнулится)</div>' +
+                '<div class="kg-actions-grid" id="kg-dr-temp"></div>' +
+                '<div class="kg-drawer-sec">Дневной лимит времени (повторяется каждый день)</div>' +
                 '<div class="kg-actions-grid" id="kg-dr-limits"></div>';
 
             var acc = document.getElementById('kg-dr-access');
@@ -4583,6 +4654,37 @@
                 }
             );
             createActionButton(acc, 'Назад', 'is-small', 'dr-close', closeDrawer);
+
+            var tmpBox = document.getElementById('kg-dr-temp');
+            var tempPresets = [
+                { label: '+5 мин разово', min: 5 },
+                { label: '+10 мин разово', min: 10 },
+                { label: '+15 мин разово', min: 15 },
+                { label: '+30 мин разово', min: 30 }
+            ];
+            for (i = 0; i < tempPresets.length; i++) {
+                (function (p) {
+                    createActionButton(tmpBox, p.label, 'is-success is-small', 'dr-tmp-' + p.min, function () {
+                        grantChildAppTempAllow(app.packageName, p.min);
+                        closeDrawer();
+                    });
+                })(tempPresets[i]);
+            }
+            createActionButton(tmpBox, 'Своё разовое (мин)…', 'is-amber is-small', 'dr-tmp-custom', function () {
+                openLampaInput('Разовое разрешение для ' + app.appName + ' (минут, 1 раз и обнулится)', '10', function (val) {
+                    var n = parseInt(val, 10);
+                    if (!isNaN(n) && n > 0) {
+                        grantChildAppTempAllow(app.packageName, n);
+                    }
+                    closeDrawer();
+                });
+            });
+            if (activeTempRem > 0) {
+                createActionButton(tmpBox, 'Отменить разовое', 'is-danger is-small', 'dr-tmp-cancel', function () {
+                    grantChildAppTempAllow(app.packageName, 0);
+                    closeDrawer();
+                });
+            }
 
             var lims = document.getElementById('kg-dr-limits');
             var presets = [

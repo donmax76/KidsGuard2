@@ -41,6 +41,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -74,12 +75,22 @@ fun AppManagementScreen(
   onAddNewApp: (name: String, category: String, limit: Int, iconType: String) -> Unit,
   onSyncRealApps: (() -> Unit)? = null,
   onBatchSetBlocked: ((List<AppControlEntity>, Boolean) -> Unit)? = null,
+  onGrantOneTimeAllow: ((Long, Int) -> Unit)? = null,
   modifier: Modifier = Modifier
 ) {
   var searchQuery by remember { mutableStateOf("") }
   var selectedCategory by remember { mutableStateOf("Все") }
   var isAddDialogVisible by remember { mutableStateOf(false) }
   val selectedAppIds = androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateListOf<Long>() }
+  val oneTimeAllowsMap by com.example.data.cloud.RealtimeCloudRelay.oneTimeAppAllowsFlow.collectAsState()
+  var liveNowMs by remember { mutableStateOf(System.currentTimeMillis()) }
+  androidx.compose.runtime.LaunchedEffect(oneTimeAllowsMap) {
+    liveNowMs = System.currentTimeMillis()
+    while (oneTimeAllowsMap.values.any { it > System.currentTimeMillis() }) {
+      kotlinx.coroutines.delay(15_000L)
+      liveNowMs = System.currentTimeMillis()
+    }
+  }
 
   val categories = listOf("Все", "Разрешённые", "Заблокированные", "Игры", "Соцсети", "Видео", "Образование")
 
@@ -380,6 +391,9 @@ fun AppManagementScreen(
       // List of applications
       items(filteredApps, key = { it.id }) { app ->
         val isChecked = selectedAppIds.contains(app.id)
+        val allowKey = "${app.childId}_${app.packageName.trim().lowercase()}"
+        val untilMs = oneTimeAllowsMap[allowKey] ?: 0L
+        val oneTimeRemMin = com.example.util.BootPrefs.remainingOneTimeAppAllowMinutes(untilMs, liveNowMs)
         AppItemCard(
           app = app,
           isSelected = isChecked,
@@ -387,7 +401,9 @@ fun AppManagementScreen(
             if (isChecked) selectedAppIds.remove(app.id) else selectedAppIds.add(app.id)
           },
           onToggleBlocked = { onToggleAppBlocked(app) },
-          onUpdateLimit = { newLimit -> onUpdateAppLimit(app.id, newLimit) }
+          onUpdateLimit = { newLimit -> onUpdateAppLimit(app.id, newLimit) },
+          oneTimeAllowRemainingMinutes = oneTimeRemMin,
+          onGrantOneTimeAllow = onGrantOneTimeAllow?.let { cb -> { mins -> cb(app.id, mins) } }
         )
       }
 

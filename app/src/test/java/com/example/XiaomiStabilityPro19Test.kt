@@ -2075,4 +2075,66 @@ class XiaomiStabilityPro19Test {
     assertEquals(setOf(insta), secondParentSync.effectiveBlockedPackages)
     assertEquals(setOf(tiktok), secondParentSync.protectedFromReblock)
   }
+
+  @Test
+  fun pro39_oneTimeAppAllowanceLifecycleAndAutoExpiry() {
+    val t0 = 1_766_000_000_000L
+    // 1. Duration math & clamping
+    assertEquals(0L, com.example.util.BootPrefs.computeOneTimeAppAllowUntilMs(0, t0))
+    assertEquals(0L, com.example.util.BootPrefs.computeOneTimeAppAllowUntilMs(-5, t0))
+    val until10 = com.example.util.BootPrefs.computeOneTimeAppAllowUntilMs(10, t0)
+    assertEquals(t0 + 10L * 60_000L, until10)
+    val untilCapped = com.example.util.BootPrefs.computeOneTimeAppAllowUntilMs(999, t0)
+    assertEquals(t0 + 240L * 60_000L, untilCapped)
+
+    assertTrue(com.example.util.BootPrefs.isOneTimeAppAllowActive(until10, t0 + 1_000L))
+    assertEquals(10, com.example.util.BootPrefs.remainingOneTimeAppAllowMinutes(until10, t0 + 1_000L))
+    assertEquals(1, com.example.util.BootPrefs.remainingOneTimeAppAllowMinutes(until10, until10 - 15_000L))
+    assertFalse(com.example.util.BootPrefs.isOneTimeAppAllowActive(until10, until10 + 1L))
+    assertEquals(0, com.example.util.BootPrefs.remainingOneTimeAppAllowMinutes(until10, until10 + 1L))
+
+    // 2. While one-time allowance is active, blocked / limit-exceeded app is allowed without changing daily limit
+    val pkg = "com.zhiliaoapp.musically"
+    com.example.util.BootPrefs.saveOneTimeAppAllow(null, pkg, until10, t0)
+    assertEquals(until10, com.example.util.BootPrefs.getOneTimeAppAllowUntilMs(null, pkg, t0 + 30_000L))
+    val activeNow = com.example.util.BootPrefs.getOneTimeAppAllowUntilMs(null, pkg, t0 + 5L * 60_000L) > 0L
+    assertTrue(activeNow)
+    org.junit.Assert.assertNull(
+      com.example.util.BootPrefs.evaluateAutonomousAppRestriction(
+        isAppBlocked = true,
+        appLimitMinutes = 30,
+        appUsedMinutesToday = 45,
+        dailyScreenLimitMinutes = 120,
+        dailyScreenUsedMinutesToday = 60,
+        isTemporarilyUnlockedByPin = activeNow
+      )
+    )
+
+    // 3. After 10 min expire, prune returns the package once and zeroes it out — original block & daily limit apply again
+    val expired = com.example.util.BootPrefs.pruneExpiredOneTimeAppAllows(null, until10 + 1_000L)
+    assertTrue(expired.contains(pkg))
+    assertEquals(0L, com.example.util.BootPrefs.getOneTimeAppAllowUntilMs(null, pkg, until10 + 2_000L))
+    assertEquals(
+      com.example.util.BootPrefs.AutonomousRestrictionReason.BLOCKED,
+      com.example.util.BootPrefs.evaluateAutonomousAppRestriction(
+        isAppBlocked = true,
+        appLimitMinutes = 30,
+        appUsedMinutesToday = 45,
+        dailyScreenLimitMinutes = 120,
+        dailyScreenUsedMinutesToday = 60,
+        isTemporarilyUnlockedByPin = false
+      )
+    )
+    assertEquals(
+      com.example.util.BootPrefs.AutonomousRestrictionReason.APP_LIMIT,
+      com.example.util.BootPrefs.evaluateAutonomousAppRestriction(
+        isAppBlocked = false,
+        appLimitMinutes = 30,
+        appUsedMinutesToday = 45,
+        dailyScreenLimitMinutes = 120,
+        dailyScreenUsedMinutesToday = 60,
+        isTemporarilyUnlockedByPin = false
+      )
+    )
+  }
 }

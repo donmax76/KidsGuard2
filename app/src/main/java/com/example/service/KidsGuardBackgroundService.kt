@@ -1403,7 +1403,8 @@ class KidsGuardBackgroundService : Service() {
                 appEntity?.usedMinutesToday ?: 0,
                 com.example.util.BootPrefs.getAppUsedMinutesTodayMap(applicationContext, todayIso)[activePkgLow] ?: 0
               )
-              val isUnlockedByPin = KidsGuardAccessibilityService.isPackageTemporarilyUnlocked(activePkgLow)
+              KidsGuardAccessibilityService.pruneExpiredOneTimeAllows(applicationContext)
+              val isUnlockedByPin = KidsGuardAccessibilityService.isPackageTemporarilyUnlocked(activePkgLow, applicationContext)
 
               val restriction = com.example.util.BootPrefs.evaluateAutonomousAppRestriction(
                 isAppBlocked = isPkgBlocked,
@@ -1764,6 +1765,14 @@ class KidsGuardBackgroundService : Service() {
                             "SUCCESS",
                             "CHILD"
                           )
+                        }
+                      }
+                      "TEMP_ALLOW_APP", "GRANT_TEMP_APP_ALLOW" -> {
+                        val delim = if (payload.contains("|")) "|" else ":"
+                        val pkg = payload.substringBefore(delim).trim()
+                        val mins = payload.substringAfter(delim, "0").trim().toIntOrNull() ?: 0
+                        if (pkg.isNotBlank()) {
+                          KidsGuardAccessibilityService.applyRemoteOneTimeAppAllow(applicationContext, pkg, mins)
                         }
                       }
                       "LOUD_RING" -> {
