@@ -3,7 +3,9 @@ package com.example
 import com.example.data.cloud.FirestoreCloudBridge
 import com.example.service.KidsGuardAccessibilityService
 import com.example.service.KidsGuardBackgroundService
+import com.example.util.BootPrefs
 import com.example.util.DeviceSecurityPermissionHelper
+import com.example.util.XiaomiDiagnosticsHelper
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
