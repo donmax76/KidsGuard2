@@ -44,13 +44,28 @@ jobs:
             git push origin HEAD:main
           fi
 
+      - name: Cache Robolectric Android runtime JARs
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: robolectric-m2-${{ runner.os }}-${{ hashFiles('gradle/libs.versions.toml', 'app/build.gradle.kts') }}
+          restore-keys: |
+            robolectric-m2-${{ runner.os }}-
+
       - name: Accept Android SDK licenses
         run: yes | sdkmanager --licenses >/dev/null 2>&1 || true
 
       - name: Run Android unit tests
         run: |
           set -o pipefail
-          gradle :app:testDebugUnitTest --no-daemon --stacktrace 2>&1 | tee test-output.log
+          if ! gradle :app:testDebugUnitTest --no-daemon --stacktrace \
+            -Dorg.gradle.jvmargs="-Xmx4g" \
+            -Drobolectric.dependency.repo.url="https://maven-central.storage-download.googleapis.com/maven2" \
+            -Drobolectric.dependency.repo.id="google-maven-central" \
+            2>&1 | tee test-output.log; then
+            echo "Retrying unit tests with default Maven Central mirror..."
+            gradle :app:testDebugUnitTest --no-daemon --stacktrace 2>&1 | tee test-output.log
+          fi
 
       - name: Build debug APK
         run: |
