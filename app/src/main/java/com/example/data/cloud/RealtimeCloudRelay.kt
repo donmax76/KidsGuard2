@@ -1578,12 +1578,14 @@ object RealtimeCloudRelay {
               "SUCCESS",
               "P2P"
             )
-            // Как только родитель видит возвращение ребёнка в сеть — автоматически ре-синкаем полный пакет политик,
-            // а если в очереди ждёт удалённое обновление APK — мгновенно отправляем его ребёнку!
+            // Pro 41: НЕ рассылаем автоматически локальный кэш родителя (PARENT_POLICY_SYNC) при пассивном
+            // открытии приложения, иначе устаревший телефон первого родителя может перезаписать свежие
+            // разблокировки/блокировки второго родителя (например Xiaomi Mi Note 10 ⇄ Samsung).
+            // Явные изменения уже гарантированно доставляются через очередь Firebase + APP_PATCH;
+            // при появлении ребёнка в сети проверяем только отложенное OTA-обновление APK.
             if (DirectP2pSocketEngine.currentRole != "CHILD") {
               presenceScope.launch {
                 try {
-                  publishAuthoritativeParentPolicy(resolvedTargetId)
                   dispatchPendingRemoteUpdateIfQueued(resolvedTargetId, cleanChildVer = pongVer)
                 } catch (_: Exception) {}
               }
