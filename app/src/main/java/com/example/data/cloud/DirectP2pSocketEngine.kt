@@ -4314,6 +4314,7 @@ object DirectP2pSocketEngine {
         add("$TOPIC_STATE/code_$cleanCode")
         add("$TOPIC_DATA/policy_code_$cleanCode")
         add("$TOPIC_DATA/chat_code_$cleanCode")
+        add("$TOPIC_DATA/pin_code_$cleanCode")
       }
     }
   }
@@ -5294,9 +5295,10 @@ object DirectP2pSocketEngine {
               }
               recentIncomingCmdSignatures[cmdSig] = now
               if ((cmd != "PING" || payload == "WAKE") && cmd != "MAP_VIEWING") {
+                val safePayload = if (cmd == "SET_MASTER_PIN") "****" else payload.take(45)
                 com.example.util.DeviceControlDebugger.logEvent(
                   "КОМАНДА_ПОЛУЧЕНА",
-                  "Принята команда [$cmd] для #$cid (payload=${payload.take(45)})",
+                  "Принята команда [$cmd] для #$cid (payload=$safePayload)",
                   "SUCCESS",
                   "P2P"
                 )
@@ -5523,7 +5525,7 @@ object DirectP2pSocketEngine {
           type == "OFFLINE_HISTORY_BUNDLE" -> {
             _incomingOfflineBundlesFlow.tryEmit(msg)
           }
-          topic.startsWith(TOPIC_DATA) || type in listOf("LOC_HISTORY", "APPS_LIST", "APP_PATCH", "PARENT_POLICY_SYNC", "CHAT", "CHAT_READ", "CHAT_TYPING", "CHAT_CLEAR", "ALERT", "CHILD_DEBUG_LOGS", "RULES_LIST") -> {
+          topic.startsWith(TOPIC_DATA) || type in listOf("LOC_HISTORY", "APPS_LIST", "APP_PATCH", "PARENT_POLICY_SYNC", "MASTER_PIN_SYNC", "CHAT", "CHAT_READ", "CHAT_TYPING", "CHAT_CLEAR", "ALERT", "CHILD_DEBUG_LOGS", "RULES_LIST") -> {
             RealtimeCloudRelay.ingestImmediateDataJson(msg)
             handleImmediateIncomingSosOrChatOnParent(msg, now)
           }

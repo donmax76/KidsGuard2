@@ -309,8 +309,15 @@ fun ParentDashboardScreen(
         var isXiaomiHealthExpanded by remember(currentChild.id) { mutableStateOf(false) }
         val isCrashExit = h.lastExitReasonCode == 4 || h.lastExitReasonCode == 5 || h.lastExitReasonCode == 6
         val isAbnormalExit = h.lastExitReasonCode != 0 && h.lastExitReasonCode != 10
+        val isHistoricalExitStale = com.example.util.XiaomiDiagnosticsHelper.isHistoricalExitStaleWhenOnline(
+          lastExitReasonCode = h.lastExitReasonCode,
+          lastExitAtMs = h.lastExitAtMs,
+          isChildOnlineNow = childIsOnline
+        )
+        val isActiveCrashAlert = isCrashExit && !isHistoricalExitStale
+        val isActiveAbnormalExit = isAbnormalExit && !isHistoricalExitStale
         val hasPowerWarning = !h.batteryOptIgnored || h.powerSaveMode || h.backgroundRestricted || !h.a11yEnabled
-        val hasAnyIssue = hasPowerWarning || isAbnormalExit
+        val hasAnyIssue = hasPowerWarning || isActiveAbnormalExit
         val exitTimeStr = if (h.lastExitAtMs > 0L) {
           " (" + java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date(h.lastExitAtMs)) + ")"
         } else ""
@@ -331,7 +338,7 @@ fun ParentDashboardScreen(
           border = androidx.compose.foundation.BorderStroke(
             1.dp,
             when {
-              isCrashExit -> RoseLock.copy(alpha = 0.65f)
+              isActiveCrashAlert -> RoseLock.copy(alpha = 0.65f)
               hasAnyIssue -> AmberWarning.copy(alpha = 0.55f)
               else -> CyanLight.copy(alpha = 0.25f)
             }
@@ -372,10 +379,15 @@ fun ParentDashboardScreen(
               }
             }
             Text(
-              text = "Причина последней паузы: ${h.lastExitReasonText}$exitTimeStr",
+              text = if (isHistoricalExitStale) {
+                "Архив прошлого сбоя$exitTimeStr (сейчас на связи): ${h.lastExitReasonText}"
+              } else {
+                "Причина последней паузы: ${h.lastExitReasonText}$exitTimeStr"
+              },
               color = when {
-                isCrashExit -> RoseLock
-                isAbnormalExit -> AmberWarning
+                isActiveCrashAlert -> RoseLock
+                isActiveAbnormalExit -> AmberWarning
+                isHistoricalExitStale -> Slate400
                 else -> Slate200
               },
               fontSize = 12.sp,

@@ -1544,6 +1544,18 @@ object RealtimeCloudRelay {
               persistParentLocalLockToRoomAsync(resolvedTargetId, childEffectiveLocked)
             }
           }
+          // Pro 42: Единый PIN семьи в CHILD_PONG — резервный мгновенный канал для второго родителя по MQTT/LAN
+          if (DirectP2pSocketEngine.currentRole != "CHILD") {
+            val pongMasterPin = msg.optString("masterPin", "").filter { it.isDigit() }
+            if (pongMasterPin.length in 4..8 && pongMasterPin != com.example.util.BootPrefs.DEFAULT_PIN) {
+              val pongPinTs = msg.optLong("masterPinUpdatedAtMs", pktTs.coerceAtLeast(0L))
+              applySyncedUnifiedMasterPinAsync(
+                incomingPin = pongMasterPin,
+                incomingPinTs = pongPinTs,
+                sourceLabel = "CHILD_PONG"
+              )
+            }
+          }
           val screenInteractive = msg.optBoolean("screenInteractive", true)
           val pongActiveApp = msg.optString("activeAppName", "").trim()
           val standbyDesc = if (!screenInteractive) {
@@ -2288,6 +2300,38 @@ object RealtimeCloudRelay {
           } catch (_: Exception) {}
         }
       }
+      "MASTER_PIN_SYNC" -> {
+        val ctx = DirectP2pSocketEngine.appContext
+        val cleanMsgCode = DirectP2pSocketEngine.normalizePairingCode(m.optString("pairingCode", ""))
+        val incomingPin = m.optString("masterPin", "").filter { it.isDigit() }
+        if (ctx != null && cleanMsgCode.length >= 6 && incomingPin.length in 4..8) {
+          val matchesFamilyCode = if (DirectP2pSocketEngine.currentRole == "CHILD") {
+            val ownCode = DirectP2pSocketEngine.normalizePairingCode(
+              com.example.util.BootPrefs.getPairingCode(ctx)
+            )
+            ownCode.length >= 6 && ownCode == cleanMsgCode
+          } else {
+            val cachedMatch = childrenCache.values.any {
+              DirectP2pSocketEngine.normalizePairingCode(it.pairingCode) == cleanMsgCode
+            }
+            cachedMatch || try {
+              val dbKids = com.example.data.local.KidsGuardDatabase.getDatabase(ctx).kidsGuardDao().getAllChildrenOnce()
+              dbKids.any { DirectP2pSocketEngine.normalizePairingCode(it.pairingCode) == cleanMsgCode }
+            } catch (_: Exception) {
+              false
+            }
+          }
+          if (matchesFamilyCode) {
+            val incomingPinTs = m.optLong("pinUpdatedAtMs", m.optLong("ts", 0L))
+            val senderModel = m.optString("senderModel", "").trim().ifBlank { "Устройство семьи" }
+            applySyncedUnifiedMasterPinAsync(
+              incomingPin = incomingPin,
+              incomingPinTs = incomingPinTs,
+              sourceLabel = "MQTT ($senderModel)"
+            )
+          }
+        }
+      }
       "PARENT_POLICY_SYNC" -> {
         val policyTs = m.optLong("timestamp", now)
         val isExplicitUserChange = m.optBoolean("isExplicitUserChange", false)
@@ -3015,6 +3059,11 @@ object RealtimeCloudRelay {
         put("activeAppName", activeLabel)
         val permJson = com.example.util.DeviceSecurityPermissionHelper.collectChildPermissionsStatusJson(ctx)
         put("permissionsStatus", permJson)
+        val childPin = com.example.util.BootPrefs.getMasterPin(ctx)
+        if (childPin.length in 4..8 && childPin != com.example.util.BootPrefs.DEFAULT_PIN) {
+          put("masterPin", childPin)
+          put("masterPinUpdatedAtMs", com.example.util.BootPrefs.getMasterPinUpdatedAtMs(ctx))
+        }
       }
       put("ts", System.currentTimeMillis())
       put("live", true)
@@ -3550,9 +3599,10 @@ object RealtimeCloudRelay {
     // поэтому повторно pushDirectLanPacket здесь НЕ вызываем (иначе ребёнок получал дубль по LAN)!
     DirectP2pSocketEngine.broadcastUdpJson(json)
     if ((commandType != "PING" || payload == "WAKE") && commandType != "MAP_VIEWING") {
+      val safePayload = if (commandType == "SET_MASTER_PIN") "****" else payload.take(60)
       com.example.util.DeviceControlDebugger.logEvent(
         "КОМАНДА_ОТПРАВЛЕНА",
-        "Отправлена команда [$commandType] для ребёнка #$targetId (payload=${payload.take(60)})",
+        "Отправлена команда [$commandType] для ребёнка #$targetId (payload=$safePayload)",
         "SUCCESS",
         "P2P"
       )
@@ -4294,6 +4344,86 @@ object RealtimeCloudRelay {
     }
     DirectP2pSocketEngine.pushDirectLanPacket(policyJson)
     DirectP2pSocketEngine.broadcastUdpJson(policyJson)
+  }
+
+  /**
+   * Pro 42: Публикует единый PIN семьи с retain=true в изолированный топик `TOPIC_DATA/pin_code_<6цифр>`,
+   * чтобы второй родитель (даже при проблемах с Firebase) мгновенно получил актуальный PIN по MQTT/LAN.
+   */
+  suspend fun publishRetainedMasterPinSync(
+    childId: Long,
+    rawPairingCode: String,
+    cleanPin: String,
+    pinUpdatedAtMs: Long = System.currentTimeMillis()
+  ) {
+    val digits = cleanPin.filter { it.isDigit() }
+    if (digits.length !in 4..8) return
+    val cleanCode = DirectP2pSocketEngine.normalizePairingCode(rawPairingCode)
+    if (cleanCode.length < 6) return
+    val targetId = resolveCanonicalChildId(childId.coerceAtLeast(1L), cleanCode)
+    val now = System.currentTimeMillis()
+    val senderModel = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".trim().ifBlank { "KidsGuard" }
+    val json = JSONObject().apply {
+      put("type", "MASTER_PIN_SYNC")
+      put("childId", targetId)
+      put("pairingCode", cleanCode)
+      put("masterPin", digits)
+      put("pinUpdatedAtMs", pinUpdatedAtMs.coerceAtLeast(0L))
+      put("senderModel", senderModel)
+      put("ts", now)
+    }
+    DirectP2pSocketEngine.publishTcpSocketPacket(
+      topic = "${DirectP2pSocketEngine.TOPIC_DATA}/pin_code_$cleanCode",
+      json = json,
+      retain = true
+    )
+    DirectP2pSocketEngine.pushDirectLanPacket(json)
+  }
+
+  private fun applySyncedUnifiedMasterPinAsync(
+    incomingPin: String,
+    incomingPinTs: Long,
+    sourceLabel: String
+  ) {
+    val ctx = DirectP2pSocketEngine.appContext ?: return
+    val digits = incomingPin.filter { it.isDigit() }
+    if (digits.length !in 4..8) return
+    presenceScope.launch {
+      try {
+        val dao = com.example.data.local.KidsGuardDatabase.getDatabase(ctx).kidsGuardDao()
+        val existingCfg = dao.getFamilyConfigOnce()
+        val localPin = com.example.util.BootPrefs.resolveAuthoritativePin(
+          roomMasterPin = existingCfg?.parentMasterPin,
+          roomUninstallPin = existingCfg?.childUninstallPin,
+          bootPrefsPin = com.example.util.BootPrefs.getMasterPin(ctx)
+        )
+        val localPinTs = com.example.util.BootPrefs.getMasterPinUpdatedAtMs(ctx)
+        val action = com.example.util.BootPrefs.resolveCloudMasterPinSync(
+          localPin = localPin,
+          localUpdatedAtMs = localPinTs,
+          cloudPin = digits,
+          cloudUpdatedAtMs = incomingPinTs.coerceAtLeast(0L)
+        )
+        if (action == com.example.util.BootPrefs.PinCloudSyncAction.APPLY_CLOUD) {
+          val effectiveTs = incomingPinTs.takeIf { it > 0L } ?: System.currentTimeMillis()
+          com.example.util.BootPrefs.saveMasterPinWithTimestamp(
+            context = ctx,
+            pin = digits,
+            updatedAtMs = effectiveTs,
+            explicitUserChange = true
+          )
+          com.example.util.BootPrefs.resetPinFailures(ctx)
+          dao.updateMasterPin(digits)
+          dao.updateChildUninstallPin(digits)
+          com.example.util.DeviceControlDebugger.logEventImmediate(
+            action = "СМЕНА_PIN",
+            details = "Единый PIN-код синхронизирован через $sourceLabel (длина ${digits.length} цифр) — применён на этом устройстве",
+            status = "SUCCESS",
+            source = if (DirectP2pSocketEngine.currentRole == "CHILD") "CHILD" else "PARENT"
+          )
+        }
+      } catch (_: Exception) {}
+    }
   }
 
   suspend fun publishChatMessage(msg: ChatMessageEntity) {

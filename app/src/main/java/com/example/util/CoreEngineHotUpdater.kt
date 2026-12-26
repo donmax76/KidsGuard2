@@ -41,7 +41,8 @@ object CoreEngineHotUpdater {
   private const val KEY_CORE_VERSION_CODE = "core_version_code"
   private const val KEY_CORE_UPDATED_AT = "core_updated_at"
 
-  private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+  @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+  private val scope = CoroutineScope(Dispatchers.IO.limitedParallelism(2) + SupervisorJob())
 
   private val _activeCoreVersion = MutableStateFlow(BuildConfig.VERSION_NAME)
   val activeCoreVersion: StateFlow<String> = _activeCoreVersion.asStateFlow()

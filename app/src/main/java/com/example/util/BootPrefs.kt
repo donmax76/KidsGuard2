@@ -16,6 +16,7 @@ object BootPrefs {
   private const val KEY_ALLOW_MOBILE = "allowMobileData"
   private const val KEY_FAMILY_ID = "familyId"
   private const val KEY_MASTER_PIN = "masterPin"
+  private const val KEY_MASTER_PIN_UPDATED_AT = "masterPinUpdatedAtMs"
   private const val KEY_PAIRING_CODE = "pairingCode"
   private const val KEY_GPS_TRACKING_ENABLED = "gpsTrackingEnabled"
   private const val KEY_NETWORK_LOCATION_ENABLED = "networkLocationEnabled"
@@ -171,15 +172,91 @@ object BootPrefs {
     return cleanIn.length in 4..8 && cleanKnown.length in 4..8 && cleanIn == cleanKnown
   }
 
+  enum class PinCloudSyncAction {
+    NO_OP,
+    APPLY_CLOUD,
+    PUBLISH_LOCAL
+  }
+
+  /**
+   * Pro 42: Единое разрешение конфликта между локальным PIN и облачным PIN из Firebase/MQTT.
+   * Гарантирует, что свежеустановленный второй родитель (с локальным "1234") мгновенно подтягивает
+   * реальный семейный PIN, а при смене PIN на одном устройстве новое значение (по timestamp)
+   * побеждает старое на всех телефонах (родители + ребёнок).
+   */
+  fun resolveCloudMasterPinSync(
+    localPin: String?,
+    localUpdatedAtMs: Long,
+    cloudPin: String?,
+    cloudUpdatedAtMs: Long
+  ): PinCloudSyncAction {
+    val cleanLocal = localPin?.filter { it.isDigit() }?.takeIf { it.length in 4..8 } ?: DEFAULT_PIN
+    val cleanCloud = cloudPin?.filter { it.isDigit() }?.takeIf { it.length in 4..8 }.orEmpty()
+    val localTs = localUpdatedAtMs.coerceAtLeast(0L)
+    val cloudTs = cloudUpdatedAtMs.coerceAtLeast(0L)
+
+    if (cleanCloud.isBlank()) {
+      return if (cleanLocal != DEFAULT_PIN) PinCloudSyncAction.PUBLISH_LOCAL else PinCloudSyncAction.NO_OP
+    }
+    if (cleanCloud == cleanLocal) {
+      return PinCloudSyncAction.NO_OP
+    }
+    // Свежеустановленный телефон с "1234" ВСЕГДА принимает реальный семейный PIN из облака
+    if (cleanLocal == DEFAULT_PIN && cleanCloud != DEFAULT_PIN) {
+      return PinCloudSyncAction.APPLY_CLOUD
+    }
+    // Облачный "1234" НЕ перезаписывает кастомный PIN, если только не было более новой явной смены
+    if (cleanCloud == DEFAULT_PIN && cleanLocal != DEFAULT_PIN) {
+      return if (cloudTs > 0L && localTs > 0L && cloudTs > localTs) {
+        PinCloudSyncAction.APPLY_CLOUD
+      } else {
+        PinCloudSyncAction.PUBLISH_LOCAL
+      }
+    }
+    // Оба PIN кастомные и различаются — побеждает более свежий timestamp
+    return when {
+      cloudTs > localTs -> PinCloudSyncAction.APPLY_CLOUD
+      localTs > cloudTs -> PinCloudSyncAction.PUBLISH_LOCAL
+      else -> PinCloudSyncAction.APPLY_CLOUD
+    }
+  }
+
   fun saveMasterPin(context: Context, pin: String, explicitUserChange: Boolean = false) {
+    saveMasterPinWithTimestamp(
+      context = context,
+      pin = pin,
+      updatedAtMs = if (explicitUserChange) System.currentTimeMillis() else 0L,
+      explicitUserChange = explicitUserChange
+    )
+  }
+
+  fun saveMasterPinWithTimestamp(
+    context: Context,
+    pin: String,
+    updatedAtMs: Long,
+    explicitUserChange: Boolean = false
+  ) {
     val clean = pin.filter { it.isDigit() }
     if (clean.length !in 4..8) return
     try {
       val p = prefs(context)
       val existing = p.getString(KEY_MASTER_PIN, DEFAULT_PIN)
       val resolved = resolvePinForSave(existing, clean, explicitUserChange)
-      p.edit().putString(KEY_MASTER_PIN, resolved).commit()
+      val prevTs = p.getLong(KEY_MASTER_PIN_UPDATED_AT, 0L)
+      val editor = p.edit().putString(KEY_MASTER_PIN, resolved)
+      if (updatedAtMs > 0L && (explicitUserChange || updatedAtMs > prevTs || resolved != existing)) {
+        editor.putLong(KEY_MASTER_PIN_UPDATED_AT, updatedAtMs)
+      }
+      editor.commit()
     } catch (_: Exception) {}
+  }
+
+  fun getMasterPinUpdatedAtMs(context: Context): Long {
+    return try {
+      prefs(context).getLong(KEY_MASTER_PIN_UPDATED_AT, 0L).coerceAtLeast(0L)
+    } catch (_: Exception) {
+      0L
+    }
   }
 
   fun getMasterPin(context: Context): String {

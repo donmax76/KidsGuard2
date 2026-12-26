@@ -2800,9 +2800,14 @@ class KidsGuardAccessibilityService : AccessibilityService() {
                 Log.d(TAG, "Accessibility received Cloud command: $cmd (payload=$payload)")
                 when (cmd) {
                   "SET_MASTER_PIN" -> {
-                    val cleanPin = payload.filter { it.isDigit() }
+                    val cleanPin = payload.substringBefore("|").filter { it.isDigit() }
                     if (cleanPin.length in 4..8) {
-                      com.example.util.BootPrefs.saveMasterPin(applicationContext, cleanPin, explicitUserChange = true)
+                      com.example.util.BootPrefs.saveMasterPinWithTimestamp(
+                        context = applicationContext,
+                        pin = cleanPin,
+                        updatedAtMs = System.currentTimeMillis(),
+                        explicitUserChange = true
+                      )
                       com.example.util.BootPrefs.resetPinFailures(applicationContext)
                       dao?.updateMasterPin(cleanPin)
                       dao?.updateChildUninstallPin(cleanPin)

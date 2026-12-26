@@ -43,7 +43,8 @@ private const val TAG = "KidsGuardDnsVpn"
 class KidsGuardDnsFilterVpnService : VpnService() {
 
   private var vpnInterface: ParcelFileDescriptor? = null
-  private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+  private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(2))
   // Pro.94: Компактный пул из 2 потоков (вместо 6) + оперативный кэш DNS (TTL 60 с)
   private val dnsExecutor = Executors.newFixedThreadPool(2)
   private val tunWriteLock = Any()
@@ -728,7 +729,8 @@ class KidsGuardDnsFilterVpnService : VpnService() {
       }
     }
 
-    private val companionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val companionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(2))
 
     fun refreshRulesFromStorage(context: Context) {
       try {

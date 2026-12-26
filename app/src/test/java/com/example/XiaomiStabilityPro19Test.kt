@@ -2202,4 +2202,117 @@ class XiaomiStabilityPro19Test {
       KidsGuardAccessibilityService.detectSensitiveSettingsTamper("Звук и вибрация Громкость мультимедиа Рингтон", "com.android.settings")
     )
   }
+
+  @Test
+  fun pro42_unifiedMasterPinCloudSyncAndHistoricalExitStaleness() {
+    val now = 1_766_770_000_000L
+
+    // 1. Freshly installed 2nd Parent (local "1234") ALWAYS adopts real family PIN from Firebase/MQTT
+    assertEquals(
+      BootPrefs.PinCloudSyncAction.APPLY_CLOUD,
+      BootPrefs.resolveCloudMasterPinSync(
+        localPin = "1234",
+        localUpdatedAtMs = 0L,
+        cloudPin = "8520",
+        cloudUpdatedAtMs = now - 3_600_000L
+      )
+    )
+    // Even if cloud timestamp is 0 (legacy doc), non-default cloud PIN replaces local default "1234"
+    assertEquals(
+      BootPrefs.PinCloudSyncAction.APPLY_CLOUD,
+      BootPrefs.resolveCloudMasterPinSync(
+        localPin = "1234",
+        localUpdatedAtMs = 0L,
+        cloudPin = "904123",
+        cloudUpdatedAtMs = 0L
+      )
+    )
+
+    // 2. Parent 1 or Child with existing custom PIN seeds empty cloud (or cloud "1234")
+    assertEquals(
+      BootPrefs.PinCloudSyncAction.PUBLISH_LOCAL,
+      BootPrefs.resolveCloudMasterPinSync(
+        localPin = "8520",
+        localUpdatedAtMs = 0L,
+        cloudPin = null,
+        cloudUpdatedAtMs = 0L
+      )
+    )
+    assertEquals(
+      BootPrefs.PinCloudSyncAction.PUBLISH_LOCAL,
+      BootPrefs.resolveCloudMasterPinSync(
+        localPin = "8520",
+        localUpdatedAtMs = 0L,
+        cloudPin = "1234",
+        cloudUpdatedAtMs = now
+      )
+    )
+
+    // 3. When PIN is later changed on any device, newer timestamp wins across all devices
+    assertEquals(
+      BootPrefs.PinCloudSyncAction.APPLY_CLOUD,
+      BootPrefs.resolveCloudMasterPinSync(
+        localPin = "8520",
+        localUpdatedAtMs = now - 60_000L,
+        cloudPin = "4917",
+        cloudUpdatedAtMs = now
+      )
+    )
+    assertEquals(
+      BootPrefs.PinCloudSyncAction.PUBLISH_LOCAL,
+      BootPrefs.resolveCloudMasterPinSync(
+        localPin = "4917",
+        localUpdatedAtMs = now,
+        cloudPin = "8520",
+        cloudUpdatedAtMs = now - 60_000L
+      )
+    )
+
+    // 4. Equal PINs -> NO_OP; default on both sides -> NO_OP
+    assertEquals(
+      BootPrefs.PinCloudSyncAction.NO_OP,
+      BootPrefs.resolveCloudMasterPinSync("8520", now, "8520", now)
+    )
+    assertEquals(
+      BootPrefs.PinCloudSyncAction.NO_OP,
+      BootPrefs.resolveCloudMasterPinSync("1234", 0L, null, 0L)
+    )
+
+    // 5. Reverse-timestamp docId sorts newest SET_MASTER_PIN first and passes firestore.rules isValidDocId
+    val olderId = FirestoreCloudBridge.buildPinCommandDocId(now - 10_000L, "aaaaaa")
+    val newerId = FirestoreCloudBridge.buildPinCommandDocId(now, "bbbbbb")
+    assertTrue("Newer PIN docId must sort lexicographically BEFORE older PIN docId", newerId < olderId)
+    assertTrue("PIN docId must sort before legacy cmd_* IDs", newerId < "cmd_${now}_abcdef")
+    assertTrue("PIN docId must match firestore.rules regex", newerId.matches(Regex("^[a-zA-Z0-9_\\-]{3,64}$")))
+
+    // 6. Child MQTT subscriptions include isolated pin_code_<pairingCode> topic
+    val childTopics = com.example.data.cloud.DirectP2pSocketEngine.buildChildSubscriptionTopics(2L, "122-394")
+    assertTrue(childTopics.contains("${com.example.data.cloud.DirectP2pSocketEngine.TOPIC_DATA}/pin_code_122394"))
+
+    // 7. Historical crash (>60m ago) becomes calm archive when child is online now, stays alert when recent or offline
+    assertTrue(
+      XiaomiDiagnosticsHelper.isHistoricalExitStaleWhenOnline(
+        lastExitReasonCode = 5,
+        lastExitAtMs = now - 90L * 60_000L,
+        isChildOnlineNow = true,
+        nowMs = now
+      )
+    )
+    assertFalse(
+      XiaomiDiagnosticsHelper.isHistoricalExitStaleWhenOnline(
+        lastExitReasonCode = 5,
+        lastExitAtMs = now - 15L * 60_000L,
+        isChildOnlineNow = true,
+        nowMs = now
+      )
+    )
+    assertFalse(
+      XiaomiDiagnosticsHelper.isHistoricalExitStaleWhenOnline(
+        lastExitReasonCode = 5,
+        lastExitAtMs = now - 90L * 60_000L,
+        isChildOnlineNow = false,
+        nowMs = now
+      )
+    )
+  }
 }

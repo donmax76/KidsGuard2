@@ -22,6 +22,11 @@ import kotlinx.coroutines.launch
  * благодаря чему отсутствуют лимиты квот и задержки посредников.
  */
 class FirebaseSyncService(context: Context) {
+  companion object {
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val syncIoDispatcher = Dispatchers.IO.limitedParallelism(3)
+  }
+
   private val appContext: Context = context.applicationContext
 
   // --- CHILD PROFILES (100% P2P) ---
@@ -98,7 +103,7 @@ class FirebaseSyncService(context: Context) {
       }
     }
 
-    val pollerJob = launch(Dispatchers.IO) {
+    val pollerJob = launch(syncIoDispatcher) {
       while (isActive) {
         // Pro.92: На телефоне ребёнка НЕ делаем лишний 25с поллинг (достаточно реактивного liveChildrenFlow!)
         if (DirectP2pSocketEngine.currentRole == "CHILD") {
@@ -146,7 +151,7 @@ class FirebaseSyncService(context: Context) {
 
   fun observeAppsForChild(childId: Long): Flow<List<AppControlEntity>> = callbackFlow {
     var lastEmittedSig = 0
-    val pollerJob = launch(Dispatchers.IO) {
+    val pollerJob = launch(syncIoDispatcher) {
       while (isActive) {
         // Pro.92: На телефоне ребёнка НЕ опрашиваем кэш приложений каждые 8с (источник истины — локальный PackageManager + CMD!)
         if (DirectP2pSocketEngine.currentRole == "CHILD") {
@@ -405,7 +410,7 @@ class FirebaseSyncService(context: Context) {
 
   fun observeLocationHistory24h(childId: Long): Flow<List<com.example.data.model.LocationBreadcrumb>> = callbackFlow {
     var lastEmittedSig = 0
-    val pollerJob = launch(Dispatchers.IO) {
+    val pollerJob = launch(syncIoDispatcher) {
       val dao = try {
         com.example.data.local.KidsGuardDatabase.getDatabase(appContext).kidsGuardDao()
       } catch (_: Exception) { null }
@@ -459,7 +464,7 @@ class FirebaseSyncService(context: Context) {
 
   fun observeChatMessages(childId: Long): Flow<List<ChatMessageEntity>> = callbackFlow {
     var lastEmittedSig = 0
-    val pollerJob = launch(Dispatchers.IO) {
+    val pollerJob = launch(syncIoDispatcher) {
       while (isActive) {
         // На ребёнке входящий чат идёт мгновенно через RealtimeCloudRelay.incomingChatsFlow (без 30с поллинга!)
         if (DirectP2pSocketEngine.currentRole == "CHILD") {
@@ -484,7 +489,7 @@ class FirebaseSyncService(context: Context) {
 
   fun observeAlerts(): Flow<List<AlertNotificationEntity>> = callbackFlow {
     var lastEmittedSig = 0
-    val pollerJob = launch(Dispatchers.IO) {
+    val pollerJob = launch(syncIoDispatcher) {
       while (isActive) {
         if (DirectP2pSocketEngine.currentRole == "CHILD") {
           delay(180_000L)

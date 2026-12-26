@@ -46,6 +46,24 @@ object XiaomiDiagnosticsHelper {
     val isCharging: Boolean = false
   )
 
+  /**
+   * Pro 42: Если ребёнок сейчас уверенно на связи, а последний зафиксированный сбой процесса
+   * произошёл более 60 минут назад — не подсвечиваем карточку пугающим красным цветом как «активную аварию»,
+   * а спокойно отображаем его как архивное событие (предупреждения по батарее/A11y при этом сохраняются).
+   */
+  fun isHistoricalExitStaleWhenOnline(
+    lastExitReasonCode: Int,
+    lastExitAtMs: Long,
+    isChildOnlineNow: Boolean,
+    nowMs: Long = System.currentTimeMillis(),
+    staleAfterMs: Long = 60L * 60_000L
+  ): Boolean {
+    if (!isChildOnlineNow) return false
+    if (lastExitReasonCode == 0 || lastExitReasonCode == 10) return false
+    if (lastExitAtMs <= 0L) return false
+    return (nowMs - lastExitAtMs) >= staleAfterMs
+  }
+
   fun collect(context: Context): DeviceHealthSnapshot {
     val appCtx = context.applicationContext
     val isXiaomi = try {

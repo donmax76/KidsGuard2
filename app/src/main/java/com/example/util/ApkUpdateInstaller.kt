@@ -119,7 +119,8 @@ object ApkUpdateInstaller {
   val DEV_APK_URL: String = BuildConfig.LIVE_APK_URL
   val PRE_APK_URL: String = BuildConfig.PRE_APK_URL
 
-  private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+  @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+  private val scope = CoroutineScope(Dispatchers.IO.limitedParallelism(2) + SupervisorJob())
 
   private val _updateProgress = MutableStateFlow<Int?>(null)
   val updateProgress: StateFlow<Int?> = _updateProgress.asStateFlow()

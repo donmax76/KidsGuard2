@@ -233,7 +233,9 @@ class ParentalControlRepository(private val context: Context) {
       val repoExceptionHandler = kotlinx.coroutines.CoroutineExceptionHandler { _, throwable ->
         android.util.Log.e("ParentalRepo", "Recovered uncaught repository sync error: ${throwable.message}", throwable)
       }
-      CoroutineScope(Dispatchers.IO + kotlinx.coroutines.SupervisorJob() + repoExceptionHandler).launch {
+      @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+      val repoIoDispatcher = Dispatchers.IO.limitedParallelism(4)
+      CoroutineScope(repoIoDispatcher + kotlinx.coroutines.SupervisorJob() + repoExceptionHandler).launch {
         val existingConfig = dao.getFamilyConfigOnce()
         if (existingConfig == null) {
           database.openHelper.writableDatabase // trigger onCreate
@@ -1259,9 +1261,15 @@ class ParentalControlRepository(private val context: Context) {
   suspend fun updateMasterPin(pin: String) {
     val cleanPin = pin.filter { it.isDigit() }
     if (cleanPin.length !in 4..8) return
+    val nowMs = System.currentTimeMillis()
     dao.updateMasterPin(cleanPin)
     dao.updateChildUninstallPin(cleanPin)
-    com.example.util.BootPrefs.saveMasterPin(context, cleanPin, explicitUserChange = true)
+    com.example.util.BootPrefs.saveMasterPinWithTimestamp(
+      context = context,
+      pin = cleanPin,
+      updatedAtMs = nowMs,
+      explicitUserChange = true
+    )
     com.example.util.BootPrefs.resetPinFailures(context)
     val parentModel = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".trim().ifBlank { "Родитель" }
     com.example.util.DeviceControlDebugger.logEventImmediate(
@@ -1273,6 +1281,12 @@ class ParentalControlRepository(private val context: Context) {
     val children = dao.getAllChildrenOnce()
     for (child in children) {
       cloudSync.sendRemoteCommand(child.id, "SET_MASTER_PIN", cleanPin)
+      com.example.data.cloud.RealtimeCloudRelay.publishRetainedMasterPinSync(
+        childId = child.id,
+        rawPairingCode = child.pairingCode,
+        cleanPin = cleanPin,
+        pinUpdatedAtMs = nowMs
+      )
       com.example.data.cloud.RealtimeCloudRelay.publishAuthoritativeParentPolicy(
         childId = child.id,
         isExplicitUserChange = false,

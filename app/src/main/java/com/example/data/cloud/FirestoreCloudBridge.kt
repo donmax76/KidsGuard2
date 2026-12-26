@@ -133,6 +133,7 @@ object FirestoreCloudBridge {
   private val lastLoggedXiaomiErrorFingerprintByChild = ConcurrentHashMap<Long, String>()
   private val lastLoggedParentCmdStatusByChild = ConcurrentHashMap<Long, String>()
   private val lastLoggedPresenceTsByChild = ConcurrentHashMap<Long, Long>()
+  private val lastPinCloudSyncByCode = ConcurrentHashMap<String, Long>()
   private val lastLoggedPresenceWasStaleByChild = ConcurrentHashMap<Long, Boolean>()
 
   /**
@@ -1455,6 +1456,12 @@ object FirestoreCloudBridge {
     stopChildCommandListener()
     activeChildCode = normCode
 
+    bridgeScope.launch {
+      try {
+        syncUnifiedMasterPinWithCloud(appCtx, childId, normCode, isChildRole = true)
+      } catch (_: Exception) {}
+    }
+
     val path = "$COLLECTION_DEVICES/$normCode/$SUBCOL_COMMANDS"
     val query = db.collection(COLLECTION_DEVICES)
       .document(normCode)
@@ -1618,10 +1625,15 @@ object FirestoreCloudBridge {
     }
 
     if (shouldExecute) {
+      val safePayloadLog = if (command.equals("SET_MASTER_PIN", ignoreCase = true)) {
+        "**** (${payload.filter { it.isDigit() }.length} цифр)"
+      } else {
+        payload.take(40)
+      }
       Log.i(TAG, "Executing queued Firestore command $cmdId: $command for childId=$targetChildId")
       DeviceControlDebugger.logEvent(
         action = "FIREBASE_КОМАНДА_ПРИНЯТА",
-        details = "Облачная команда Firebase [$command] для #$targetChildId (payload=${payload.take(40)})",
+        details = "Облачная команда Firebase [$command] для #$targetChildId (payload=$safePayloadLog)",
         status = "INFO",
         source = "CHILD"
       )
@@ -1802,6 +1814,14 @@ object FirestoreCloudBridge {
     if (normCode.isBlank()) return
     val db = getDb(appCtx) ?: return
 
+    // Pro 42: Всегда (с троттлингом 60с) сверяем единый PIN семьи с облаком Firebase,
+    // чтобы второй родитель после свежей установки мгновенно получил реальный PIN вместо 1234!
+    bridgeScope.launch {
+      try {
+        syncUnifiedMasterPinWithCloud(appCtx, childId, normCode, isChildRole = false)
+      } catch (_: Exception) {}
+    }
+
     val listenerKey = "${childId}_$normCode"
     if (parentPresenceListeners.containsKey(listenerKey)) return
 
@@ -1858,6 +1878,13 @@ object FirestoreCloudBridge {
           val cmd = latest.getString("command").orEmpty()
           val createdMs = latest.getLong("createdClientMs") ?: System.currentTimeMillis()
           val note = latest.getString("resultNote").orEmpty()
+          if (cmd == "SET_MASTER_PIN" && !isFromCache) {
+            bridgeScope.launch {
+              try {
+                syncUnifiedMasterPinWithCloud(appCtx, childId, normCode, isChildRole = false, force = true)
+              } catch (_: Exception) {}
+            }
+          }
           if (cmd.isNotBlank() && status.isNotBlank()) {
             val newUiState = QueuedCommandUiState(
               commandId = latest.id,
@@ -2302,6 +2329,162 @@ object FirestoreCloudBridge {
   }
 
   /**
+   * Pro 42: Обратный timestamp в ID документа `0pin_<revTs>_<rand>`, чтобы запрос
+   * `.whereEqualTo("command", "SET_MASTER_PIN").limit(25)` без составного индекса
+   * ВСЕГДА возвращал самые свежие смены PIN первыми (в порядке возрастания __name__, где '0' < 'c').
+   */
+  internal fun buildPinCommandDocId(nowMs: Long, suffix: String = UUID.randomUUID().toString().take(6)): String {
+    val revTs = (9_999_999_999_999L - nowMs.coerceAtLeast(0L)).coerceAtLeast(0L)
+      .toString()
+      .padStart(13, '0')
+    val cleanSuffix = suffix.filter { it.isLetterOrDigit() }.take(8).ifBlank { "000000" }
+    return "0pin_${revTs}_$cleanSuffix"
+  }
+
+  /**
+   * Pro 42: Единая облачная синхронизация PIN-кода между ВСЕМИ родителями и ребёнком через Firebase Firestore.
+   * Работает полностью в рамках действующих firestore.rules (подколлекция commands, limit <= 30, без composite index):
+   * - Если второй родитель только что установил программу (локальный PIN = "1234"), он автоматически
+   *   подтянет реальный PIN семьи из Firebase и сразу применит его в BootPrefs + Room;
+   * - Если у первого родителя или ребёнка уже задан реальный PIN (≠ "1234"), но в Firebase его ещё нет,
+   *   устройство однократно опубликует его в облако + retained MQTT для остальных телефонов семьи.
+   */
+  suspend fun syncUnifiedMasterPinWithCloud(
+    context: Context,
+    childId: Long,
+    rawPairingCode: String,
+    isChildRole: Boolean,
+    force: Boolean = false
+  ): Boolean {
+    val appCtx = context.applicationContext
+    val normCode = normalizePairingCode(rawPairingCode)
+    if (normCode.isBlank()) return false
+
+    val now = System.currentTimeMillis()
+    val prevSync = lastPinCloudSyncByCode[normCode] ?: 0L
+    if (!force && prevSync > 0L && (now - prevSync) in 0L until 60_000L) return false
+    lastPinCloudSyncByCode[normCode] = now
+
+    val db = getDb(appCtx) ?: return false
+    val path = "$COLLECTION_DEVICES/$normCode/$SUBCOL_COMMANDS"
+    return try {
+      val snap = withTimeoutOrNull(6_000L) {
+        db.collection(COLLECTION_DEVICES)
+          .document(normCode)
+          .collection(SUBCOL_COMMANDS)
+          .whereEqualTo("command", "SET_MASTER_PIN")
+          .limit(25)
+          .get(Source.SERVER)
+          .awaitResult()
+      } ?: return false
+
+      var newestCloudPin = ""
+      var newestCloudTs = -1L
+      for (doc in snap.documents) {
+        val rawPayload = doc.getString("payload").orEmpty()
+        val candidatePin = rawPayload.substringBefore("|").filter { it.isDigit() }
+        if (candidatePin.length !in 4..8) continue
+        val ts = doc.getLong("createdClientMs")
+          ?: doc.getTimestamp("createdAt")?.toDate()?.time
+          ?: 0L
+        if (ts >= newestCloudTs) {
+          newestCloudTs = ts
+          newestCloudPin = candidatePin
+        }
+      }
+
+      val dao = com.example.data.local.KidsGuardDatabase.getDatabase(appCtx).kidsGuardDao()
+      val existingCfg = dao.getFamilyConfigOnce()
+      val localPin = BootPrefs.resolveAuthoritativePin(
+        roomMasterPin = existingCfg?.parentMasterPin,
+        roomUninstallPin = existingCfg?.childUninstallPin,
+        bootPrefsPin = BootPrefs.getMasterPin(appCtx)
+      )
+      val localPinTs = BootPrefs.getMasterPinUpdatedAtMs(appCtx)
+
+      val action = BootPrefs.resolveCloudMasterPinSync(
+        localPin = localPin,
+        localUpdatedAtMs = localPinTs,
+        cloudPin = newestCloudPin.ifBlank { null },
+        cloudUpdatedAtMs = newestCloudTs.coerceAtLeast(0L)
+      )
+      when (action) {
+        BootPrefs.PinCloudSyncAction.APPLY_CLOUD -> {
+          val effectiveTs = newestCloudTs.takeIf { it > 0L } ?: now
+          BootPrefs.saveMasterPinWithTimestamp(
+            context = appCtx,
+            pin = newestCloudPin,
+            updatedAtMs = effectiveTs,
+            explicitUserChange = true
+          )
+          BootPrefs.resetPinFailures(appCtx)
+          dao.updateMasterPin(newestCloudPin)
+          dao.updateChildUninstallPin(newestCloudPin)
+          DeviceControlDebugger.logEventImmediate(
+            action = "СМЕНА_PIN",
+            details = "Единый PIN-код синхронизирован из Firebase (длина ${newestCloudPin.length} цифр) — применён на устройстве (${if (isChildRole) "РЕБЁНОК" else "РОДИТЕЛЬ"})",
+            status = "SUCCESS",
+            source = if (isChildRole) "CHILD" else "PARENT"
+          )
+          true
+        }
+        BootPrefs.PinCloudSyncAction.PUBLISH_LOCAL -> {
+          val publishTs = localPinTs.takeIf { it > 0L } ?: now
+          val enqueued = enqueueParentCommand(
+            context = appCtx,
+            childId = childId.coerceAtLeast(1L),
+            rawPairingCode = normCode,
+            command = "SET_MASTER_PIN",
+            payload = localPin
+          )
+          if (enqueued) {
+            BootPrefs.saveMasterPinWithTimestamp(
+              context = appCtx,
+              pin = localPin,
+              updatedAtMs = publishTs,
+              explicitUserChange = false
+            )
+          }
+          RealtimeCloudRelay.publishRetainedMasterPinSync(
+            childId = childId.coerceAtLeast(1L),
+            rawPairingCode = normCode,
+            cleanPin = localPin,
+            pinUpdatedAtMs = publishTs
+          )
+          enqueued
+        }
+        BootPrefs.PinCloudSyncAction.NO_OP -> {
+          if (newestCloudPin == localPin && newestCloudTs > localPinTs) {
+            BootPrefs.saveMasterPinWithTimestamp(
+              context = appCtx,
+              pin = localPin,
+              updatedAtMs = newestCloudTs,
+              explicitUserChange = false
+            )
+          }
+          if (localPin != BootPrefs.DEFAULT_PIN) {
+            val effectiveTs = maxOf(localPinTs, newestCloudTs.coerceAtLeast(0L))
+            RealtimeCloudRelay.publishRetainedMasterPinSync(
+              childId = childId.coerceAtLeast(1L),
+              rawPairingCode = normCode,
+              cleanPin = localPin,
+              pinUpdatedAtMs = effectiveTs
+            )
+          }
+          false
+        }
+      }
+    } catch (ce: CancellationException) {
+      throw ce
+    } catch (e: Exception) {
+      if (e.message?.contains("PERMISSION_DENIED", ignoreCase = true) == true) {
+        logStructuredFirestoreError(e, OperationType.LIST, path)
+      }
+      false
+    }
+  }
+
+  /**
    * Ставит ЛЮБУЮ команду родителя (100% команд управления, навигации, экрана и пробуждения)
    * в надёжную облачную очередь Firestore.
    */
@@ -2332,7 +2515,11 @@ object FirestoreCloudBridge {
     if (now - prevWriteMs in 0 until minGapMs) return true
     lastCommandWriteTs[throttleKey] = now
 
-    val cmdId = "cmd_${now}_${UUID.randomUUID().toString().take(6)}"
+    val cmdId = if (cleanCmd == "SET_MASTER_PIN") {
+      buildPinCommandDocId(now)
+    } else {
+      "cmd_${now}_${UUID.randomUUID().toString().take(6)}"
+    }
     val path = "$COLLECTION_DEVICES/$normCode/$SUBCOL_COMMANDS/$cmdId"
     val doc = hashMapOf<String, Any>(
       "pairingCode" to normCode,
@@ -2399,6 +2586,7 @@ object FirestoreCloudBridge {
       "UNBLOCK_APP" -> "Разблокировка приложения"
       "LIMIT_APP", "SET_APP_LIMIT" -> "Дневной лимит приложения"
       "TEMP_ALLOW_APP", "GRANT_TEMP_APP_ALLOW" -> "Разовое разрешение"
+      "SET_MASTER_PIN" -> "Единый PIN-код"
       "REQUEST_APPS" -> "Список приложений"
       "TAKE_SCREENSHOT" -> "Снимок экрана"
       "LOUD_RING" -> "Громкий сигнал"
