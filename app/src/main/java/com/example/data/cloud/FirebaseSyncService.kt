@@ -22,11 +22,6 @@ import kotlinx.coroutines.launch
  * благодаря чему отсутствуют лимиты квот и задержки посредников.
  */
 class FirebaseSyncService(context: Context) {
-  companion object {
-    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    private val syncIoDispatcher = Dispatchers.IO.limitedParallelism(3)
-  }
-
   private val appContext: Context = context.applicationContext
 
   // --- CHILD PROFILES (100% P2P) ---
@@ -326,6 +321,9 @@ class FirebaseSyncService(context: Context) {
   }
 
   companion object {
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val syncIoDispatcher = Dispatchers.IO.limitedParallelism(3)
+
     @Volatile
     private var lastHistoryLat: Double = 0.0
     @Volatile
