@@ -1011,6 +1011,68 @@ object ApkUpdateInstaller {
         ChildUpdatePromptOverlay.savePendingReadyUpdate(context, apkFile.absolutePath, resolvedTargetVer)
 
         val isDeviceOwner = isDeviceOwnerProvisioned(context)
+        val isA11yLive = KidsGuardAccessibilityService.instance != null
+        val canInstallUnknown = Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+          runCatching { context.packageManager.canRequestPackageInstalls() }.getOrDefault(false)
+        val isScreenOn = DeviceUsageTracker.isInteractive(context)
+        val isChildTarget = isSilentChildUpdate || dbRole == "CHILD"
+
+        if (isChildTarget) {
+          val strategy = resolveChildOtaInstallStrategy(
+            isDeviceOwner = isDeviceOwner,
+            isAccessibilityLive = isA11yLive,
+            canRequestInstalls = canInstallUnknown,
+            isScreenInteractive = isScreenOn
+          )
+          when (strategy) {
+            ChildOtaInstallStrategy.SILENT_DEVICE_OWNER_SESSION,
+            ChildOtaInstallStrategy.AUTO_SESSION_WITH_A11Y_CLICKER -> {
+              // Pro 43: Реальное автообновление ребёнка без звонков и ручных нажатий —
+              // коммитим PackageInstaller.Session на IO-потоке, BootCompletedReceiver открывает
+              // confirmIntent из AccessibilityService, а 45-секундный автокликер сам нажимает «Обновить»!
+              DeviceControlDebugger.logEventImmediate(
+                "OTA_АВТОЗАПУСК",
+                "Запуск автообновления $resolvedTargetVer ($strategy, A11y=$isA11yLive, экран=$isScreenOn)",
+                "INFO",
+                "CHILD"
+              )
+              launchPackageInstallerSession(context, apkFile, isSilentChild = true)
+              return@launch
+            }
+            ChildOtaInstallStrategy.DEFER_UNTIL_UNLOCK_AUTO_INSTALL -> {
+              DeviceControlDebugger.logEvent(
+                "OTA_ЖДЁТ_РАЗБЛОКИРОВКИ",
+                "APK $resolvedTargetVer скачан и готов: экран выключен, автоустановка запустится сама сразу при разблокировке экрана",
+                "INFO",
+                "CHILD"
+              )
+              return@launch
+            }
+            ChildOtaInstallStrategy.MANUAL_PROMPT_OVERLAY -> {
+              withContext(Dispatchers.Main) {
+                try {
+                  val apkUri: Uri = FileProvider.getUriForFile(
+                    context,
+                    "${context.packageName}.fileprovider",
+                    apkFile
+                  )
+                  val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(apkUri, "application/vnd.android.package-archive")
+                    putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                  }
+                  showInstallReadyNotification(context, installIntent)
+                } catch (_: Exception) {}
+                if (isScreenOn) {
+                  ChildUpdatePromptOverlay.show(context, apkFile, resolvedTargetVer)
+                }
+              }
+              return@launch
+            }
+          }
+        }
+
         if (isDeviceOwner) {
           // Pro 28: Выполняем запись APK и fsync строго на Dispatchers.IO (без блокировки Main-потока!)
           launchPackageInstallerSession(context, apkFile, isSilentChildUpdate)
@@ -1032,23 +1094,6 @@ object ApkUpdateInstaller {
               }
               showInstallReadyNotification(context, installIntent)
             } catch (_: Exception) {}
-
-            // Для телефона ребёнка показываем наглядное всплывающее окно «Обновить сейчас» поверх экрана
-            // (работает через SYSTEM_ALERT_WINDOW — не режется Xiaomi MIUI / Android BAL!).
-            // Если экран сейчас выключен — оно автоматически откроется в момент разблокировки (ACTION_USER_PRESENT)!
-            if (isSilentChildUpdate || dbRole == "CHILD") {
-              if (DeviceUsageTracker.isInteractive(context)) {
-                ChildUpdatePromptOverlay.show(context, apkFile, resolvedTargetVer)
-              } else {
-                DeviceControlDebugger.logEvent(
-                  "OTA_ЖДЁТ_РАЗБЛОКИРОВКИ",
-                  "APK $resolvedTargetVer скачан и готов: экран выключен, окно «Обновить сейчас» откроется сразу при разблокировке",
-                  "INFO",
-                  "CHILD"
-                )
-              }
-              return@withContext
-            }
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
               _updateStatusText.value = "Требуется разрешение «Установка неизвестных приложений»"
@@ -1218,6 +1263,119 @@ object ApkUpdateInstaller {
       val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as? android.app.admin.DevicePolicyManager
       dpm?.isDeviceOwnerApp(context.packageName) == true
     } catch (_: Exception) {
+      false
+    }
+  }
+
+  enum class ChildOtaInstallStrategy {
+    SILENT_DEVICE_OWNER_SESSION,
+    AUTO_SESSION_WITH_A11Y_CLICKER,
+    DEFER_UNTIL_UNLOCK_AUTO_INSTALL,
+    MANUAL_PROMPT_OVERLAY
+  }
+
+  /**
+   * Pro 43: Единая матрица выбора способа установки обновления на телефоне ребёнка.
+   * При активных «Спец. возможностях» + разрешении на установку APK мы ВСЕГДА запускаем
+   * автоматическую сессию PackageInstaller + 45-секундный автокликер (без звонков ребёнку!).
+   */
+  internal fun resolveChildOtaInstallStrategy(
+    isDeviceOwner: Boolean,
+    isAccessibilityLive: Boolean,
+    canRequestInstalls: Boolean,
+    isScreenInteractive: Boolean
+  ): ChildOtaInstallStrategy {
+    if (isDeviceOwner) return ChildOtaInstallStrategy.SILENT_DEVICE_OWNER_SESSION
+    if (isAccessibilityLive && canRequestInstalls) {
+      return if (isScreenInteractive) {
+        ChildOtaInstallStrategy.AUTO_SESSION_WITH_A11Y_CLICKER
+      } else {
+        ChildOtaInstallStrategy.DEFER_UNTIL_UNLOCK_AUTO_INSTALL
+      }
+    }
+    return ChildOtaInstallStrategy.MANUAL_PROMPT_OVERLAY
+  }
+
+  @Volatile
+  private var lastPendingOtaAutoResumeMs: Long = 0L
+
+  /**
+   * Pro 43: Если APK скачался пока экран был выключен (или до разблокировки), при первом же
+   * включении/разблокировке экрана или открытии приложения автоматически запускаем установку
+   * с автокликером AccessibilityService (троттлинг 90с, защита от уже установленной версии).
+   */
+  fun resumePendingChildAutoInstallIfReady(context: Context): Boolean {
+    return try {
+      val appCtx = context.applicationContext
+      val prefs = appCtx.getSharedPreferences(OTA_PREFS_NAME, Context.MODE_PRIVATE)
+      val apkPath = prefs.getString("pending_ready_apk_path", null).orEmpty()
+      val targetVer = prefs.getString("pending_ready_version", "").orEmpty()
+      if (apkPath.isBlank()) return false
+
+      val apkFile = File(apkPath)
+      if (!apkFile.exists() || apkFile.length() < 100_000L) {
+        ChildUpdatePromptOverlay.clearPendingReadyUpdate(appCtx)
+        return false
+      }
+
+      // Проверяем, не установлена ли уже эта (или более новая) версия
+      try {
+        val archive = appCtx.packageManager.getPackageArchiveInfo(apkFile.absolutePath, 0)
+        val installed = appCtx.packageManager.getPackageInfo(appCtx.packageName, 0)
+        val archiveCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+          archive?.longVersionCode ?: 0L
+        } else {
+          @Suppress("DEPRECATION")
+          (archive?.versionCode ?: 0).toLong()
+        }
+        val installedCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+          installed.longVersionCode
+        } else {
+          @Suppress("DEPRECATION")
+          installed.versionCode.toLong()
+        }
+        if (archiveCode > 0L && archiveCode <= installedCode) {
+          ChildUpdatePromptOverlay.clearPendingReadyUpdate(appCtx)
+          return false
+        }
+      } catch (_: Exception) {}
+
+      val nowMs = System.currentTimeMillis()
+      if (lastPendingOtaAutoResumeMs > 0L && (nowMs - lastPendingOtaAutoResumeMs) in 0L until 90_000L) {
+        return false
+      }
+      if (!DeviceUsageTracker.isInteractive(appCtx)) return false
+
+      val strategy = resolveChildOtaInstallStrategy(
+        isDeviceOwner = isDeviceOwnerProvisioned(appCtx),
+        isAccessibilityLive = KidsGuardAccessibilityService.instance != null,
+        canRequestInstalls = Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+          runCatching { appCtx.packageManager.canRequestPackageInstalls() }.getOrDefault(false),
+        isScreenInteractive = true
+      )
+      lastPendingOtaAutoResumeMs = nowMs
+      when (strategy) {
+        ChildOtaInstallStrategy.SILENT_DEVICE_OWNER_SESSION,
+        ChildOtaInstallStrategy.AUTO_SESSION_WITH_A11Y_CLICKER -> {
+          DeviceControlDebugger.logEventImmediate(
+            "OTA_АВТОПРОДОЛЖЕНИЕ",
+            "Экран разблокирован — запускаем отложенную автоустановку $targetVer ($strategy)",
+            "INFO",
+            "CHILD"
+          )
+          scope.launch {
+            prepareRunningServicesForUpdate(appCtx)
+            launchPackageInstallerSession(appCtx, apkFile, isSilentChild = true)
+          }
+          true
+        }
+        else -> {
+          ChildUpdatePromptOverlay.show(appCtx, apkFile, targetVer.ifBlank { "Новая версия" })
+          true
+        }
+      }
+    } catch (e: Exception) {
+      Log.w(TAG, "resumePendingChildAutoInstallIfReady notice: ${e.message}")
       false
     }
   }

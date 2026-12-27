@@ -180,7 +180,13 @@ fun ChildModeScreen(
     val childId = activeChild?.id ?: 1L
     com.example.util.ScreenShotManager.restorePersistentLiveStreamState(context)
     if (!com.example.location.LiveLocationTracker.isEmulator()) {
-      com.example.service.KidsGuardBackgroundService.start(context, childId)
+      com.example.service.KidsGuardBackgroundService.start(
+        context = context,
+        childId = childId,
+        enableProjectionFgs = false,
+        keepalivePulse = true,
+        forceForegroundWake = true
+      )
     }
     val cloud = com.example.data.cloud.CloudSyncManager(context)
     cloud.syncChildAppVersion(childId, com.example.util.AppVersionInfo.installedApkVersion(context))

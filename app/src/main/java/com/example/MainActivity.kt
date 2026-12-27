@@ -176,13 +176,21 @@ class MainActivity : ComponentActivity() {
             ?: 1L
           val resolvedCode = dao.getChildByIdOnce(childId)?.pairingCode?.trim()?.takeIf { it.length >= 6 }
             ?: com.example.util.BootPrefs.getPairingCode(applicationContext)
+          com.example.data.cloud.DirectP2pSocketEngine.appContext = applicationContext
+          com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(bootCfg.allowMobileData, "CHILD_ACTIVITY_OPEN")
           if (resolvedCode.length >= 6) {
             com.example.util.BootPrefs.savePairingCode(applicationContext, resolvedCode)
             com.example.data.cloud.DirectP2pSocketEngine.updateBoundPairingCode(resolvedCode)
+          }
+          com.example.data.cloud.DirectP2pSocketEngine.startEngine("CHILD", childId)
+          com.example.data.cloud.DirectP2pSocketEngine.ensureChildLanServerRunning()
+          if (resolvedCode.length >= 6) {
+            val cloudFresh = com.example.data.cloud.FirestoreCloudBridge.isLastCloudPulseFresh(maxAgeMs = 120_000L)
             com.example.data.cloud.FirestoreCloudBridge.startChildCommandListener(
-              applicationContext,
-              childId,
-              resolvedCode
+              context = applicationContext,
+              childId = childId,
+              rawPairingCode = resolvedCode,
+              forceRestart = !cloudFresh
             )
           }
           val bgStartBlocked = com.example.util.BootPrefs.recordForegroundLaunchForVersion(
@@ -211,19 +219,56 @@ class MainActivity : ComponentActivity() {
           }
           com.example.receiver.KidsGuardWatchdogReceiver.scheduleWatchdog(applicationContext)
           com.example.service.KidsGuardBootJobService.scheduleAll(applicationContext)
-          com.example.util.ChildUpdatePromptOverlay.clearPendingReadyUpdate(applicationContext)
           com.example.util.ScreenShotManager.restorePersistentLiveStreamState(applicationContext)
+          // Pro 43: НИКОГДА не передаём enableProjectionFgs=true при обычном открытии (Android 14-16 бросает
+          // SecurityException без свежего токена проекции) и ВСЕГДА передаём keepalivePulse+forceForegroundWake,
+          // чтобы даже «замороженный» MIUI сервис гарантированно проснулся и вышел в онлайн!
           KidsGuardBackgroundService.start(
-            applicationContext,
-            childId,
-            enableProjectionFgs = com.example.util.ScreenShotManager.isLiveStreamEnabled(applicationContext)
-          )
-          com.example.data.cloud.FirestoreCloudBridge.publishConfirmedChildPulse(
             context = applicationContext,
             childId = childId,
-            rawPairingCode = resolvedCode,
-            pulseSource = if (bgStartBlocked) "CHILD_LAUNCH_AFTER_MIUI_BLOCK" else "CHILD_ACTIVITY_LAUNCH"
+            enableProjectionFgs = false,
+            keepalivePulse = true,
+            forceForegroundWake = true
           )
+          if (resolvedCode.length >= 6) {
+            var pulseOk = com.example.data.cloud.FirestoreCloudBridge.publishConfirmedChildPulse(
+              context = applicationContext,
+              childId = childId,
+              rawPairingCode = resolvedCode,
+              pulseSource = if (bgStartBlocked) "CHILD_LAUNCH_AFTER_MIUI_BLOCK" else "CHILD_ACTIVITY_LAUNCH"
+            )
+            if (!pulseOk && com.example.data.cloud.DirectP2pSocketEngine.isChildNetworkAllowedNow()) {
+              com.example.data.cloud.FirestoreCloudBridge.resetNetworkChannelIfNeeded(
+                applicationContext,
+                "CHILD_ACTIVITY_RETRY",
+                force = true
+              )
+              com.example.data.cloud.FirestoreCloudBridge.startChildCommandListener(
+                context = applicationContext,
+                childId = childId,
+                rawPairingCode = resolvedCode,
+                forceRestart = true
+              )
+              pulseOk = com.example.data.cloud.FirestoreCloudBridge.publishConfirmedChildPulse(
+                context = applicationContext,
+                childId = childId,
+                rawPairingCode = resolvedCode,
+                pulseSource = "CHILD_ACTIVITY_RETRY"
+              )
+            }
+          }
+          if (com.example.data.cloud.DirectP2pSocketEngine.isChildNetworkAllowedNow()) {
+            val wanOk = com.example.data.cloud.DirectP2pSocketEngine.probeOrReconnectWanForWake(
+              forceResetFirst = !com.example.data.cloud.DirectP2pSocketEngine.hasHealthyLiveWan(maxSilentMs = 95_000L),
+              maxProbeWaitMs = 2_500L,
+              maxReconnectWaitMs = 6_000L
+            )
+            if (wanOk) {
+              com.example.data.cloud.RealtimeCloudRelay.publishChildPong(childId)
+            }
+          }
+          // Pro 43: Если на диске уже ждёт скачанное обновление новее текущей версии — запускаем установку!
+          com.example.util.ApkUpdateInstaller.resumePendingChildAutoInstallIfReady(applicationContext)
           window?.decorView?.postDelayed({
             com.example.util.ScreenShotManager.captureActivityDecorView(this@MainActivity)
           }, 400L)

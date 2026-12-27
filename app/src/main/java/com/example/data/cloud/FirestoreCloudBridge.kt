@@ -285,8 +285,8 @@ object FirestoreCloudBridge {
   )
 
   private val POLICY_24H_TTL_COMMANDS = setOf(
-    "APP_UPDATE", "LOCK", "UNLOCK", "BLOCK_APP", "UNBLOCK_APP", "LIMIT_APP", "SET_APP_LIMIT", "SET_LIMIT",
-    "SET_MASTER_PIN",
+    "APP_UPDATE", "UPDATE_APP", "LOCK", "UNLOCK", "BLOCK_APP", "UNBLOCK_APP", "LIMIT_APP", "SET_APP_LIMIT", "SET_LIMIT",
+    "SET_MASTER_PIN", "TEMP_ALLOW_APP", "GRANT_TEMP_APP_ALLOW",
     "STUDY_ON", "STUDY_OFF", "NET_ALL", "NET_WIFI_ONLY", "GPS_TRACKING_ON", "GPS_TRACKING_OFF",
     "NETWORK_LOC_ON", "NETWORK_LOC_OFF",
     "TOGGLE_SYSTEM_LOCATION", "PROTECT_SETTINGS_ON", "PROTECT_SETTINGS_OFF",
@@ -294,6 +294,16 @@ object FirestoreCloudBridge {
     "A11Y_TAMPER_SHIELD_ON", "A11Y_TAMPER_SHIELD_OFF",
     "CLEAR_DEBUG_LOGS", "SET_REMOTE_LOGGING"
   )
+
+  internal fun resolveCommandMaxAgeMs(command: String): Long {
+    val cmd = command.trim().uppercase()
+    return when {
+      cmd == "APP_UPDATE" || cmd == "UPDATE_APP" -> 7L * 24L * 3600_000L
+      cmd in POLICY_24H_TTL_COMMANDS -> 24L * 3600_000L
+      cmd in setOf("REQUEST_OFFLINE_SYNC", "REQUEST_APPS", "REQUEST_DEBUG_LOGS") -> 30L * 60_000L
+      else -> 3L * 60_000L
+    }
+  }
 
   @Volatile private var consecutivePulseFailures: Int = 0
   @Volatile private var lastNetworkChannelResetMs: Long = 0L
@@ -1610,11 +1620,7 @@ object FirestoreCloudBridge {
     if (command.isBlank()) return false
 
     val now = System.currentTimeMillis()
-    val maxAgeMs = when {
-      command in POLICY_24H_TTL_COMMANDS -> 24L * 3600_000L
-      command in setOf("REQUEST_OFFLINE_SYNC", "REQUEST_APPS", "REQUEST_DEBUG_LOGS") -> 30L * 60_000L
-      else -> 3L * 60_000L // Живые команды (экран, снимок, пробуждение брокера, пинг) актуальны 3 минуты
-    }
+    val maxAgeMs = resolveCommandMaxAgeMs(command)
     val isExpired = createdMs > 0L && (now - createdMs) > maxAgeMs
     val shouldExecute = !isExpired && !superseded
     val newStatus = if (isExpired) "EXPIRED" else "ACKED"

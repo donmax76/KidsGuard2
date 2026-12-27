@@ -59,7 +59,17 @@ class KidsGuardBackgroundService : Service() {
   private var isGpsTrackingStarted = false
   private var wifiLock: android.net.wifi.WifiManager.WifiLock? = null
 
+  private var protectionLoopJob: Job? = null
+
   private fun acquireChildWifiLockIfNeeded() {
+    val shouldHold = shouldHoldChildWifiLockNow(
+      screenInteractive = DeviceUsageTracker.isInteractive(applicationContext),
+      liveStreamActive = KidsGuardAccessibilityService.isLiveStreamingActiveNow()
+    )
+    if (!shouldHold) {
+      releaseChildWifiLock()
+      return
+    }
     try {
       if (wifiLock?.isHeld == true) return
       val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager ?: return
@@ -69,7 +79,7 @@ class KidsGuardBackgroundService : Service() {
         @Suppress("DEPRECATION")
         android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF
       }
-      wifiLock = wm.createWifiLock(lockMode, "KidsGuard:ChildWifiKeepAlive").apply {
+      wifiLock = wm.createWifiLock(lockMode, "KidsGuard:ChildLiveStreamWifiLock").apply {
         setReferenceCounted(false)
         acquire()
       }
@@ -149,6 +159,7 @@ class KidsGuardBackgroundService : Service() {
       when (intent?.action) {
         Intent.ACTION_SCREEN_OFF -> {
           screenOffSinceMs = System.currentTimeMillis()
+          releaseChildWifiLock()
           try {
             KidsGuardAccessibilityService.stopLiveStreamingWindow()
           } catch (_: Exception) {}
@@ -174,7 +185,6 @@ class KidsGuardBackgroundService : Service() {
             startGpsTracking(requestImmediateFix = false)
           }
           if (intent.action == Intent.ACTION_USER_PRESENT) {
-            // Pro 15: Не показываем навязчивые всплывающие окна обновления поверх экрана ребёнка при разблокировке.
             serviceScope.launch(bgIoDispatcher) {
               delay(900L)
               com.example.data.cloud.FirestoreCloudBridge.verifyOrRetryConnection(applicationContext, force = false)
@@ -192,6 +202,8 @@ class KidsGuardBackgroundService : Service() {
               if (activeChildId > 0) {
                 DeviceUsageTracker.syncRealUsageStats(applicationContext, activeChildId, force = false)
               }
+              // Pro 43: Если обновление скачалось пока экран был выключен — запускаем автоустановку с автокликером!
+              com.example.util.ApkUpdateInstaller.resumePendingChildAutoInstallIfReady(applicationContext)
             }
           }
         }
@@ -341,7 +353,7 @@ class KidsGuardBackgroundService : Service() {
       null
     }
 
-    startProtectionLoops()
+    ensureProtectionLoopsRunning()
     com.example.receiver.KidsGuardWatchdogReceiver.scheduleWatchdog(applicationContext)
     KidsGuardBootJobService.schedulePeriodic(applicationContext)
   }
@@ -418,8 +430,10 @@ class KidsGuardBackgroundService : Service() {
       activeChildId = childId
     }
     val enableProj = intent?.getBooleanExtra("ENABLE_PROJECTION_FGS", false) == true
+    // Pro 43: ВСЕГДА вызываем promoteToForeground в onStartCommand — на Android 14–16 / HyperOS 3
+    // повторный startForegroundService() без startForeground() роняет процесс по FGS-таймауту!
+    promoteToForeground(includeMediaProjection = enableProj)
     if (enableProj) {
-      promoteToForeground(includeMediaProjection = true)
       val projCode = intent?.getIntExtra("PROJECTION_RESULT_CODE", 0) ?: 0
       val projData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         intent?.getParcelableExtra("PROJECTION_RESULT_DATA", Intent::class.java)
@@ -436,15 +450,22 @@ class KidsGuardBackgroundService : Service() {
         ScreenShotManager.startMediaProjection(applicationContext, resolvedPair.first, resolvedPair.second)
       }
     }
+    // Если основной цикл защиты был отменён/остановлен OEM — гарантированно перезапускаем его!
+    ensureProtectionLoopsRunning()
     if (!isGpsTrackingStarted && com.example.location.LiveLocationTracker.isGpsTrackingAllowed) {
       startGpsTracking(requestImmediateFix = false)
     }
     acquireChildWifiLockIfNeeded()
+    val forceWake = intent?.getBooleanExtra("FORCE_FOREGROUND_WAKE", false) == true
     if (intent?.getBooleanExtra("POST_UPDATE_RECOVERY", false) == true) {
       runPostUpdateBackgroundRecovery(activeChildId.takeIf { it > 0L } ?: 1L)
-    } else if (intent?.getBooleanExtra("KEEPALIVE_PULSE", false) == true) {
-      val lockRepair = intent.getBooleanExtra("LOCK_NEEDS_REPAIR", false)
-      runDozeKeepalivePulse(activeChildId.takeIf { it > 0L } ?: 1L, lockNeedsRepair = lockRepair)
+    } else if (forceWake || intent?.getBooleanExtra("KEEPALIVE_PULSE", false) == true) {
+      val lockRepair = intent?.getBooleanExtra("LOCK_NEEDS_REPAIR", false) == true
+      runDozeKeepalivePulse(
+        initialChildId = activeChildId.takeIf { it > 0L } ?: 1L,
+        lockNeedsRepair = lockRepair,
+        forceCloudReset = forceWake
+      )
     }
     return START_STICKY
   }
@@ -452,13 +473,15 @@ class KidsGuardBackgroundService : Service() {
   private val dozeKeepalivePulseRunning = java.util.concurrent.atomic.AtomicBoolean(false)
 
   /**
-   * v3.3.37 Pro 14: Doze-устойчивый системный пульс (каждые 90с от AlarmManager) внутри Foreground-службы.
-   * Работает без 10-секундного лимита BroadcastReceiver:
-   * - Если EMQX + HiveMQ живы -> шлёт MQTT PINGREQ и отпускает WakeLock за ~150-400 мс.
-   * - Если сокет оборван в глубоком сне MIUI/HyperOS -> держит WakeLock до 16с, чтобы Wi-Fi успел
-   *   проснуться, завершить TLS-рукопожатие + CONNACK и отправить свежий CHILD_PONG родителю!
+   * v3.3.37 Pro 14 / Pro 43: Doze-устойчивый системный пульс внутри Foreground-службы.
+   * При forceCloudReset=true (открытие приложения ребёнком) принудительно сбрасывает зависший
+   * после долгого сна HyperOS канал Firestore и переподключает слушатель команд + MQTT.
    */
-  fun runDozeKeepalivePulse(initialChildId: Long, lockNeedsRepair: Boolean = false) {
+  fun runDozeKeepalivePulse(
+    initialChildId: Long,
+    lockNeedsRepair: Boolean = false,
+    forceCloudReset: Boolean = false
+  ) {
     if (!dozeKeepalivePulseRunning.compareAndSet(false, true)) return
     serviceScope.launch(bgIoDispatcher) {
       var wakeLock: android.os.PowerManager.WakeLock? = null
@@ -477,9 +500,21 @@ class KidsGuardBackgroundService : Service() {
 
         com.example.data.cloud.DirectP2pSocketEngine.appContext = applicationContext
         com.example.data.cloud.DirectP2pSocketEngine.setAllowMobileData(bootCfg.allowMobileData, "FGS_DOZE_PULSE")
+        if (forceCloudReset) {
+          com.example.data.cloud.FirestoreCloudBridge.resetNetworkChannelIfNeeded(
+            applicationContext,
+            "FGS_FORCE_WAKE",
+            force = true
+          )
+        }
         if (bootCfg.pairingCode.length >= 6) {
           com.example.data.cloud.DirectP2pSocketEngine.updateBoundPairingCode(bootCfg.pairingCode)
-          com.example.data.cloud.FirestoreCloudBridge.startChildCommandListener(applicationContext, cid, bootCfg.pairingCode)
+          com.example.data.cloud.FirestoreCloudBridge.startChildCommandListener(
+            context = applicationContext,
+            childId = cid,
+            rawPairingCode = bootCfg.pairingCode,
+            forceRestart = forceCloudReset
+          )
         }
         com.example.data.cloud.DirectP2pSocketEngine.startEngine("CHILD", cid)
         KidsGuardBootJobService.schedulePeriodic(applicationContext)
@@ -702,8 +737,14 @@ class KidsGuardBackgroundService : Service() {
     }
   }
 
+  private fun ensureProtectionLoopsRunning() {
+    if (protectionLoopJob?.isActive == true) return
+    startProtectionLoops()
+  }
+
   private fun startProtectionLoops() {
-    serviceScope.launch {
+    protectionLoopJob?.cancel()
+    protectionLoopJob = serviceScope.launch {
       // 0. Мгновенный старт сетевого движка из BootPrefs (Device Protected Storage) даже до разблокировки экрана после ребута
       val wasLockedAtStart = !isDeviceStorageUnlocked()
       val initialBootCfg = com.example.util.BootPrefs.load(applicationContext)
@@ -2902,13 +2943,27 @@ class KidsGuardBackgroundService : Service() {
       )
     }
 
+    /**
+     * Pro 43: НИКОГДА не удерживаем WIFI_MODE_FULL_LOW_LATENCY в простое или при выключенном экране!
+     * На Xiaomi HyperOS 3 PowerKeeper специально принудительно убивает фоновые процессы с активным
+     * Low-Latency WifiLock (именно поэтому WhatsApp живёт, а KidsGuard выгружали).
+     * Удерживаем WifiLock строго на время активной LIVE-трансляции при включённом экране.
+     */
+    internal fun shouldHoldChildWifiLockNow(
+      screenInteractive: Boolean,
+      liveStreamActive: Boolean
+    ): Boolean {
+      return screenInteractive && liveStreamActive
+    }
+
     fun start(
       context: Context,
       childId: Long = 0L,
       enableProjectionFgs: Boolean = false,
       postUpdateRecovery: Boolean = false,
       keepalivePulse: Boolean = false,
-      lockNeedsRepair: Boolean = false
+      lockNeedsRepair: Boolean = false,
+      forceForegroundWake: Boolean = false
     ): Boolean {
       val intent = Intent(context, KidsGuardBackgroundService::class.java).apply {
         putExtra("CHILD_ID", childId)
@@ -2916,6 +2971,7 @@ class KidsGuardBackgroundService : Service() {
         if (postUpdateRecovery) putExtra("POST_UPDATE_RECOVERY", true)
         if (keepalivePulse) putExtra("KEEPALIVE_PULSE", true)
         if (lockNeedsRepair) putExtra("LOCK_NEEDS_REPAIR", true)
+        if (forceForegroundWake) putExtra("FORCE_FOREGROUND_WAKE", true)
       }
       return try {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

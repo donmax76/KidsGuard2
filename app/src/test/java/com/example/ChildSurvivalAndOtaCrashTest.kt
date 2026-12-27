@@ -1,0 +1,248 @@
+package com.example
+
+import android.app.Service
+import android.content.Intent
+import androidx.test.core.app.ApplicationProvider
+import com.example.data.cloud.FirestoreCloudBridge
+import com.example.receiver.BootCompletedReceiver
+import com.example.receiver.KidsGuardWatchdogReceiver
+import com.example.service.KidsGuardAccessibilityService
+import com.example.service.KidsGuardBackgroundService
+import com.example.util.ApkUpdateInstaller
+import com.example.util.BootPrefs
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+
+/**
+ * Pro 43: Комплексная эмуляция и краш-тест устройства ребёнка на Android 16 (HyperOS 3 / SDK 36):
+ * 1) Проверка отсутствия утечки WIFI_MODE_FULL_LOW_LATENCY в фоне/сне (главная причина килла PowerKeeper);
+ * 2) Живой жизненный цикл KidsGuardBackgroundService (холодный старт, принудительное пробуждение при
+ *    открытии приложения, смахивание из Recents onTaskRemoved, выгрузка системой onDestroy);
+ * 3) Пробуждение через WatchdogReceiver и BootCompletedReceiver (BOOT, MY_PACKAGE_REPLACED, POWER, UNLOCK);
+ * 4) Автономное удалённое обновление ребёнка (PackageInstaller + автокликер HyperOS 3 + 7-дневный TTL);
+ * 5) Защита Direct Boot (Device Protected Storage до разблокировки).
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class ChildSurvivalAndOtaCrashTest {
+
+  @Test
+  fun pro43_hyperOsWifiLockNeverHeldWhileIdleOrScreenOff() {
+    // Экран выключен -> WifiLock ВСЕГДА снят (чтобы HyperOS PowerKeeper не убивал процесс!)
+    assertFalse(
+      KidsGuardBackgroundService.shouldHoldChildWifiLockNow(
+        screenInteractive = false,
+        liveStreamActive = false
+      )
+    )
+    assertFalse(
+      KidsGuardBackgroundService.shouldHoldChildWifiLockNow(
+        screenInteractive = false,
+        liveStreamActive = true
+      )
+    )
+    // Экран включён, но живой просмотр экрана НЕ активен -> WifiLock НЕ держим!
+    assertFalse(
+      KidsGuardBackgroundService.shouldHoldChildWifiLockNow(
+        screenInteractive = true,
+        liveStreamActive = false
+      )
+    )
+    // Только при активной LIVE-трансляции при включённом экране
+    assertTrue(
+      KidsGuardBackgroundService.shouldHoldChildWifiLockNow(
+        screenInteractive = true,
+        liveStreamActive = true
+      )
+    )
+  }
+
+  @Test
+  fun pro43_childBackgroundServiceLifecycleWakeSwipeAndDestroyCrashTest() {
+    val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+    BootPrefs.save(
+      context = app,
+      role = "CHILD",
+      childId = 2L,
+      allowMobileData = false,
+      familyId = "FAM-122394",
+      permanentHardwareRole = "CHILD",
+      masterPin = "8520",
+      pairingCode = "122-394"
+    )
+
+    val controller = Robolectric.buildService(KidsGuardBackgroundService::class.java)
+    val service = controller.create().get()
+    try {
+      assertTrue("FGS must be marked running after onCreate", KidsGuardBackgroundService.isRunning)
+      assertTrue("FGS coroutine scope must be alive after onCreate", KidsGuardBackgroundService.isScopeActive())
+      assertNotNull(
+        "FGS must promote itself to foreground notification immediately in onCreate",
+        shadowOf(service).lastForegroundNotification
+      )
+
+      // Эмуляция повторного открытия KidsGuard на «замороженном» телефоне ребёнка:
+      val wakeIntent = Intent(app, KidsGuardBackgroundService::class.java).apply {
+        putExtra("CHILD_ID", 2L)
+        putExtra("ENABLE_PROJECTION_FGS", false)
+        putExtra("KEEPALIVE_PULSE", true)
+        putExtra("FORCE_FOREGROUND_WAKE", true)
+      }
+      val startResult = service.onStartCommand(wakeIntent, 0, 1)
+      assertEquals(Service.START_STICKY, startResult)
+      assertNotNull(
+        "onStartCommand must always keep foreground notification active on Android 14-16",
+        shadowOf(service).lastForegroundNotification
+      )
+      assertTrue("FGS scope must stay alive after force-wake", KidsGuardBackgroundService.isScopeActive())
+
+      // Эмуляция смахивания KidsGuard из меню недавних приложений (Recents swipe-kill)
+      service.onTaskRemoved(Intent(Intent.ACTION_MAIN))
+      assertTrue("FGS must survive onTaskRemoved without crashing", KidsGuardBackgroundService.isRunning)
+    } finally {
+      controller.destroy()
+    }
+    assertFalse("FGS isRunning must reset cleanly after onDestroy", KidsGuardBackgroundService.isRunning)
+    assertFalse("FGS scope must be inactive after onDestroy", KidsGuardBackgroundService.isScopeActive())
+  }
+
+  @Test
+  fun pro43_watchdogAndBootReceiversReviveChildWithoutCrashing() {
+    val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+    BootPrefs.save(
+      context = app,
+      role = "CHILD",
+      childId = 2L,
+      allowMobileData = false,
+      familyId = "FAM-122394",
+      permanentHardwareRole = "CHILD",
+      masterPin = "8520",
+      pairingCode = "122-394"
+    )
+
+    // 1. Watchdog срабатывает, когда FGS был убит системой (isRunning=false)
+    val watchdog = KidsGuardWatchdogReceiver()
+    watchdog.onReceive(app, Intent(KidsGuardWatchdogReceiver.ACTION_WATCHDOG_PULSE))
+
+    // 2. Системные события восстановления (перезагрузка, автообновление APK, зарядка, разблокировка)
+    val bootReceiver = BootCompletedReceiver()
+    val recoveryActions = listOf(
+      Intent.ACTION_BOOT_COMPLETED,
+      Intent.ACTION_MY_PACKAGE_REPLACED,
+      Intent.ACTION_POWER_CONNECTED,
+      Intent.ACTION_USER_PRESENT
+    )
+    for (act in recoveryActions) {
+      bootReceiver.onReceive(app, Intent(act))
+    }
+
+    // 3. Direct Boot барьер: до разблокировки хранилища Firebase SQLite строго заблокирован
+    assertFalse(FirestoreCloudBridge.canOpenFirestoreInCurrentStorageState(isUserUnlocked = false))
+    assertTrue(FirestoreCloudBridge.canOpenFirestoreInCurrentStorageState(isUserUnlocked = true))
+
+    // BootPrefs в Device Protected Storage сохранил все данные ребёнка
+    val loaded = BootPrefs.load(app)
+    assertEquals("CHILD", loaded.permanentHardwareRole)
+    assertEquals(2L, loaded.childId)
+    assertEquals("122-394", loaded.pairingCode)
+    assertEquals("8520", loaded.masterPin)
+  }
+
+  @Test
+  fun pro43_handsFreeChildOtaStrategyHyperOsClickerAnd7DayTtl() {
+    // 1. Матрица выбора стратегии установки на телефоне ребёнка
+    assertEquals(
+      ApkUpdateInstaller.ChildOtaInstallStrategy.SILENT_DEVICE_OWNER_SESSION,
+      ApkUpdateInstaller.resolveChildOtaInstallStrategy(
+        isDeviceOwner = true,
+        isAccessibilityLive = false,
+        canRequestInstalls = false,
+        isScreenInteractive = false
+      )
+    )
+    assertEquals(
+      ApkUpdateInstaller.ChildOtaInstallStrategy.AUTO_SESSION_WITH_A11Y_CLICKER,
+      ApkUpdateInstaller.resolveChildOtaInstallStrategy(
+        isDeviceOwner = false,
+        isAccessibilityLive = true,
+        canRequestInstalls = true,
+        isScreenInteractive = true
+      )
+    )
+    assertEquals(
+      ApkUpdateInstaller.ChildOtaInstallStrategy.DEFER_UNTIL_UNLOCK_AUTO_INSTALL,
+      ApkUpdateInstaller.resolveChildOtaInstallStrategy(
+        isDeviceOwner = false,
+        isAccessibilityLive = true,
+        canRequestInstalls = true,
+        isScreenInteractive = false
+      )
+    )
+    assertEquals(
+      ApkUpdateInstaller.ChildOtaInstallStrategy.MANUAL_PROMPT_OVERLAY,
+      ApkUpdateInstaller.resolveChildOtaInstallStrategy(
+        isDeviceOwner = false,
+        isAccessibilityLive = false,
+        canRequestInstalls = true,
+        isScreenInteractive = true
+      )
+    )
+
+    // 2. APP_UPDATE живёт в облачной очереди Firebase 7 дней (переживает долгий офлайн!)
+    assertEquals(7L * 24L * 3600_000L, FirestoreCloudBridge.resolveCommandMaxAgeMs("APP_UPDATE"))
+    assertEquals(7L * 24L * 3600_000L, FirestoreCloudBridge.resolveCommandMaxAgeMs("UPDATE_APP"))
+    assertEquals(24L * 3600_000L, FirestoreCloudBridge.resolveCommandMaxAgeMs("BLOCK_APP"))
+    assertEquals(3L * 60_000L, FirestoreCloudBridge.resolveCommandMaxAgeMs("PING"))
+
+    // 3. Автокликер HyperOS 3 / Android 16: точное попадание по русским/английским кнопкам установщика и Play Protect
+    assertEquals(
+      "продолжить установку",
+      KidsGuardAccessibilityService.resolveOtaAutoClickActionLabel(
+        isPlayProtectDialog = false,
+        windowTextLower = "обновить приложение kidsguard?",
+        clickableLabelsLower = listOf("отмена", "продолжить установку")
+      )
+    )
+    assertEquals(
+      "обновить (25 мб)",
+      KidsGuardAccessibilityService.resolveOtaAutoClickActionLabel(
+        isPlayProtectDialog = false,
+        windowTextLower = "установка пакета",
+        clickableLabelsLower = listOf("отмена", "обновить (25 мб)")
+      )
+    )
+    assertEquals(
+      "подробнее",
+      KidsGuardAccessibilityService.resolveOtaAutoClickActionLabel(
+        isPlayProtectDialog = true,
+        windowTextLower = "google play защита: небезопасное приложение заблокировано",
+        clickableLabelsLower = listOf("ок", "подробнее")
+      )
+    )
+    assertEquals(
+      "всё равно установить",
+      KidsGuardAccessibilityService.resolveOtaAutoClickActionLabel(
+        isPlayProtectDialog = true,
+        windowTextLower = "google play защита",
+        clickableLabelsLower = listOf("ок", "всё равно установить")
+      )
+    )
+    // Защита от ошибочного нажатия на «Отмена» или «Удалить»
+    assertNull(
+      KidsGuardAccessibilityService.resolveOtaAutoClickActionLabel(
+        isPlayProtectDialog = false,
+        windowTextLower = "установка",
+        clickableLabelsLower = listOf("отмена", "удалить", "cancel", "uninstall")
+      )
+    )
+  }
+}
