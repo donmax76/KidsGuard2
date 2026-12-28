@@ -60,6 +60,7 @@ class MainActivity : ComponentActivity() {
     }
     com.example.util.ScreenShotManager.restorePersistentLiveStreamState(applicationContext)
     handleSessionInstallerIntent(intent)
+    applyRecentsExclusionFromBootPrefs()
 
     if (!com.example.location.LiveLocationTracker.isEmulator()) {
       syncServicesWithCurrentRole()
@@ -75,6 +76,25 @@ class MainActivity : ComponentActivity() {
         }
       }
     }
+  }
+
+  private fun applyRecentsExclusionFromBootPrefs() {
+    try {
+      val boot = com.example.util.BootPrefs.load(applicationContext)
+      val exclude = shouldExcludeTaskFromRecents(boot.role, boot.permanentHardwareRole)
+      applyRecentsExclusion(exclude)
+    } catch (_: Exception) {}
+  }
+
+  private fun applyRecentsExclusion(exclude: Boolean) {
+    try {
+      val am = getSystemService(android.content.Context.ACTIVITY_SERVICE) as? android.app.ActivityManager ?: return
+      am.appTasks?.forEach { task ->
+        try {
+          task.setExcludeFromRecents(exclude)
+        } catch (_: Exception) {}
+      }
+    } catch (_: Exception) {}
   }
 
   fun requestChildLocationPermissionsIfNeeded() {
@@ -94,10 +114,31 @@ class MainActivity : ComponentActivity() {
 
   override fun onResume() {
     super.onResume()
+    applyRecentsExclusionFromBootPrefs()
     com.example.util.ScreenShotManager.restorePersistentLiveStreamState(applicationContext)
     if (!com.example.location.LiveLocationTracker.isEmulator()) {
       syncServicesWithCurrentRole()
       requestPowerStatsOnce()
+    }
+  }
+
+  override fun onPause() {
+    applyRecentsExclusionFromBootPrefs()
+    super.onPause()
+  }
+
+  companion object {
+    /**
+     * Pro 45: На телефоне ребёнка скрываем карточку KidsGuard из списка недавних (Recents),
+     * чтобы смахивание или кнопка «× Очистить всё» в Xiaomi HyperOS 3 не закрывали службу (exit=10).
+     * На телефоне родителя карточка остаётся видимой как обычно.
+     */
+    internal fun shouldExcludeTaskFromRecents(
+      role: String?,
+      permanentHardwareRole: String?
+    ): Boolean {
+      return role.equals("CHILD", ignoreCase = true) ||
+        permanentHardwareRole.equals("CHILD", ignoreCase = true)
     }
   }
 
@@ -169,6 +210,7 @@ class MainActivity : ComponentActivity() {
         val cfg = dao.getFamilyConfigOnce()
         val bootCfg = com.example.util.BootPrefs.load(applicationContext)
         val isChildPhone = cfg?.selectedRole == "CHILD" || bootCfg.permanentHardwareRole == "CHILD"
+        runOnUiThread { applyRecentsExclusion(isChildPhone) }
         if (isChildPhone) {
           val childId = cfg?.thisDeviceChildId?.takeIf { it > 0 }
             ?: bootCfg.childId.takeIf { it > 0 }

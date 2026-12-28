@@ -1934,6 +1934,29 @@ object DirectP2pSocketEngine {
     }
   }
 
+  /**
+   * Pro 45: Защита от шторма сбросов сокетов на HyperOS/Android, когда система шлёт
+   * повторные `onAvailable [net_avail]` на том же самом Wi-Fi IP каждые 10–15 секунд:
+   * - При реальном появлении сети (`!wasAny -> hasAny`), появлении Wi-Fi (`!wasWifi -> hasWifi`)
+   *   или смене сети/IP (`networkSwitched`) — сбрасываем транспорты мгновенно.
+   * - При дублирующемся колбэке на том же Wi-Fi — уважаем кулдаун 30с, чтобы сокеты успели завершить CONNACK.
+   */
+  internal fun shouldForceResetOnRedundantNetworkCallback(
+    wasAny: Boolean,
+    hasAny: Boolean,
+    wasWifi: Boolean,
+    hasWifi: Boolean,
+    networkSwitched: Boolean,
+    wanUnhealthy: Boolean,
+    nowMs: Long,
+    lastResetMs: Long,
+    cooldownMs: Long = 30_000L
+  ): Boolean {
+    if ((!wasAny && hasAny) || (!wasWifi && hasWifi) || networkSwitched) return true
+    if (!wanUnhealthy) return false
+    return lastResetMs <= 0L || (nowMs - lastResetMs) >= cooldownMs
+  }
+
   private fun handleNetworkBecameAvailableOrRouted(
     ctx: android.content.Context,
     cm: ConnectivityManager,
@@ -1957,7 +1980,18 @@ object DirectP2pSocketEngine {
     if (newWifiIp.isNotBlank()) lastKnownWifiIp = newWifiIp
 
     val wanUnhealthy = !hasHealthyLiveWan(maxSilentMs = 120_000L)
-    if ((!wasAny && hasAnyNetwork) || (!wasWifi && hasWifi) || networkSwitched || wanUnhealthy) {
+    val nowNetMs = System.currentTimeMillis()
+    if (shouldForceResetOnRedundantNetworkCallback(
+        wasAny = wasAny,
+        hasAny = hasAnyNetwork,
+        wasWifi = wasWifi,
+        hasWifi = hasWifi,
+        networkSwitched = networkSwitched,
+        wanUnhealthy = wanUnhealthy,
+        nowMs = nowNetMs,
+        lastResetMs = lastForceResetAtMs
+      )
+    ) {
       val ipTransition = if (prevWifiIp.isNotBlank() && newWifiIp.isNotBlank() && prevWifiIp != newWifiIp) {
         "$prevWifiIp->$newWifiIp"
       } else {

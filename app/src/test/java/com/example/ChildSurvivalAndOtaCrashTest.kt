@@ -270,4 +270,67 @@ class ChildSurvivalAndOtaCrashTest {
       )
     )
   }
+
+  @Test
+  fun pro45_childRecentsExclusionAndRedundantNetworkResetThrottle() {
+    // 1. Child task is excluded from Recents (stops swipe-kill & Xiaomi «× Clear All» exit=10); Parent remains visible
+    assertTrue(MainActivity.shouldExcludeTaskFromRecents("CHILD", ""))
+    assertTrue(MainActivity.shouldExcludeTaskFromRecents("", "CHILD"))
+    assertTrue(MainActivity.shouldExcludeTaskFromRecents("PARENT", "CHILD"))
+    assertFalse(MainActivity.shouldExcludeTaskFromRecents("PARENT", "PARENT"))
+    assertFalse(MainActivity.shouldExcludeTaskFromRecents("", ""))
+
+    // 2. Duplicate net_avail callbacks on the SAME Wi-Fi within 30s must NOT thrash sockets
+    val now = 1_766_900_000_000L
+    assertFalse(
+      com.example.data.cloud.DirectP2pSocketEngine.shouldForceResetOnRedundantNetworkCallback(
+        wasAny = true,
+        hasAny = true,
+        wasWifi = true,
+        hasWifi = true,
+        networkSwitched = false,
+        wanUnhealthy = true,
+        nowMs = now,
+        lastResetMs = now - 12_000L
+      )
+    )
+    // After 30s cooldown, unhealthy WAN is allowed to reset
+    assertTrue(
+      com.example.data.cloud.DirectP2pSocketEngine.shouldForceResetOnRedundantNetworkCallback(
+        wasAny = true,
+        hasAny = true,
+        wasWifi = true,
+        hasWifi = true,
+        networkSwitched = false,
+        wanUnhealthy = true,
+        nowMs = now,
+        lastResetMs = now - 35_000L
+      )
+    )
+    // Genuine network switch or Wi-Fi recovery ALWAYS resets immediately
+    assertTrue(
+      com.example.data.cloud.DirectP2pSocketEngine.shouldForceResetOnRedundantNetworkCallback(
+        wasAny = true,
+        hasAny = true,
+        wasWifi = true,
+        hasWifi = true,
+        networkSwitched = true,
+        wanUnhealthy = true,
+        nowMs = now,
+        lastResetMs = now - 5_000L
+      )
+    )
+    assertTrue(
+      com.example.data.cloud.DirectP2pSocketEngine.shouldForceResetOnRedundantNetworkCallback(
+        wasAny = false,
+        hasAny = true,
+        wasWifi = false,
+        hasWifi = true,
+        networkSwitched = false,
+        wanUnhealthy = true,
+        nowMs = now,
+        lastResetMs = now - 5_000L
+      )
+    )
+  }
 }
