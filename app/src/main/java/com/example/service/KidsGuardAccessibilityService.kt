@@ -973,28 +973,17 @@ class KidsGuardAccessibilityService : AccessibilityService() {
         (textLow.contains("книги") && textLow.contains("игры"))
       if (isStorefrontText) return false
 
-      val isVerifierOrDialogClass = clsLow.contains("verifier") ||
-        clsLow.contains("protect") ||
-        clsLow.contains("packageverification") ||
-        clsLow.contains("verification") ||
-        clsLow.contains("harmful") ||
-        clsLow.contains("installwarning") ||
-        clsLow.contains("alertdialog") ||
-        clsLow.contains("bottomsheetdialog") ||
-        clsLow == "android.app.dialog" ||
-        clsLow.endsWith(".dialog")
-      if (isVerifierOrDialogClass) return true
-
-      // Первый пустой кадр диалога до отрисовки текста (если класс не относится к витрине магазина)
-      if (textLow.isBlank() && (clsLow.isBlank() || clsLow.contains("framelayout") || clsLow.contains("linearlayout"))) {
-        return true
-      }
-
-      return false
+      // Pro 44: На Android 15–16 (HyperOS 3) системный диалог Play Protect внутри com.android.vending
+      // часто рендерится через Compose / прозрачную Activity с новым текстом («Неизвестный разработчик»,
+      // «Приложение не распознано», «Сканирование»). Поскольку мы уже строго отсекли витрину магазина
+      // выше, любое НЕ-витринное окно com.android.vending в 90-секундное окно активного OTA — это
+      // системная проверка установки Play Protect; НЕ блокируем её, иначе PackageInstaller падает с
+      // INSTALL_FAILED_VERIFICATION_FAILURE!
+      return true
     }
 
     /**
-     * Pro 25: Двухшаговый выбор кнопки автоподтверждения при OTA:
+     * Pro 25 / Pro 44: Двухшаговый выбор кнопки автоподтверждения при OTA:
      * - В диалоге Google Play Защиты: приоритет прямым кнопкам («Всё равно установить» / «Не отправлять»),
      *   а если кнопка скрыта в свёрнутом предупреждении — шаг 1 «Подробнее» / «More details».
      * - В системном установщике Android/MIUI: «Обновить» / «Установить» / «Продолжить» / «Разрешить».
@@ -1020,6 +1009,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
           "не отправлять",
           "don't send",
           "dont send",
+          "продолжить установку",
           "разрешить",
           "allow"
         )
@@ -1035,7 +1025,17 @@ class KidsGuardAccessibilityService : AccessibilityService() {
           textLow.contains("заблокировано") ||
           textLow.contains("blocked") ||
           textLow.contains("unsafe") ||
-          textLow.contains("проверк")
+          textLow.contains("проверк") ||
+          textLow.contains("не распознан") ||
+          textLow.contains("неизвестн") ||
+          textLow.contains("разработчик") ||
+          textLow.contains("сканир") ||
+          textLow.contains("безопасн") ||
+          textLow.contains("отправить") ||
+          textLow.contains("unrecognized") ||
+          textLow.contains("unknown") ||
+          textLow.contains("developer") ||
+          textLow.contains("scan")
         if (isWarningDialog) {
           val expandLabels = listOf("подробнее", "more details", "детали", "details")
           for (target in expandLabels) {

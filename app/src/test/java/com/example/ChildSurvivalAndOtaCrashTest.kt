@@ -244,5 +244,30 @@ class ChildSurvivalAndOtaCrashTest {
         clickableLabelsLower = listOf("отмена", "удалить", "cancel", "uninstall")
       )
     )
+
+    // 4. Pro 44: Android 16 / HyperOS 3 Google Play Protect Compose dialog (новый текст «Неизвестный разработчик»)
+    //    НЕ блокируется во время активного OTA, а витрина Google Play по-прежнему строго заблокирована!
+    assertTrue(
+      KidsGuardAccessibilityService.isOtaPlayProtectVerificationWindow(
+        pkgLower = "com.android.vending",
+        className = "androidx.compose.ui.platform.ComposeView",
+        windowTextSample = "Неизвестный разработчик. Приложение не распознано."
+      )
+    )
+    assertEquals(
+      "подробнее",
+      KidsGuardAccessibilityService.resolveOtaAutoClickActionLabel(
+        isPlayProtectDialog = true,
+        windowTextLower = "Неизвестный разработчик. Приложение не распознано.",
+        clickableLabelsLower = listOf("ок", "подробнее")
+      )
+    )
+    assertFalse(
+      KidsGuardAccessibilityService.isOtaPlayProtectVerificationWindow(
+        pkgLower = "com.android.vending",
+        className = "com.android.vending.AssetBrowserActivity",
+        windowTextSample = "Поиск игр Приложения и игры Для вас"
+      )
+    )
   }
 }
