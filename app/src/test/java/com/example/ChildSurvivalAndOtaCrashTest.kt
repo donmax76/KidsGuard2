@@ -346,7 +346,7 @@ class ChildSurvivalAndOtaCrashTest {
     assertTrue(com.example.service.KidsGuardBootJobService.shouldArmBatteryRecoveryJob(batteryPct = 55, powerSaveMode = true))
 
     // Verify scheduling persisted charging & battery-recovery jobs works cleanly on Robolectric Android 16 (SDK 36)
-    val context = RuntimeEnvironment.getApplication()
+    val context = ApplicationProvider.getApplicationContext<android.content.Context>()
     com.example.service.KidsGuardBootJobService.scheduleChargingWake(context)
     com.example.service.KidsGuardBootJobService.scheduleBatteryRecoveryWake(context)
     val js = context.getSystemService(android.content.Context.JOB_SCHEDULER_SERVICE) as android.app.job.JobScheduler
