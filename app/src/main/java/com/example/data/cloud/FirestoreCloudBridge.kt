@@ -118,6 +118,32 @@ object FirestoreCloudBridge {
   private var lastBrokerAnnouncePulseMs: Long = 0L
 
   @Volatile
+  private var consecutiveGrpcTimeouts: Int = 0
+
+  @Volatile
+  private var preferFastHttpsRestUntilMs: Long = 0L
+
+  internal const val FAST_HTTPS_REST_CIRCUIT_WINDOW_MS = 5L * 60_000L
+  internal const val GRPC_TIMEOUT_CIRCUIT_THRESHOLD = 2
+
+  /**
+   * Pro 46: Автоматический предохранитель (circuit breaker) для Firestore gRPC.
+   * Если на Xiaomi/мобильной сети gRPC дважды подряд завис на 4.5с, а прямой HTTPS REST v1
+   * доставил пульс мгновенно (<250мс), следующие 5 минут пульсы идут сразу через быстрый HTTPS REST
+   * без лишних 4.5с задержек и без раздувания пула потоков gRPC (было до 89 потоков на Redmi)!
+   */
+  internal fun shouldPreferFastHttpsRestForPulse(
+    nowMs: Long,
+    preferUntilMs: Long,
+    fastWatchdogMode: Boolean,
+    powerSaveMode: Boolean
+  ): Boolean {
+    if (preferUntilMs > nowMs) return true
+    if (powerSaveMode && fastWatchdogMode) return true
+    return false
+  }
+
+  @Volatile
   private var activeChildCode: String = ""
 
   @Volatile
@@ -1067,10 +1093,20 @@ object FirestoreCloudBridge {
 
     pulseInFlight.set(true)
     try {
-      // Pro 19 / Pro 26: В обычном режиме разбираем очередь команд ДО записи пульса (чтобы не перетереть LOCK).
-      // В fastWatchdogMode (8.5с WakeLock) или Power Save Mode пишем пульс ПЕРВЫМ через merge, а команды разбираем следом!
+      // Pro 19 / Pro 26 / Pro 46: В обычном режиме разбираем очередь команд ДО записи пульса (чтобы не перетереть LOCK).
+      // При активном быстром HTTPS-контуре разбираем команды сразу через REST (0 gRPC-потоков и без 3.5с зависания).
+      val preDrainFastRest = shouldPreferFastHttpsRestForPulse(
+        nowMs = System.currentTimeMillis(),
+        preferUntilMs = preferFastHttpsRestUntilMs,
+        fastWatchdogMode = fastWatchdogMode,
+        powerSaveMode = health.powerSaveMode
+      )
       if (!skipCommandDrain && !fastWatchdogMode && !health.powerSaveMode) {
-        drainPendingCommandsOnce(appCtx, childId, normCode, timeoutMs = drainTimeoutMs)
+        if (preDrainFastRest) {
+          drainPendingCommandsViaRestFallback(appCtx, childId, normCode, timeoutMs = 3_500)
+        } else {
+          drainPendingCommandsOnce(appCtx, childId, normCode, timeoutMs = drainTimeoutMs)
+        }
       }
 
       val modelName = "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}".trim().take(120)
@@ -1170,36 +1206,19 @@ object FirestoreCloudBridge {
       val path = "$COLLECTION_DEVICES/$normCode"
       var writeFailReason = ""
       var usedRestFallback = false
-      var writeOk = if (db != null) {
-        try {
-          val res = withTimeoutOrNull(grpcWriteTimeoutMs) {
-            db.collection(COLLECTION_DEVICES)
-              .document(normCode)
-              .set(payload, SetOptions.merge())
-              .awaitResult()
-            true
-          }
-          if (res != true) {
-            writeFailReason = "gRPC таймаут ${grpcWriteTimeoutMs}мс"
-          }
-          res == true
-        } catch (ce: CancellationException) {
-          throw ce
-        } catch (e: Exception) {
-          if (isPulseCancellationError(e)) {
-            throw CancellationException("Firestore pulse cancelled", e)
-          }
-          writeFailReason = "${e.javaClass.simpleName}: ${e.message?.take(80) ?: "error"}"
-          logStructuredFirestoreError(e, OperationType.WRITE, path)
-          false
-        }
-      } else {
-        writeFailReason = "db=null"
-        false
-      }
+      var circuitBreakerActivatedThisPulse = false
+      val preferFastRestNow = shouldPreferFastHttpsRestForPulse(
+        nowMs = nowClientMs,
+        preferUntilMs = preferFastHttpsRestUntilMs,
+        fastWatchdogMode = fastWatchdogMode,
+        powerSaveMode = health.powerSaveMode
+      )
+      var grpcTimedOut = false
+      var writeOk = false
 
-      // Pro 29: Мгновенный HTTPS REST v1 резерв, если gRPC завис (холодный старт, Power Save Mode, Xiaomi Doze)
-      if (!writeOk) {
+      // Pro 46: Если активен 5-минутный быстрый HTTPS-контур (после 2 подряд таймаутов gRPC)
+      // или Power Save + fastWatchdogMode — пишем пульс сразу через HTTPS REST (<250мс, 0 gRPC-потоков)!
+      if (preferFastRestNow) {
         val (restOk, restNote) = executeFirestoreRestCommit(
           appCtx = appCtx,
           docPath = path,
@@ -1210,10 +1229,70 @@ object FirestoreCloudBridge {
         if (restOk) {
           writeOk = true
           usedRestFallback = true
-          Log.i(TAG, "Firestore REST fallback succeeded for $pulseSource after $writeFailReason")
+          writeFailReason = "быстрый HTTPS-контур"
+        } else {
+          writeFailReason = "HTTPS-контур ($restNote)"
+        }
+      }
+
+      if (!writeOk) {
+        writeOk = if (db != null) {
+          try {
+            val res = withTimeoutOrNull(grpcWriteTimeoutMs) {
+              db.collection(COLLECTION_DEVICES)
+                .document(normCode)
+                .set(payload, SetOptions.merge())
+                .awaitResult()
+              true
+            }
+            if (res != true) {
+              grpcTimedOut = true
+              writeFailReason = "gRPC таймаут ${grpcWriteTimeoutMs}мс"
+            }
+            res == true
+          } catch (ce: CancellationException) {
+            throw ce
+          } catch (e: Exception) {
+            if (isPulseCancellationError(e)) {
+              throw CancellationException("Firestore pulse cancelled", e)
+            }
+            writeFailReason = "${e.javaClass.simpleName}: ${e.message?.take(80) ?: "error"}"
+            logStructuredFirestoreError(e, OperationType.WRITE, path)
+            false
+          }
+        } else {
+          writeFailReason = "db=null"
+          false
+        }
+      }
+
+      // Pro 29 / Pro 46: Мгновенный HTTPS REST v1 резерв, если gRPC завис (холодный старт, Power Save Mode, Xiaomi Doze)
+      if (!writeOk && !preferFastRestNow) {
+        val (restOk, restNote) = executeFirestoreRestCommit(
+          appCtx = appCtx,
+          docPath = path,
+          fields = payload,
+          serverTimestampField = "lastSeenServerAt",
+          timeoutMs = if (fastWatchdogMode) 3_500 else 4_500
+        )
+        if (restOk) {
+          writeOk = true
+          usedRestFallback = true
+          if (grpcTimedOut) {
+            consecutiveGrpcTimeouts += 1
+            if (consecutiveGrpcTimeouts >= GRPC_TIMEOUT_CIRCUIT_THRESHOLD) {
+              preferFastHttpsRestUntilMs = System.currentTimeMillis() + FAST_HTTPS_REST_CIRCUIT_WINDOW_MS
+              circuitBreakerActivatedThisPulse = true
+            }
+          }
+          Log.i(TAG, "Firestore REST fallback succeeded for $pulseSource after $writeFailReason (timeouts=$consecutiveGrpcTimeouts)")
         } else {
           writeFailReason = "$writeFailReason + $restNote"
         }
+      } else if (writeOk && !usedRestFallback) {
+        // gRPC ответил штатно — сбрасываем счётчик таймаутов и предохранитель
+        consecutiveGrpcTimeouts = 0
+        preferFastHttpsRestUntilMs = 0L
       }
 
       if (writeOk) {
@@ -1224,10 +1303,11 @@ object FirestoreCloudBridge {
         _cloudDiagnosticStatusFlow.value = if (usedRestFallback) "OK (HTTPS)" else "OK"
         DirectP2pSocketEngine.markChildPongPublishedNow(lastConfirmedCloudPulseMs)
 
-        if (usedRestFallback) {
+        if (usedRestFallback && !preferFastRestNow) {
+          val cbNote = if (circuitBreakerActivatedThisPulse) " • включён быстрый HTTPS-контур на 5 мин" else ""
           DeviceControlDebugger.logEvent(
             action = "FIREBASE_HTTPS_РЕЗЕРВ",
-            details = "Пульс ($pulseSource) доставлен через быстрый HTTPS REST после $writeFailReason (сеть=${health.networkType}, эконом=${health.powerSaveMode})",
+            details = "Пульс ($pulseSource) доставлен через быстрый HTTPS REST после $writeFailReason (сеть=${health.networkType}, эконом=${health.powerSaveMode})$cbNote",
             status = "SUCCESS",
             source = "CHILD"
           )

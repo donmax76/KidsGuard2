@@ -530,7 +530,12 @@ object XiaomiDiagnosticsHelper {
       issues.add("Пауза/сбой: ${snap.lastExitReasonText}")
     }
     if (!snap.batteryOptIgnored) {
-      issues.add("Батарея ограничена (включите «Нет ограничений»)")
+      if (snap.batteryPct in 1..20 || snap.powerSaveMode) {
+        val pctLabel = if (snap.batteryPct in 1..100) "${snap.batteryPct}%" else "<20%"
+        issues.add("Батарея ограничена (авто-экономия Xiaomi при $pctLabel — зарядите или отключите авто-экономию)")
+      } else {
+        issues.add("Батарея ограничена (включите «Нет ограничений»)")
+      }
     }
     if (!snap.a11yEnabled) {
       issues.add("Спец. возможности ВЫКЛ")

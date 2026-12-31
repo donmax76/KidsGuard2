@@ -101,13 +101,21 @@ class KidsGuardBackgroundService : Service() {
     override fun onReceive(context: Context?, intent: Intent?) {
       when (intent?.action) {
         Intent.ACTION_POWER_CONNECTED -> com.example.util.AppEnergyMeter.reset(applicationContext)
-        Intent.ACTION_POWER_DISCONNECTED -> com.example.util.AppEnergyMeter.startWindow(applicationContext)
+        Intent.ACTION_POWER_DISCONNECTED -> {
+          com.example.util.AppEnergyMeter.startWindow(applicationContext)
+          // Pro 46: Как только телефон сняли с зарядки — сразу взводим системный триггер пробуждения по следующему подключению кабеля
+          KidsGuardBootJobService.scheduleChargingWake(applicationContext)
+        }
         Intent.ACTION_BATTERY_LOW,
         Intent.ACTION_BATTERY_OKAY,
         PowerManager.ACTION_POWER_SAVE_MODE_CHANGED -> {
           // При просадке заряда или включении/выключении энергосбережения сразу страхуем Doze-сторож и JobScheduler
           com.example.receiver.KidsGuardWatchdogReceiver.scheduleWatchdog(applicationContext)
           KidsGuardBootJobService.scheduleAll(applicationContext)
+          if (intent.action == Intent.ACTION_BATTERY_LOW) {
+            KidsGuardBootJobService.scheduleBatteryRecoveryWake(applicationContext)
+            KidsGuardBootJobService.scheduleChargingWake(applicationContext)
+          }
         }
       }
       wakeSocketAndSendHeartbeatNow(intent?.action ?: "POWER_STATE_CHANGED")
@@ -1577,6 +1585,10 @@ class KidsGuardBackgroundService : Service() {
                 dao.updateChildBattery(activeChildId, batteryLevel)
                 dao.updateChildAppVersion(activeChildId, apkVer)
                 cloudSync.upsertBatteryLevel(activeChildId, batteryLevel)
+                if (batteryLevel in 1..KidsGuardBootJobService.BATTERY_RECOVERY_ARM_THRESHOLD_PCT) {
+                  KidsGuardBootJobService.scheduleBatteryRecoveryWake(applicationContext)
+                  KidsGuardBootJobService.scheduleChargingWake(applicationContext)
+                }
                 try {
                   val bgProfile = com.example.util.AppEnergyMeter.collectEnergyProfile(
                     context = applicationContext,
@@ -2850,6 +2862,7 @@ class KidsGuardBackgroundService : Service() {
         KidsGuardBootJobService.scheduleImmediateNetworkWake(applicationContext, 5_000L)
         KidsGuardBootJobService.scheduleExpeditedNetworkWake(applicationContext)
         KidsGuardBootJobService.schedulePeriodic(applicationContext)
+        KidsGuardBootJobService.schedulePowerRecoveryJobsIfNeeded(applicationContext)
       }
     } catch (_: Exception) {
     }

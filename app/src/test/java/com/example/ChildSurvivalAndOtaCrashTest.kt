@@ -333,4 +333,73 @@ class ChildSurvivalAndOtaCrashTest {
       )
     )
   }
+
+  @Test
+  fun pro46_chargingAndBatteryRecoveryJobWakeAndFastHttpsRestCircuitBreaker() {
+    // 1. Persisted JobScheduler charging & battery-recovery arming thresholds (Android 8–16 / HyperOS <20%)
+    assertTrue(com.example.service.KidsGuardBootJobService.shouldArmChargingWakeJob(isChargingNow = false))
+    assertFalse(com.example.service.KidsGuardBootJobService.shouldArmChargingWakeJob(isChargingNow = true))
+
+    assertTrue(com.example.service.KidsGuardBootJobService.shouldArmBatteryRecoveryJob(batteryPct = 17, powerSaveMode = false))
+    assertTrue(com.example.service.KidsGuardBootJobService.shouldArmBatteryRecoveryJob(batteryPct = 22, powerSaveMode = false))
+    assertFalse(com.example.service.KidsGuardBootJobService.shouldArmBatteryRecoveryJob(batteryPct = 25, powerSaveMode = false))
+    assertTrue(com.example.service.KidsGuardBootJobService.shouldArmBatteryRecoveryJob(batteryPct = 55, powerSaveMode = true))
+
+    // Verify scheduling persisted charging & battery-recovery jobs works cleanly on Robolectric Android 16 (SDK 36)
+    val context = RuntimeEnvironment.getApplication()
+    com.example.service.KidsGuardBootJobService.scheduleChargingWake(context)
+    com.example.service.KidsGuardBootJobService.scheduleBatteryRecoveryWake(context)
+    val js = context.getSystemService(android.content.Context.JOB_SCHEDULER_SERVICE) as android.app.job.JobScheduler
+    val chargingJob = js.getPendingJob(com.example.service.KidsGuardBootJobService.JOB_ID_CHARGING_WAKE)
+    val recoveryJob = js.getPendingJob(com.example.service.KidsGuardBootJobService.JOB_ID_BATTERY_RECOVERY_WAKE)
+    assertTrue("Charging wake job must be scheduled & require charging", chargingJob != null && chargingJob.isRequireCharging)
+    assertTrue("Battery recovery job must be scheduled & require battery-not-low", recoveryJob != null && recoveryJob.isRequireBatteryNotLow)
+
+    // 2. Fast-HTTPS REST circuit breaker skips 4.5s gRPC timeouts for 5 min after repeated stalls
+    val now = 1_767_200_000_000L
+    assertFalse(
+      FirestoreCloudBridge.shouldPreferFastHttpsRestForPulse(
+        nowMs = now,
+        preferUntilMs = 0L,
+        fastWatchdogMode = false,
+        powerSaveMode = false
+      )
+    )
+    assertTrue(
+      FirestoreCloudBridge.shouldPreferFastHttpsRestForPulse(
+        nowMs = now,
+        preferUntilMs = now + 60_000L,
+        fastWatchdogMode = false,
+        powerSaveMode = false
+      )
+    )
+    assertFalse(
+      FirestoreCloudBridge.shouldPreferFastHttpsRestForPulse(
+        nowMs = now,
+        preferUntilMs = now - 1_000L,
+        fastWatchdogMode = false,
+        powerSaveMode = false
+      )
+    )
+    assertTrue(
+      FirestoreCloudBridge.shouldPreferFastHttpsRestForPulse(
+        nowMs = now,
+        preferUntilMs = 0L,
+        fastWatchdogMode = true,
+        powerSaveMode = true
+      )
+    )
+
+    // 3. Xiaomi <20% auto-power-saver diagnostic message clearly explains temporary battery restriction
+    val lowBattSnap = com.example.util.XiaomiDiagnosticsHelper.DeviceHealthSnapshot(
+      isXiaomi = true,
+      batteryOptIgnored = false,
+      powerSaveMode = false,
+      a11yEnabled = true,
+      networkType = "WIFI",
+      batteryPct = 17
+    )
+    val errSummary = com.example.util.XiaomiDiagnosticsHelper.buildXiaomiProtectionErrorSummary(lowBattSnap, 2L)
+    assertTrue(errSummary != null && errSummary.second.contains("авто-экономия Xiaomi при 17%"))
+  }
 }

@@ -200,6 +200,7 @@ class KidsGuardWatchdogReceiver : BroadcastReceiver() {
               wifiOnly = !boot.allowMobileData
             )
           }
+          com.example.service.KidsGuardBootJobService.schedulePowerRecoveryJobsIfNeeded(appContext)
 
           val lanUp = DirectP2pSocketEngine.isChildLanServerActive()
           val resSummary = com.example.util.XiaomiDiagnosticsHelper.collectRuntimeResourceSummary()

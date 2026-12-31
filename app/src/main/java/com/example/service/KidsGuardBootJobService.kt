@@ -70,12 +70,15 @@ class KidsGuardBootJobService : JobService() {
 
         com.example.util.XiaomiDiagnosticsHelper.logLatestExitReasonToDebuggerOnce(appContext)
 
-        // 1. Всегда перепланируем Doze-сторож и периодический Job
+        // 1. Всегда перепланируем Doze-сторож, периодический Job и страховки восстановления по питанию/заряду
         KidsGuardWatchdogReceiver.scheduleWatchdog(appContext)
         schedulePeriodic(appContext)
+        schedulePowerRecoveryJobsIfNeeded(appContext)
 
         // 2. Поднимаем облачный мост Firebase Firestore + резервный P2P/MQTT движок напрямую в процессе
-        val isNetReturnWake = jobId == JOB_ID_NET_RETURN
+        val isNetReturnWake = jobId == JOB_ID_NET_RETURN ||
+          jobId == JOB_ID_CHARGING_WAKE ||
+          jobId == JOB_ID_BATTERY_RECOVERY_WAKE
         DirectP2pSocketEngine.appContext = appContext
         DirectP2pSocketEngine.setAllowMobileData(boot.allowMobileData, "JOB_SCHEDULER")
         if (boot.pairingCode.length >= 6) {
@@ -116,7 +119,7 @@ class KidsGuardBootJobService : JobService() {
         // 5. Пытаемся восстановить Accessibility
         DeviceSecurityPermissionHelper.restoreAccessibilityServiceAfterOta(appContext)
 
-        // Pro 28 (Bug #1): Дедупликация облачного пульса между 4 параллельными задачами JobScheduler.
+        // Pro 28 (Bug #1): Дедупликация облачного пульса между параллельными задачами JobScheduler.
         // Если другая задача уже выполняет пульс или свежий пульс прошёл < 15с назад — не убиваем её и не дублируем!
         val nowPulseMs = System.currentTimeMillis()
         val recentlyConfirmed = shouldSkipDuplicateJobCloudPulse(
@@ -134,11 +137,13 @@ class KidsGuardBootJobService : JobService() {
         }
         acquiredPulseSlot = true
 
-        // 6. Pro 15 / Pro 28: ОСНОВНОЙ канал — подтверждённый облачный пульс Firebase Firestore + разбор очереди команд
+        // 6. Pro 15 / Pro 28 / Pro 46: ОСНОВНОЙ канал — подтверждённый облачный пульс Firebase Firestore + разбор очереди команд
         val pulseSrc = when (jobId) {
           JOB_ID_NET_RETURN -> "JOB_NET_RETURN"
           JOB_ID_EXPEDITED_WAKE -> "JOB_EXPEDITED"
           JOB_ID_NETWORK_WAKE -> "JOB_NET_WAKE"
+          JOB_ID_CHARGING_WAKE -> "JOB_CHARGING_WAKE"
+          JOB_ID_BATTERY_RECOVERY_WAKE -> "JOB_BATTERY_OK_WAKE"
           else -> "JOB_PERIODIC"
         }
         var cloudOk = com.example.data.cloud.FirestoreCloudBridge.publishConfirmedChildPulse(
@@ -272,8 +277,11 @@ class KidsGuardBootJobService : JobService() {
     private const val JOB_ID_NETWORK_WAKE = 44084
     private const val JOB_ID_NET_RETURN = 44085
     private const val JOB_ID_EXPEDITED_WAKE = 44086
+    internal const val JOB_ID_CHARGING_WAKE = 44087
+    internal const val JOB_ID_BATTERY_RECOVERY_WAKE = 44088
     private const val PERIODIC_INTERVAL_MS = 15L * 60L * 1000L // minimum Android JobScheduler periodic interval
     internal const val JOB_CLOUD_PULSE_DEDUP_WINDOW_MS = 15_000L
+    internal const val BATTERY_RECOVERY_ARM_THRESHOLD_PCT = 22
 
     private val cloudPulseInFlight = AtomicBoolean(false)
     @Volatile
@@ -296,10 +304,116 @@ class KidsGuardBootJobService : JobService() {
       return false
     }
 
+    /**
+     * Pro 46: На Android 8–16 / HyperOS 3 манифестный ресивер `ACTION_POWER_CONNECTED` заблокирован системой
+     * для выгруженных процессов. Персистентный JobScheduler с `setRequiresCharging(true)` — официальный
+     * механизм ядра, который гарантированно будит убитый процесс в момент подключения зарядки!
+     */
+    internal fun shouldArmChargingWakeJob(isChargingNow: Boolean): Boolean = !isChargingNow
+
+    /**
+     * Pro 46: Когда заряд ребёнка падает <= 22% или включается Power Save Mode (Xiaomi HyperOS <20%),
+     * взводим персистентный JobScheduler с `setRequiresBatteryNotLow(true)`: как только заряд восстановится
+     * выше порога низкого заряда, ядро Android немедленно разбудит KidsGuard без ручного входа в приложение!
+     */
+    internal fun shouldArmBatteryRecoveryJob(batteryPct: Int, powerSaveMode: Boolean): Boolean {
+      if (powerSaveMode) return true
+      return batteryPct in 1..BATTERY_RECOVERY_ARM_THRESHOLD_PCT
+    }
+
     fun scheduleAll(context: Context) {
       schedulePeriodic(context)
       scheduleImmediateNetworkWake(context)
       scheduleExpeditedNetworkWake(context)
+      schedulePowerRecoveryJobsIfNeeded(context)
+    }
+
+    /**
+     * Pro 46: Взводит персистентные системные триггеры пробуждения по подключению зарядки и выходу
+     * из низкого заряда (<20% HyperOS PowerKeeper), если устройство сейчас не на зарядке или заряд низкий.
+     */
+    fun schedulePowerRecoveryJobsIfNeeded(context: Context) {
+      try {
+        val appContext = context.applicationContext
+        val battIntent = try {
+          appContext.registerReceiver(null, android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED))
+        } catch (_: Exception) {
+          null
+        }
+        val level = battIntent?.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = battIntent?.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, 100)?.takeIf { it > 0 } ?: 100
+        val batteryPct = if (level >= 0) ((level * 100) / scale).coerceIn(0, 100) else -1
+        val status = battIntent?.getIntExtra(android.os.BatteryManager.EXTRA_STATUS, -1) ?: -1
+        val isCharging = status == android.os.BatteryManager.BATTERY_STATUS_CHARGING ||
+          status == android.os.BatteryManager.BATTERY_STATUS_FULL
+        val pm = appContext.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+        val powerSave = try { pm?.isPowerSaveMode == true } catch (_: Exception) { false }
+
+        if (shouldArmChargingWakeJob(isCharging)) {
+          scheduleChargingWake(appContext)
+        }
+        if (shouldArmBatteryRecoveryJob(batteryPct, powerSave)) {
+          scheduleBatteryRecoveryWake(appContext)
+        }
+      } catch (e: Exception) {
+        Log.w(TAG, "schedulePowerRecoveryJobsIfNeeded notice: ${e.message}")
+      }
+    }
+
+    /**
+     * Pro 46: Персистентная задача ожидания подключения зарядного устройства (без короткого дедлайна).
+     * Если Xiaomi HyperOS 3 убил KidsGuard при низком заряде (<20%), в момент подключения кабеля
+     * ядро Android гарантированно запустит KidsGuard и восстановит связь.
+     */
+    fun scheduleChargingWake(context: Context) {
+      try {
+        val appContext = context.applicationContext
+        val js = appContext.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler ?: return
+        val existing = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+          js.getPendingJob(JOB_ID_CHARGING_WAKE)
+        } else {
+          js.allPendingJobs.firstOrNull { it.id == JOB_ID_CHARGING_WAKE }
+        }
+        if (existing != null) return
+
+        val comp = ComponentName(appContext, KidsGuardBootJobService::class.java)
+        val info = JobInfo.Builder(JOB_ID_CHARGING_WAKE, comp)
+          .setRequiresCharging(true)
+          .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+          .setMinimumLatency(3_000L)
+          .setPersisted(true)
+          .build()
+        js.schedule(info)
+        Log.d(TAG, "Scheduled persisted charging-wake JobScheduler (#$JOB_ID_CHARGING_WAKE)")
+      } catch (e: Exception) {
+        Log.w(TAG, "scheduleChargingWake failed: ${e.message}")
+      }
+    }
+
+    /**
+     * Pro 46: Персистентная задача ожидания выхода батареи из низкого уровня (setRequiresBatteryNotLow).
+     * Работает на Android 8–16 вместо заблокированного манифестного `ACTION_BATTERY_OKAY`.
+     */
+    fun scheduleBatteryRecoveryWake(context: Context) {
+      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+      try {
+        val appContext = context.applicationContext
+        val js = appContext.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler ?: return
+        val existing = js.getPendingJob(JOB_ID_BATTERY_RECOVERY_WAKE)
+        if (existing != null) return
+
+        val comp = ComponentName(appContext, KidsGuardBootJobService::class.java)
+        val info = JobInfo.Builder(JOB_ID_BATTERY_RECOVERY_WAKE, comp)
+          .setRequiresBatteryNotLow(true)
+          .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+          .setMinimumLatency(3_000L)
+          .setPersisted(true)
+          .build()
+        js.schedule(info)
+        Log.d(TAG, "Scheduled persisted battery-recovery JobScheduler (#$JOB_ID_BATTERY_RECOVERY_WAKE)")
+      } catch (e: Exception) {
+        Log.w(TAG, "scheduleBatteryRecoveryWake failed: ${e.message}")
+      }
     }
 
     /**
