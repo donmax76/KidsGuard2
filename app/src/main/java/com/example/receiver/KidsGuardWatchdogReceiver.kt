@@ -281,9 +281,23 @@ class KidsGuardWatchdogReceiver : BroadcastReceiver() {
       return bgServiceRunning && socketsAlive && wanHealthy && pongFresh && !lockNeedsRepair
     }
 
-    fun scheduleWatchdog(context: Context, delayMs: Long = INTERVAL_MS) {
+    internal fun resolveDefaultWatchdogDelayMs(screenInteractive: Boolean): Long {
+      return if (screenInteractive) INTERVAL_SCREEN_ON_MS else INTERVAL_SCREEN_OFF_MS
+    }
+
+    fun scheduleWatchdog(context: Context, delayMs: Long = -1L) {
       try {
         val appContext = context.applicationContext
+        val effectiveDelayMs = if (delayMs > 0L) {
+          delayMs
+        } else {
+          val screenOn = try {
+            com.example.util.DeviceUsageTracker.isInteractive(appContext)
+          } catch (_: Exception) {
+            false
+          }
+          resolveDefaultWatchdogDelayMs(screenOn)
+        }
         val am = appContext.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
         val intent = Intent(appContext, KidsGuardWatchdogReceiver::class.java).apply {
           action = ACTION_WATCHDOG_PULSE
@@ -294,7 +308,7 @@ class KidsGuardWatchdogReceiver : BroadcastReceiver() {
           PendingIntent.FLAG_UPDATE_CURRENT
         }
         val pi = PendingIntent.getBroadcast(appContext, REQUEST_CODE, intent, flags)
-        val triggerAt = SystemClock.elapsedRealtime() + delayMs.coerceAtLeast(15_000L)
+        val triggerAt = SystemClock.elapsedRealtime() + effectiveDelayMs.coerceAtLeast(15_000L)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
           if (am.canScheduleExactAlarms()) {
             am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
@@ -313,7 +327,8 @@ class KidsGuardWatchdogReceiver : BroadcastReceiver() {
           val intent = Intent(appContext, KidsGuardWatchdogReceiver::class.java).apply { action = ACTION_WATCHDOG_PULSE }
           val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE else PendingIntent.FLAG_UPDATE_CURRENT
           val pi = PendingIntent.getBroadcast(appContext, REQUEST_CODE, intent, flags)
-          val triggerAt = SystemClock.elapsedRealtime() + delayMs.coerceAtLeast(15_000L)
+          val fallbackDelay = if (delayMs > 0L) delayMs else INTERVAL_MS
+          val triggerAt = SystemClock.elapsedRealtime() + fallbackDelay.coerceAtLeast(15_000L)
           if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
           } else {

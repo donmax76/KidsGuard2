@@ -364,6 +364,7 @@ class KidsGuardBackgroundService : Service() {
     ensureProtectionLoopsRunning()
     com.example.receiver.KidsGuardWatchdogReceiver.scheduleWatchdog(applicationContext)
     KidsGuardBootJobService.schedulePeriodic(applicationContext)
+    KidsGuardBootJobService.schedulePowerRecoveryJobsIfNeeded(applicationContext)
   }
 
   @Volatile
@@ -2785,6 +2786,8 @@ class KidsGuardBackgroundService : Service() {
       .setContentText(content)
       .setSmallIcon(R.mipmap.ic_launcher)
       .setPriority(NotificationCompat.PRIORITY_LOW)
+      .setCategory(NotificationCompat.CATEGORY_SERVICE)
+      .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
       .setOngoing(true)
       .setContentIntent(pendingIntent)
       .build()

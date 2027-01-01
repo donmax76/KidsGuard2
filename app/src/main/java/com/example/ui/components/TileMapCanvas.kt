@@ -84,11 +84,19 @@ import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
 
+@Volatile
+private var isHdMapTileRepoInitialized: Boolean = false
+
+internal fun isHdMapTileCacheInitializedForTest(): Boolean = isHdMapTileRepoInitialized
+
 /**
- * Pro 22: Вызывается из KidsGuardApplication.onTrimMemory / onLowMemory для освобождения
- * 48 МБ кэша тайлов карт при нехватке ОЗУ на Xiaomi/MIUI.
+ * Pro 22 / Pro 47: Вызывается из KidsGuardApplication.onTrimMemory / onLowMemory для освобождения
+ * кэша тайлов карт при нехватке ОЗУ на Xiaomi/MIUI.
+ * КРИТИЧНО (Pro 47): Не инициализируем HdMapTileRepository и его пул потоков на телефоне ребёнка,
+ * если карта вообще никогда не открывалась!
  */
 fun trimHdMapTileMemoryCache(aggressive: Boolean) {
+  if (!isHdMapTileRepoInitialized) return
   HdMapTileRepository.trimMemory(aggressive)
 }
 
@@ -97,11 +105,28 @@ fun trimHdMapTileMemoryCache(aggressive: Boolean) {
  * with OpenStreetMap fallback. Requires ZERO paid API keys and never expires during a session.
  */
 private object HdMapTileRepository {
+  init {
+    isHdMapTileRepoInitialized = true
+  }
+
   private val memoryCache = object : LruCache<String, Bitmap>(48 * 1024) {
     override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024
   }
   private val inFlight = Collections.synchronizedSet(HashSet<String>())
-  private val executor = Executors.newFixedThreadPool(6)
+  private val executor: java.util.concurrent.ThreadPoolExecutor by lazy {
+    java.util.concurrent.ThreadPoolExecutor(
+      4,
+      4,
+      20L,
+      java.util.concurrent.TimeUnit.SECONDS,
+      java.util.concurrent.LinkedBlockingQueue(),
+      java.util.concurrent.ThreadFactory { r ->
+        Thread(r, "kg-map-tile").apply { isDaemon = true }
+      }
+    ).apply {
+      allowCoreThreadTimeOut(true)
+    }
+  }
 
   fun getFromMemory(layer: String, z: Int, x: Int, y: Int): Bitmap? {
     return memoryCache.get("$layer/$z/$x/$y")

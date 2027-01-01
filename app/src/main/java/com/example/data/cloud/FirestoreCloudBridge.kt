@@ -438,6 +438,12 @@ object FirestoreCloudBridge {
     }
   }
 
+  internal fun computeFirestoreCacheSizeBytes(isChild: Boolean): Long {
+    // Pro 47: Уменьшаем кэш Firestore с дефолтных 100 МБ до 10 МБ на телефоне ребёнка
+    // (снижает native SQLite mmap / RSS, чтобы lmkd не выгружал KidsGuard во время тяжёлых игр!).
+    return if (isChild) 10L * 1024L * 1024L else 40L * 1024L * 1024L
+  }
+
   private fun getDb(context: Context): FirebaseFirestore? {
     val appCtx = context.applicationContext
     // Pro 24: В режиме Direct Boot (до ввода ПИН-кода после перезагрузки) CE-хранилище заблокировано —
@@ -478,6 +484,19 @@ object FirestoreCloudBridge {
         } else {
           FirebaseFirestore.getInstance(app)
         }
+        try {
+          val bootCfg = BootPrefs.load(appCtx)
+          val isChild = bootCfg.permanentHardwareRole == "CHILD" || bootCfg.role == "CHILD" || DirectP2pSocketEngine.currentRole == "CHILD"
+          val cacheSizeBytes = computeFirestoreCacheSizeBytes(isChild)
+          val compactSettings = com.google.firebase.firestore.FirebaseFirestoreSettings.Builder()
+            .setLocalCacheSettings(
+              com.google.firebase.firestore.PersistentCacheSettings.newBuilder()
+                .setSizeBytes(cacheSizeBytes)
+                .build()
+            )
+            .build()
+          db.firestoreSettings = compactSettings
+        } catch (_: Exception) {}
         firestoreInstance = db
         _cloudDiagnosticStatusFlow.value = "подключение ($initSource)..."
         verifyOrRetryConnection(appCtx, force = true)

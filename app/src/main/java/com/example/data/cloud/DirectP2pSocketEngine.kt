@@ -166,10 +166,13 @@ object DirectP2pSocketEngine {
   private val engineExceptionHandler = kotlinx.coroutines.CoroutineExceptionHandler { _, throwable ->
     Log.e(TAG, "Recovered DirectP2pSocketEngine coroutine error: ${throwable.message}", throwable)
   }
-  // Pro 28 (Bug #3): Ограничиваем параллелизм рабочих задач (вместо голого Dispatchers.IO на 64 потока),
-  // чтобы на Xiaomi ребёнка количество JVM-потоков оставалось в безопасных 25–40 и не вызывало onLowMemory!
+  // Pro 28 / Pro 47: Разделяем короткие сетевые задачи (ioDispatcher=4) и долгие блокирующие сокеты
+  // (blockingSocketDispatcher=5: ServerSocket.accept, LAN readLine, TCP MQTT read), чтобы сокеты
+  // никогда не вызывали голодание корутин и не раздували пул потоков на Redmi!
   @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-  private val ioDispatcher = Dispatchers.IO.limitedParallelism(8)
+  private val ioDispatcher = Dispatchers.IO.limitedParallelism(4)
+  @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+  private val blockingSocketDispatcher = Dispatchers.IO.limitedParallelism(5)
   private val scope = CoroutineScope(
     ioDispatcher + SupervisorJob() + engineExceptionHandler
   )
@@ -237,20 +240,24 @@ object DirectP2pSocketEngine {
     return if (role == "CHILD") 12 to 4 else 32 to 8
   }
 
+  internal fun computeOkHttpMaxThreadsForRole(role: String): Int {
+    return if (role == "CHILD") 5 else 14
+  }
+
   internal fun shouldRebindUdpBeaconSocket(boundIp: String?, currentWifiIp: String?): Boolean {
     val cleanCurrent = currentWifiIp?.trim().orEmpty()
     if (cleanCurrent.isBlank() || cleanCurrent == "0.0.0.0" || cleanCurrent == "127.0.0.1") return false
     return boundIp?.trim() != cleanCurrent
   }
 
-  // Pro 28 / Pro 29: Единый общий ограниченный Dispatcher + ConnectionPool для всех OkHttp-клиентов,
-  // чтобы OkHttp не плодил 20–40 потоков и не вызывал onLowMemory на Xiaomi!
+  // Pro 28 / Pro 29 / Pro 47: Компактный ограниченный Dispatcher + ConnectionPool для всех OkHttp-клиентов,
+  // чтобы на телефоне ребёнка OkHttp держал не более 5 потоков и освобождал их за 15с простоя!
   private val sharedOkHttpExecutor: java.util.concurrent.ThreadPoolExecutor by lazy {
-    val maxThreads = if (currentRole == "CHILD") 10 else 18
+    val maxThreads = computeOkHttpMaxThreadsForRole(currentRole)
     java.util.concurrent.ThreadPoolExecutor(
       0,
       maxThreads,
-      30L,
+      15L,
       java.util.concurrent.TimeUnit.SECONDS,
       java.util.concurrent.SynchronousQueue(),
       java.util.concurrent.ThreadFactory { r ->
@@ -268,7 +275,7 @@ object DirectP2pSocketEngine {
     }
   }
   private val sharedOkHttpConnectionPool: okhttp3.ConnectionPool by lazy {
-    okhttp3.ConnectionPool(4, 2, java.util.concurrent.TimeUnit.MINUTES)
+    okhttp3.ConnectionPool(3, 60, java.util.concurrent.TimeUnit.SECONDS)
   }
 
   internal fun newSharedOkHttpBuilder(): OkHttpClient.Builder {
@@ -372,8 +379,9 @@ object DirectP2pSocketEngine {
   }
 
   fun trimIdleNetworkPools() {
-    try { publicWssDefaultClient.connectionPool.evictAll() } catch (_: Exception) {}
-    try { vpsHttpClient.connectionPool.evictAll() } catch (_: Exception) {}
+    // Pro 47: Очищаем ТОЛЬКО общий пул соединений и кэшированный network-bound клиент —
+    // НИКОГДА не обращаемся к lazy vpsHttpClient/publicWssDefaultClient при onLowMemory!
+    try { sharedOkHttpConnectionPool.evictAll() } catch (_: Exception) {}
     synchronized(networkBoundClientLock) {
       try { cachedNetworkBoundClient?.connectionPool?.evictAll() } catch (_: Exception) {}
     }
@@ -2676,7 +2684,7 @@ object DirectP2pSocketEngine {
       return
     }
     if (!childTcpServerRunning.compareAndSet(false, true)) return
-    scope.launch {
+    scope.launch(blockingSocketDispatcher) {
       try {
         val server = ServerSocket()
         server.reuseAddress = true
@@ -2714,7 +2722,7 @@ object DirectP2pSocketEngine {
             } catch (_: Exception) {}
           }
 
-          scope.launch {
+          scope.launch(blockingSocketDispatcher) {
             try {
               val reader = BufferedReader(InputStreamReader(client.getInputStream(), Charsets.UTF_8))
               while (client.isConnected && !client.isClosed) {
@@ -3468,7 +3476,7 @@ object DirectP2pSocketEngine {
     // На телефоне ребёнка при включённом экране держим 1 TCP + 1 WSS:443,
     // при выключенном экране — ТОЛЬКО 1 лёгкий канал! Резервные брокеры подключаются мгновенно при обрыве.
     TCP_RELAY_HOSTS.forEachIndexed { idx, relay ->
-      scope.launch {
+      scope.launch(blockingSocketDispatcher) {
         runBinaryTcpSocketLoop(relay.first, relay.second, brokerIndex = idx)
       }
     }

@@ -57,8 +57,34 @@ object ScreenShotManager {
   private var virtualDisplay: VirtualDisplay? = null
   private var imageReader: ImageReader? = null
   private val mainHandler = Handler(Looper.getMainLooper())
-  private val screenshotExecutor = Executors.newFixedThreadPool(2)
-  private val takeScreenshotCallbackExecutor = Executors.newSingleThreadExecutor()
+  private val screenshotExecutor: java.util.concurrent.ThreadPoolExecutor by lazy {
+    java.util.concurrent.ThreadPoolExecutor(
+      2,
+      2,
+      20L,
+      java.util.concurrent.TimeUnit.SECONDS,
+      java.util.concurrent.LinkedBlockingQueue(),
+      java.util.concurrent.ThreadFactory { r ->
+        Thread(r, "kg-shot-pool").apply { isDaemon = true }
+      }
+    ).apply {
+      allowCoreThreadTimeOut(true)
+    }
+  }
+  private val takeScreenshotCallbackExecutor: java.util.concurrent.ThreadPoolExecutor by lazy {
+    java.util.concurrent.ThreadPoolExecutor(
+      1,
+      1,
+      20L,
+      java.util.concurrent.TimeUnit.SECONDS,
+      java.util.concurrent.LinkedBlockingQueue(),
+      java.util.concurrent.ThreadFactory { r ->
+        Thread(r, "kg-shot-cb").apply { isDaemon = true }
+      }
+    ).apply {
+      allowCoreThreadTimeOut(true)
+    }
+  }
 
   @Volatile
   private var latestProjectionBitmap: Bitmap? = null

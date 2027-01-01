@@ -88,7 +88,9 @@ class BootCompletedReceiver : BroadcastReceiver() {
           }
         }
         PackageInstaller.STATUS_SUCCESS -> {
-          ApkUpdateInstaller.clearOtaInstallWindow()
+          // Pro 47: Оставляем 20с защитное окно после успешной установки, чтобы экран завершения
+          // «Готово / Открыть» у com.miui.global.packageinstaller не получил ложный блок Защиты настроек!
+          ApkUpdateInstaller.markOtaInstallWindowActive(20_000L)
           com.example.util.ChildUpdatePromptOverlay.clearPendingReadyUpdate(appContext)
           Log.i(TAG, "OTA PackageInstaller STATUS_SUCCESS! Restoring child services & reporting new version.")
           val pendingResult = goAsync()
@@ -144,7 +146,12 @@ class BootCompletedReceiver : BroadcastReceiver() {
       isSelfPackageReplaced
 
     if (isRecoveryEvent) {
-      ApkUpdateInstaller.clearOtaInstallWindow()
+      if (isSelfPackageReplaced) {
+        // Pro 47: 20с окно для закрытия экрана «Приложение установлено» после MY_PACKAGE_REPLACED
+        ApkUpdateInstaller.markOtaInstallWindowActive(20_000L)
+      } else {
+        ApkUpdateInstaller.clearOtaInstallWindow()
+      }
       Log.i(TAG, "Recovery event ($action). Restoring Accessibility Service & 24/7 KidsGuard protection with v${BuildConfig.VERSION_NAME}.")
 
       // Всегда ставим персистентный системный JobScheduler (переживает 0% разряд и ждёт Wi-Fi/4G!)

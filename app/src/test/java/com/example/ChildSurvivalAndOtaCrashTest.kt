@@ -402,4 +402,50 @@ class ChildSurvivalAndOtaCrashTest {
     val errSummary = com.example.util.XiaomiDiagnosticsHelper.buildXiaomiProtectionErrorSummary(lowBattSnap, 2L)
     assertTrue(errSummary != null && errSummary.second.contains("авто-экономия Xiaomi при 17%"))
   }
+
+  @Test
+  fun pro47_antiLmkLeanMemoryAndThreadGuardsAndSmartWakeScheduling() {
+    // 1. Calling trimHdMapTileMemoryCache on Child (during onLowMemory) must NOT initialize HdMapTileRepository / 6-thread pool
+    com.example.ui.components.trimHdMapTileMemoryCache(aggressive = true)
+    assertFalse(
+      "trimHdMapTileMemoryCache must remain lazy and never allocate map cache/threads on Child",
+      com.example.ui.components.isHdMapTileCacheInitializedForTest()
+    )
+
+    // 2. Child OkHttp thread pool cap is lean (5 threads vs 14 on Parent) and Firestore cache is compact (10 MB vs 40 MB)
+    assertEquals(5, com.example.data.cloud.DirectP2pSocketEngine.computeOkHttpMaxThreadsForRole("CHILD"))
+    assertEquals(14, com.example.data.cloud.DirectP2pSocketEngine.computeOkHttpMaxThreadsForRole("PARENT"))
+    assertEquals(10L * 1024L * 1024L, FirestoreCloudBridge.computeFirestoreCacheSizeBytes(isChild = true))
+    assertEquals(40L * 1024L * 1024L, FirestoreCloudBridge.computeFirestoreCacheSizeBytes(isChild = false))
+
+    // 3. Android 16 Expedited Job quota is preserved when FGS is alive AND cloud pulse is fresh
+    assertFalse(
+      com.example.service.KidsGuardBootJobService.shouldScheduleExpeditedWakeNow(
+        fgsScopeActive = true,
+        cloudPulseFresh = true
+      )
+    )
+    assertTrue(
+      com.example.service.KidsGuardBootJobService.shouldScheduleExpeditedWakeNow(
+        fgsScopeActive = false,
+        cloudPulseFresh = true
+      )
+    )
+    assertTrue(
+      com.example.service.KidsGuardBootJobService.shouldScheduleExpeditedWakeNow(
+        fgsScopeActive = true,
+        cloudPulseFresh = false
+      )
+    )
+
+    // 4. Watchdog default delay automatically adapts to screen state (3m on / 9m off)
+    assertEquals(
+      KidsGuardWatchdogReceiver.INTERVAL_SCREEN_ON_MS,
+      KidsGuardWatchdogReceiver.resolveDefaultWatchdogDelayMs(screenInteractive = true)
+    )
+    assertEquals(
+      KidsGuardWatchdogReceiver.INTERVAL_SCREEN_OFF_MS,
+      KidsGuardWatchdogReceiver.resolveDefaultWatchdogDelayMs(screenInteractive = false)
+    )
+  }
 }

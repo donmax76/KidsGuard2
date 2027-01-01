@@ -321,10 +321,25 @@ class KidsGuardBootJobService : JobService() {
       return batteryPct in 1..BATTERY_RECOVERY_ARM_THRESHOLD_PCT
     }
 
+    /**
+     * Pro 47: Не расходуем системную квоту Expedited Job Android 16 впустую и не плодим
+     * параллельные потоки на старте, если Foreground-служба уже жива и облачный пульс свежий!
+     */
+    internal fun shouldScheduleExpeditedWakeNow(
+      fgsScopeActive: Boolean,
+      cloudPulseFresh: Boolean
+    ): Boolean = !fgsScopeActive || !cloudPulseFresh
+
     fun scheduleAll(context: Context) {
       schedulePeriodic(context)
       scheduleImmediateNetworkWake(context)
-      scheduleExpeditedNetworkWake(context)
+      if (shouldScheduleExpeditedWakeNow(
+          fgsScopeActive = KidsGuardBackgroundService.isScopeActive(),
+          cloudPulseFresh = com.example.data.cloud.FirestoreCloudBridge.isLastCloudPulseFresh(180_000L)
+        )
+      ) {
+        scheduleExpeditedNetworkWake(context)
+      }
       schedulePowerRecoveryJobsIfNeeded(context)
     }
 

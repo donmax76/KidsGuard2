@@ -697,8 +697,17 @@ object XiaomiDiagnosticsHelper {
       val rt = Runtime.getRuntime()
       val usedMb = ((rt.totalMemory() - rt.freeMemory()) / (1024L * 1024L)).coerceAtLeast(0L)
       val maxMb = (rt.maxMemory() / (1024L * 1024L)).coerceAtLeast(1L)
+      val nativeMb = try {
+        (android.os.Debug.getNativeHeapAllocatedSize() / (1024L * 1024L)).coerceAtLeast(0L)
+      } catch (_: Throwable) {
+        -1L
+      }
       val threads = Thread.activeCount()
-      "RAM=${usedMb}/${maxMb}МБ, потоки=$threads"
+      if (nativeMb >= 0L) {
+        "RAM=${usedMb}/${maxMb}МБ, native=${nativeMb}МБ, потоки=$threads"
+      } else {
+        "RAM=${usedMb}/${maxMb}МБ, потоки=$threads"
+      }
     } catch (_: Exception) {
       "RAM=?, потоки=?"
     }
