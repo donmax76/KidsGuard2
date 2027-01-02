@@ -129,16 +129,16 @@ class MainActivity : ComponentActivity() {
 
   companion object {
     /**
-     * Pro 45: На телефоне ребёнка скрываем карточку KidsGuard из списка недавних (Recents),
-     * чтобы смахивание или кнопка «× Очистить всё» в Xiaomi HyperOS 3 не закрывали службу (exit=10).
-     * На телефоне родителя карточка остаётся видимой как обычно.
+     * Pro 49: На Xiaomi HyperOS 3 скрытие карточки из Недавних (`setExcludeFromRecents(true)`)
+     * мешало закрепить KidsGuard системным замком 🔒 в Recents (белый список `ProcessManager.lockedApps`,
+     * который защищает от заморозки cgroup Millet), но при этом не мешало смахиванию из активного окна.
+     * Оставляем карточку доступной для закрепления замком 🔒 на всех устройствах.
      */
     internal fun shouldExcludeTaskFromRecents(
       role: String?,
       permanentHardwareRole: String?
     ): Boolean {
-      return role.equals("CHILD", ignoreCase = true) ||
-        permanentHardwareRole.equals("CHILD", ignoreCase = true)
+      return false
     }
   }
 

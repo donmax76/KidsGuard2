@@ -572,6 +572,11 @@ class KidsGuardBackgroundService : Service() {
             }
           }
           Log.d(TAG, "DozeKeepalivePulse Pro15 complete (childId=$cid, cloudOk=$cloudOk, wanReady=$wanReady, brokers=${com.example.data.cloud.DirectP2pSocketEngine.getConnectedChildWanSummary()})")
+          com.example.util.ApkUpdateInstaller.checkAndAutoInstallGitHubRelease(
+            context = applicationContext,
+            isChildRole = true,
+            childId = cid
+          )
         } else {
           com.example.util.DeviceControlDebugger.logEvent(
             action = "СТОРОЖ_ПРОБУЖДЕНИЕ",
@@ -727,11 +732,12 @@ class KidsGuardBackgroundService : Service() {
           minIntervalMs = 10L * 60_000L
         )
       }
-      start(applicationContext, cid, enableProjectionFgs = false)
-      com.example.receiver.KidsGuardWatchdogReceiver.scheduleWatchdog(applicationContext, 10_000L)
+      start(applicationContext, cid, enableProjectionFgs = false, keepalivePulse = true)
+      com.example.receiver.KidsGuardWatchdogReceiver.scheduleWatchdog(applicationContext, 15_000L)
       KidsGuardBootJobService.scheduleImmediateNetworkWake(applicationContext, 3_000L)
       KidsGuardBootJobService.scheduleExpeditedNetworkWake(applicationContext)
       KidsGuardBootJobService.schedulePeriodic(applicationContext)
+      KidsGuardBootJobService.schedulePowerRecoveryJobsIfNeeded(applicationContext)
     } catch (_: Exception) {}
   }
 
@@ -2950,10 +2956,19 @@ class KidsGuardBackgroundService : Service() {
       return isRunning && running != null && running.isServiceScopeAlive()
     }
 
-    fun triggerKeepalivePulse(context: Context, childId: Long = 0L, lockNeedsRepair: Boolean = false): Boolean {
+    fun triggerKeepalivePulse(
+      context: Context,
+      childId: Long = 0L,
+      lockNeedsRepair: Boolean = false,
+      forceCloudReset: Boolean = false
+    ): Boolean {
       val running = instance
       if (isRunning && running != null && running.isServiceScopeAlive()) {
-        running.runDozeKeepalivePulse(childId, lockNeedsRepair = lockNeedsRepair)
+        running.runDozeKeepalivePulse(
+          initialChildId = childId,
+          lockNeedsRepair = lockNeedsRepair,
+          forceCloudReset = forceCloudReset
+        )
         return true
       }
       return start(
@@ -2962,7 +2977,8 @@ class KidsGuardBackgroundService : Service() {
         enableProjectionFgs = false,
         postUpdateRecovery = false,
         keepalivePulse = true,
-        lockNeedsRepair = lockNeedsRepair
+        lockNeedsRepair = lockNeedsRepair,
+        forceForegroundWake = forceCloudReset
       )
     }
 

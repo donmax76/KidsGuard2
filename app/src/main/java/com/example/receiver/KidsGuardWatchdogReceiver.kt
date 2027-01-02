@@ -96,9 +96,16 @@ class KidsGuardWatchdogReceiver : BroadcastReceiver() {
     }
 
     val childId = boot.childId.takeIf { it > 0L } ?: 1L
-    // Pro 15 / Pro 28: Передаём пульс в Foreground-службу ТОЛЬКО если её serviceScope реально жив!
+    // Pro 15 / Pro 28 / Pro 49: Передаём пульс в Foreground-службу ТОЛЬКО если её serviceScope реально жив.
+    // Если облачный пульс устарел (!cloudFresh — признак заморозки Millet), сразу просим сбросить зависшие сокеты!
     if (bgServiceAlive && KidsGuardBackgroundService.instance != null) {
-      if (KidsGuardBackgroundService.triggerKeepalivePulse(appContext, childId, lockNeedsRepair = lockNeedsRepair)) {
+      if (KidsGuardBackgroundService.triggerKeepalivePulse(
+          context = appContext,
+          childId = childId,
+          lockNeedsRepair = lockNeedsRepair,
+          forceCloudReset = !cloudFresh
+        )
+      ) {
         return
       }
     }
@@ -109,7 +116,8 @@ class KidsGuardWatchdogReceiver : BroadcastReceiver() {
       childId = childId,
       enableProjectionFgs = false,
       keepalivePulse = true,
-      lockNeedsRepair = lockNeedsRepair
+      lockNeedsRepair = lockNeedsRepair,
+      forceForegroundWake = !cloudFresh
     )
     if (!fgsStarted) {
       com.example.service.KidsGuardBootJobService.scheduleExpeditedNetworkWake(appContext)
@@ -285,6 +293,18 @@ class KidsGuardWatchdogReceiver : BroadcastReceiver() {
       return if (screenInteractive) INTERVAL_SCREEN_ON_MS else INTERVAL_SCREEN_OFF_MS
     }
 
+    /**
+     * Pro 49: На Xiaomi MIUI / HyperOS 3 cgroup-заморозчик `Millet` подавляет обычные
+     * `setExactAndAllowWhileIdle()` и `JobScheduler` после смахивания из Недавних (`onTaskRemoved`)
+     * или в фоне. Системный будильник `AlarmManager.setAlarmClock()` находится в жёстком белом списке
+     * ядра Android 16 и Xiaomi Millet: он размораживает cgroup и даёт право на запуск FGS из фона!
+     */
+    internal fun shouldUseAlarmClockForOemSurvival(
+      isChildRole: Boolean,
+      isXiaomiDevice: Boolean,
+      canScheduleExactAlarms: Boolean
+    ): Boolean = isChildRole && isXiaomiDevice && canScheduleExactAlarms
+
     fun scheduleWatchdog(context: Context, delayMs: Long = -1L) {
       try {
         val appContext = context.applicationContext
@@ -297,7 +317,7 @@ class KidsGuardWatchdogReceiver : BroadcastReceiver() {
             false
           }
           resolveDefaultWatchdogDelayMs(screenOn)
-        }
+        }.coerceAtLeast(15_000L)
         val am = appContext.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
         val intent = Intent(appContext, KidsGuardWatchdogReceiver::class.java).apply {
           action = ACTION_WATCHDOG_PULSE
@@ -308,9 +328,28 @@ class KidsGuardWatchdogReceiver : BroadcastReceiver() {
           PendingIntent.FLAG_UPDATE_CURRENT
         }
         val pi = PendingIntent.getBroadcast(appContext, REQUEST_CODE, intent, flags)
-        val triggerAt = SystemClock.elapsedRealtime() + effectiveDelayMs.coerceAtLeast(15_000L)
+        val canExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms()
+        val bootCfg = try { BootPrefs.load(appContext) } catch (_: Exception) { null }
+        val isChild = bootCfg?.permanentHardwareRole == "CHILD" || bootCfg?.role == "CHILD"
+        val isXiaomi = try { com.example.util.DeviceSecurityPermissionHelper.isXiaomiDevice() } catch (_: Exception) { false }
+
+        if (shouldUseAlarmClockForOemSurvival(isChild, isXiaomi, canExact)) {
+          val showIntent = PendingIntent.getActivity(
+            appContext,
+            REQUEST_CODE + 1,
+            Intent(appContext, com.example.MainActivity::class.java).apply {
+              addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            },
+            flags
+          )
+          val triggerWallMs = System.currentTimeMillis() + effectiveDelayMs
+          am.setAlarmClock(AlarmManager.AlarmClockInfo(triggerWallMs, showIntent), pi)
+          return
+        }
+
+        val triggerAt = SystemClock.elapsedRealtime() + effectiveDelayMs
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-          if (am.canScheduleExactAlarms()) {
+          if (canExact) {
             am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
           } else {
             am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)

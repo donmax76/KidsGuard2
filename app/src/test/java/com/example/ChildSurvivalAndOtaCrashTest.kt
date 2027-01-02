@@ -273,10 +273,10 @@ class ChildSurvivalAndOtaCrashTest {
 
   @Test
   fun pro45_childRecentsExclusionAndRedundantNetworkResetThrottle() {
-    // 1. Child task is excluded from Recents (stops swipe-kill & Xiaomi «× Clear All» exit=10); Parent remains visible
-    assertTrue(MainActivity.shouldExcludeTaskFromRecents("CHILD", ""))
-    assertTrue(MainActivity.shouldExcludeTaskFromRecents("", "CHILD"))
-    assertTrue(MainActivity.shouldExcludeTaskFromRecents("PARENT", "CHILD"))
+    // 1. Pro 49: Keep task visible in Recents so parent can lock KidsGuard with Xiaomi 🔒 padlock (ProcessManager.lockedApps)
+    assertFalse(MainActivity.shouldExcludeTaskFromRecents("CHILD", ""))
+    assertFalse(MainActivity.shouldExcludeTaskFromRecents("", "CHILD"))
+    assertFalse(MainActivity.shouldExcludeTaskFromRecents("PARENT", "CHILD"))
     assertFalse(MainActivity.shouldExcludeTaskFromRecents("PARENT", "PARENT"))
     assertFalse(MainActivity.shouldExcludeTaskFromRecents("", ""))
 
@@ -489,5 +489,45 @@ class ChildSurvivalAndOtaCrashTest {
     assertFalse(ApkUpdateInstaller.shouldAttemptAutoInstallForRemoteVersion(10248, lastAttemptedCode = 10248, lastAttemptedAtMs = now - 5L * 60_000L, nowMs = now))
     assertTrue(ApkUpdateInstaller.shouldAttemptAutoInstallForRemoteVersion(10249, lastAttemptedCode = 10248, lastAttemptedAtMs = now - 5L * 60_000L, nowMs = now))
     assertTrue(ApkUpdateInstaller.shouldAttemptAutoInstallForRemoteVersion(10248, lastAttemptedCode = 10248, lastAttemptedAtMs = now - 25L * 60_000L, nowMs = now))
+  }
+
+  @Test
+  fun pro49_xiaomiAntiMilletAlarmClockWatchdogAndRecentsLockability() {
+    // 1. Xiaomi Child devices with exact alarm capability use kernel-whitelisted AlarmManager.setAlarmClock()
+    assertTrue(
+      KidsGuardWatchdogReceiver.shouldUseAlarmClockForOemSurvival(
+        isChildRole = true,
+        isXiaomiDevice = true,
+        canScheduleExactAlarms = true
+      )
+    )
+    assertFalse(
+      KidsGuardWatchdogReceiver.shouldUseAlarmClockForOemSurvival(
+        isChildRole = false,
+        isXiaomiDevice = true,
+        canScheduleExactAlarms = true
+      )
+    )
+    assertFalse(
+      KidsGuardWatchdogReceiver.shouldUseAlarmClockForOemSurvival(
+        isChildRole = true,
+        isXiaomiDevice = false,
+        canScheduleExactAlarms = true
+      )
+    )
+    assertFalse(
+      KidsGuardWatchdogReceiver.shouldUseAlarmClockForOemSurvival(
+        isChildRole = true,
+        isXiaomiDevice = true,
+        canScheduleExactAlarms = false
+      )
+    )
+
+    // 2. Verify scheduleWatchdog executes cleanly on Robolectric Android 16 (SDK 36) without throwing
+    val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+    BootPrefs.save(context, role = "CHILD", childId = 2L, allowMobileData = false, permanentHardwareRole = "CHILD")
+    KidsGuardWatchdogReceiver.scheduleWatchdog(context, 180_000L)
+    val am = context.getSystemService(android.content.Context.ALARM_SERVICE) as android.app.AlarmManager
+    assertNotNull("AlarmManager must have a scheduled watchdog alarm", shadowOf(am).nextScheduledAlarm)
   }
 }
