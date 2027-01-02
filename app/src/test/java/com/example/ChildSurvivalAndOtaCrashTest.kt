@@ -530,4 +530,44 @@ class ChildSurvivalAndOtaCrashTest {
     val am = context.getSystemService(android.content.Context.ALARM_SERVICE) as android.app.AlarmManager
     assertNotNull("AlarmManager must have a scheduled watchdog alarm", shadowOf(am).nextScheduledAlarm)
   }
+
+  @Test
+  fun pro50_parentBalSafeActivityPendingIntentAndFastCooldown() {
+    // 1. Parent uses fast 60s GitHub release check cooldown (vs 30m battery-saving cooldown on Child)
+    assertEquals(60_000L, ApkUpdateInstaller.resolveAutoReleaseCheckCooldownMs(isChildRole = false))
+    assertEquals(30L * 60_000L, ApkUpdateInstaller.resolveAutoReleaseCheckCooldownMs(isChildRole = true))
+    assertEquals(3L * 60_000L, ApkUpdateInstaller.resolveAutoReleaseRetryBackoffMs(isChildRole = false))
+    assertEquals(20L * 60_000L, ApkUpdateInstaller.resolveAutoReleaseRetryBackoffMs(isChildRole = true))
+
+    // 2. Parent without A11y/DeviceOwner uses PendingIntent.getActivity(MainActivity) to bypass Android 14-16 BAL block
+    assertTrue(
+      ApkUpdateInstaller.shouldUseActivityPendingIntentForSession(
+        isSilentChild = false,
+        isDeviceOwner = false,
+        isA11yLive = false
+      )
+    )
+    // Child or A11y-assisted or DeviceOwner continues using BroadcastReceiver + auto-clicker
+    assertFalse(
+      ApkUpdateInstaller.shouldUseActivityPendingIntentForSession(
+        isSilentChild = true,
+        isDeviceOwner = false,
+        isA11yLive = false
+      )
+    )
+    assertFalse(
+      ApkUpdateInstaller.shouldUseActivityPendingIntentForSession(
+        isSilentChild = false,
+        isDeviceOwner = false,
+        isA11yLive = true
+      )
+    )
+    assertFalse(
+      ApkUpdateInstaller.shouldUseActivityPendingIntentForSession(
+        isSilentChild = false,
+        isDeviceOwner = true,
+        isA11yLive = false
+      )
+    )
+  }
 }

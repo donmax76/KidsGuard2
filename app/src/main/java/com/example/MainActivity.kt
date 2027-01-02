@@ -62,6 +62,15 @@ class MainActivity : ComponentActivity() {
     handleSessionInstallerIntent(intent)
     applyRecentsExclusionFromBootPrefs()
 
+    lifecycleScope.launch {
+      com.example.util.ApkUpdateInstaller.pendingForegroundConfirmIntent.collect { confirmIntent ->
+        try {
+          confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+          startActivity(confirmIntent)
+        } catch (_: Exception) {}
+      }
+    }
+
     if (!com.example.location.LiveLocationTracker.isEmulator()) {
       syncServicesWithCurrentRole()
     }
@@ -342,18 +351,27 @@ class MainActivity : ComponentActivity() {
   private fun handleSessionInstallerIntent(intent: Intent?) {
     if (intent == null) return
     val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, -999)
-    if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
-      val confirmIntent: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
-      } else {
-        @Suppress("DEPRECATION")
-        intent.getParcelableExtra(Intent.EXTRA_INTENT)
+    when (status) {
+      PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+        val confirmIntent: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+          intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
+        } else {
+          @Suppress("DEPRECATION")
+          intent.getParcelableExtra(Intent.EXTRA_INTENT)
+        }
+        if (confirmIntent != null) {
+          confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+          try {
+            startActivity(confirmIntent)
+          } catch (_: Exception) {}
+        }
       }
-      if (confirmIntent != null) {
-        confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        try {
-          startActivity(confirmIntent)
-        } catch (_: Exception) {}
+      PackageInstaller.STATUS_SUCCESS -> {
+        com.example.util.ApkUpdateInstaller.markOtaInstallWindowActive(20_000L)
+      }
+      -999 -> Unit
+      else -> {
+        com.example.util.ApkUpdateInstaller.clearOtaInstallWindow()
       }
     }
   }

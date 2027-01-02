@@ -74,6 +74,7 @@ class BootCompletedReceiver : BroadcastReceiver() {
               val launchedViaA11y = a11ySvc?.launchInstallerIntentFromAccessibility(confirmIntent) == true
               if (!launchedViaA11y) {
                 a11ySvc?.prepareForSilentUpdate()
+                ApkUpdateInstaller.dispatchForegroundConfirmIntent(confirmIntent)
                 appContext.startActivity(confirmIntent)
               }
               Log.i(TAG, "Launched PackageInstaller STATUS_PENDING_USER_ACTION confirmation intent (viaA11y=$launchedViaA11y)")

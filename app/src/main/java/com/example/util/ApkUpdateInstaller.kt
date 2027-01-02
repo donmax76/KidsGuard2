@@ -126,7 +126,36 @@ object ApkUpdateInstaller {
   val PRE_APK_URL: String = BuildConfig.PRE_APK_URL
 
   internal const val AUTO_RELEASE_CHECK_COOLDOWN_MS: Long = 30L * 60_000L
+  internal const val PARENT_AUTO_RELEASE_CHECK_COOLDOWN_MS: Long = 60_000L
   internal const val AUTO_RELEASE_RETRY_BACKOFF_MS: Long = 20L * 60_000L
+  internal const val PARENT_AUTO_RELEASE_RETRY_BACKOFF_MS: Long = 3L * 60_000L
+
+  internal fun resolveAutoReleaseCheckCooldownMs(isChildRole: Boolean): Long {
+    return if (isChildRole) AUTO_RELEASE_CHECK_COOLDOWN_MS else PARENT_AUTO_RELEASE_CHECK_COOLDOWN_MS
+  }
+
+  internal fun resolveAutoReleaseRetryBackoffMs(isChildRole: Boolean): Long {
+    return if (isChildRole) AUTO_RELEASE_RETRY_BACKOFF_MS else PARENT_AUTO_RELEASE_RETRY_BACKOFF_MS
+  }
+
+  /**
+   * Pro 50: На Android 14–16 (Samsung One UI) BroadcastReceiver заблокирован системой (BAL)
+   * от вызова `startActivity(confirmIntent)` без AccessibilityService.
+   * Поэтому на родителе (когда нет A11y/DeviceOwner) коллбэк PackageInstaller доставляем
+   * напрямую в foreground `MainActivity` (`PendingIntent.getActivity`)!
+   */
+  internal fun shouldUseActivityPendingIntentForSession(
+    isSilentChild: Boolean,
+    isDeviceOwner: Boolean,
+    isA11yLive: Boolean
+  ): Boolean = !isSilentChild && !isDeviceOwner && !isA11yLive
+
+  private val _pendingForegroundConfirmIntent = kotlinx.coroutines.flow.MutableSharedFlow<Intent>(extraBufferCapacity = 2)
+  val pendingForegroundConfirmIntent: kotlinx.coroutines.flow.SharedFlow<Intent> = _pendingForegroundConfirmIntent
+
+  fun dispatchForegroundConfirmIntent(confirmIntent: Intent) {
+    _pendingForegroundConfirmIntent.tryEmit(confirmIntent)
+  }
 
   data class GitHubReleaseManifest(
     val versionCode: Int,
@@ -188,8 +217,8 @@ object ApkUpdateInstaller {
   }
 
   /**
-   * Pro 48: Анти-спам и защита от зацикливания автопроверки GitHub Releases (раз в 30 мин,
-   * и не чаще 1 раза в 20 мин повторная попытка для той же версии).
+   * Pro 48 / Pro 50: Анти-спам и защита от зацикливания автопроверки GitHub Releases
+   * (раз в 30 мин на ребёнке, раз в 60с на родителе при открытии).
    */
   internal fun shouldRunAutoGitHubReleaseCheck(
     nowMs: Long,
@@ -217,12 +246,13 @@ object ApkUpdateInstaller {
   }
 
   /**
-   * Pro 48: Полностью автоматическая проверка нового релиза на GitHub (latest-release.json)
+   * Pro 48 / Pro 50: Полностью автоматическая проверка нового релиза на GitHub (latest-release.json)
    * и автоматическая загрузка + установка БЕЗ нажатий на кнопки в приложении:
    * - На телефоне РЕБЁНКА: 100% без нажатий (Device Owner или PackageInstaller + A11y-автокликер;
    *   при выключенном экране тихо скачивает и сам устанавливает в момент разблокировки).
-   * - На телефоне РОДИТЕЛЯ: автоматически скачивает и запускает установку (0 нажатий при включённой
-   *   службе Спец. возможностей KidsGuard или Device Owner; иначе сразу открывает системное окно «Обновить»).
+   * - На телефоне РОДИТЕЛЯ: каждые 60с при открытии проверяет GitHub Releases, скачивает новый APK
+   *   и открывает установщик напрямую из foreground MainActivity (в обход BAL Android 14–16),
+   *   а при включённой A11y на родителе — устанавливает полностью без нажатий!
    */
   fun checkAndAutoInstallGitHubRelease(
     context: Context,
@@ -234,11 +264,13 @@ object ApkUpdateInstaller {
     val appCtx = context.applicationContext
     if (isChildRole && !DirectP2pSocketEngine.isChildNetworkAllowedNow()) return
     val nowMs = System.currentTimeMillis()
+    val cooldownMs = resolveAutoReleaseCheckCooldownMs(isChildRole)
     if (!shouldRunAutoGitHubReleaseCheck(
         nowMs = nowMs,
         lastCheckMs = lastGitHubReleaseCheckMs,
         isOtaActive = isOtaInstallWindowActive(nowMs) || _updateProgress.value != null,
-        forceCheck = forceCheck
+        forceCheck = forceCheck,
+        minIntervalMs = cooldownMs
       )
     ) {
       return
@@ -248,7 +280,19 @@ object ApkUpdateInstaller {
 
     scope.launch {
       try {
-        val manifest = fetchLatestGitHubReleaseManifest() ?: return@launch
+        val roleTag = if (isChildRole) "CHILD" else "PARENT"
+        val (manifest, fetchErr) = fetchLatestGitHubReleaseManifestWithDiag()
+        if (manifest == null) {
+          if (!isChildRole) {
+            DeviceControlDebugger.logEvent(
+              "OTA_GITHUB_ОШИБКА",
+              "Не удалось проверить latest-release.json на GitHub ($fetchErr)",
+              "WARNING",
+              roleTag
+            )
+          }
+          return@launch
+        }
         val installedCode = BuildConfig.VERSION_CODE
         val installedName = AppVersionInfo.installedApkVersion(appCtx)
         if (!isRemoteReleaseNewer(installedCode, installedName, manifest.versionCode, manifest.versionName)) {
@@ -265,7 +309,8 @@ object ApkUpdateInstaller {
             remoteVersionCode = manifest.versionCode,
             lastAttemptedCode = lastAutoAttemptedVersionCode,
             lastAttemptedAtMs = lastAutoAttemptedAtMs,
-            nowMs = attemptNow
+            nowMs = attemptNow,
+            retryBackoffMs = resolveAutoReleaseRetryBackoffMs(isChildRole)
           )
         ) {
           return@launch
@@ -273,7 +318,6 @@ object ApkUpdateInstaller {
         lastAutoAttemptedVersionCode = manifest.versionCode
         lastAutoAttemptedAtMs = attemptNow
 
-        val roleTag = if (isChildRole) "CHILD" else "PARENT"
         Log.i(TAG, "GitHub Release auto-update detected ($roleTag): $installedName ($installedCode) -> ${manifest.versionName} (${manifest.versionCode})")
         DeviceControlDebugger.logEventImmediate(
           "OTA_GITHUB_НАЙДЕНО",
@@ -296,7 +340,7 @@ object ApkUpdateInstaller {
     }
   }
 
-  private fun fetchLatestGitHubReleaseManifest(): GitHubReleaseManifest? {
+  private fun fetchLatestGitHubReleaseManifestWithDiag(): Pair<GitHubReleaseManifest?, String> {
     val urls = listOf(GITHUB_RELEASE_MANIFEST_URL, GITHUB_RELEASE_MANIFEST_FALLBACK_URL)
     val client = DirectP2pSocketEngine.newSharedOkHttpBuilder()
       .connectTimeout(7, java.util.concurrent.TimeUnit.SECONDS)
@@ -304,6 +348,7 @@ object ApkUpdateInstaller {
       .followRedirects(true)
       .followSslRedirects(true)
       .build()
+    var lastErr = "empty"
     for (url in urls) {
       try {
         val req = okhttp3.Request.Builder()
@@ -314,12 +359,18 @@ object ApkUpdateInstaller {
         client.newCall(req).execute().use { resp ->
           if (resp.isSuccessful) {
             val body = resp.body?.string().orEmpty()
-            parseGitHubReleaseManifest(body)?.let { return it }
+            val parsed = parseGitHubReleaseManifest(body)
+            if (parsed != null) return parsed to "OK"
+            lastErr = "parse_failed"
+          } else {
+            lastErr = "HTTP ${resp.code}"
           }
         }
-      } catch (_: Exception) {}
+      } catch (e: Exception) {
+        lastErr = "${e.javaClass.simpleName}: ${e.message?.take(60) ?: "error"}"
+      }
     }
-    return null
+    return null to lastErr
   }
 
   @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
@@ -1648,27 +1699,46 @@ object ApkUpdateInstaller {
       val callbackToken = java.util.UUID.randomUUID().toString()
       registerActiveOtaSession(sessionId, callbackToken)
 
-      // Explicit Intent is mandatory on Android 14+ (API 34+) when using FLAG_MUTABLE
-      val statusIntent = Intent(appContext, BootCompletedReceiver::class.java).apply {
-        action = ACTION_OTA_INSTALL_STATUS
-        setPackage(appContext.packageName)
-        putExtra(EXTRA_OTA_CALLBACK_TOKEN, callbackToken)
-        putExtra("EXTRA_TARGET_VERSION", _updateVersion.value)
-        putExtra("EXTRA_IS_DEVICE_OWNER", isDeviceOwner)
-      }
-
       val pendingFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
       } else {
         PendingIntent.FLAG_UPDATE_CURRENT
       }
 
-      val statusPendingIntent = PendingIntent.getBroadcast(
-        appContext,
-        sessionId,
-        statusIntent,
-        pendingFlags
+      val useActivityCallback = shouldUseActivityPendingIntentForSession(
+        isSilentChild = isSilentChild,
+        isDeviceOwner = isDeviceOwner,
+        isA11yLive = KidsGuardAccessibilityService.instance != null
       )
+      val statusPendingIntent = if (useActivityCallback) {
+        val actIntent = Intent(appContext, com.example.MainActivity::class.java).apply {
+          action = ACTION_OTA_INSTALL_STATUS
+          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+          putExtra(EXTRA_OTA_CALLBACK_TOKEN, callbackToken)
+          putExtra("EXTRA_TARGET_VERSION", _updateVersion.value)
+        }
+        PendingIntent.getActivity(
+          appContext,
+          sessionId,
+          actIntent,
+          pendingFlags
+        )
+      } else {
+        // Explicit Intent is mandatory on Android 14+ (API 34+) when using FLAG_MUTABLE
+        val statusIntent = Intent(appContext, BootCompletedReceiver::class.java).apply {
+          action = ACTION_OTA_INSTALL_STATUS
+          setPackage(appContext.packageName)
+          putExtra(EXTRA_OTA_CALLBACK_TOKEN, callbackToken)
+          putExtra("EXTRA_TARGET_VERSION", _updateVersion.value)
+          putExtra("EXTRA_IS_DEVICE_OWNER", isDeviceOwner)
+        }
+        PendingIntent.getBroadcast(
+          appContext,
+          sessionId,
+          statusIntent,
+          pendingFlags
+        )
+      }
 
       // Заранее продлеваем окно OTA, снимаем оверлей и включаем 45-секундный сторож автоподтверждения в AccessibilityService
       markOtaInstallWindowActive(DEFAULT_OTA_INSTALL_WINDOW_MS)
