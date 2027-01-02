@@ -125,9 +125,9 @@ object ApkUpdateInstaller {
   val DEV_APK_URL: String = BuildConfig.LIVE_APK_URL
   val PRE_APK_URL: String = BuildConfig.PRE_APK_URL
 
-  internal const val AUTO_RELEASE_CHECK_COOLDOWN_MS: Long = 30L * 60_000L
+  internal const val AUTO_RELEASE_CHECK_COOLDOWN_MS: Long = 10L * 60_000L
   internal const val PARENT_AUTO_RELEASE_CHECK_COOLDOWN_MS: Long = 60_000L
-  internal const val AUTO_RELEASE_RETRY_BACKOFF_MS: Long = 20L * 60_000L
+  internal const val AUTO_RELEASE_RETRY_BACKOFF_MS: Long = 15L * 60_000L
   internal const val PARENT_AUTO_RELEASE_RETRY_BACKOFF_MS: Long = 3L * 60_000L
 
   internal fun resolveAutoReleaseCheckCooldownMs(isChildRole: Boolean): Long {

@@ -185,6 +185,13 @@ class KidsGuardBootJobService : JobService() {
           scheduleWaitForNetworkReturn(appContext, wifiOnly = !boot.allowMobileData)
           Log.w(TAG, "JobScheduler cloud & WAN not ready yet -> requesting OS reschedule (jobId=$jobId, childId=$childId)")
         }
+        if (cloudOk || connectedOk) {
+          com.example.util.ApkUpdateInstaller.checkAndAutoInstallGitHubRelease(
+            context = appContext,
+            isChildRole = true,
+            childId = childId
+          )
+        }
         // Pro 29: Если MQTT=OK, но Firebase не подтвердился — не ждём 15 минут, ставим быстрый повтор через 25с!
         if (!cloudOk && connectedOk) {
           scheduleImmediateNetworkWake(appContext, 25_000L)

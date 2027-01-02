@@ -533,11 +533,11 @@ class ChildSurvivalAndOtaCrashTest {
 
   @Test
   fun pro50_parentBalSafeActivityPendingIntentAndFastCooldown() {
-    // 1. Parent uses fast 60s GitHub release check cooldown (vs 30m battery-saving cooldown on Child)
+    // 1. Parent uses fast 60s GitHub release check cooldown (vs 10m battery-saving cooldown on Child)
     assertEquals(60_000L, ApkUpdateInstaller.resolveAutoReleaseCheckCooldownMs(isChildRole = false))
-    assertEquals(30L * 60_000L, ApkUpdateInstaller.resolveAutoReleaseCheckCooldownMs(isChildRole = true))
+    assertEquals(10L * 60_000L, ApkUpdateInstaller.resolveAutoReleaseCheckCooldownMs(isChildRole = true))
     assertEquals(3L * 60_000L, ApkUpdateInstaller.resolveAutoReleaseRetryBackoffMs(isChildRole = false))
-    assertEquals(20L * 60_000L, ApkUpdateInstaller.resolveAutoReleaseRetryBackoffMs(isChildRole = true))
+    assertEquals(15L * 60_000L, ApkUpdateInstaller.resolveAutoReleaseRetryBackoffMs(isChildRole = true))
 
     // 2. Parent without A11y/DeviceOwner uses PendingIntent.getActivity(MainActivity) to bypass Android 14-16 BAL block
     assertTrue(
@@ -567,6 +567,36 @@ class ChildSurvivalAndOtaCrashTest {
         isSilentChild = false,
         isDeviceOwner = true,
         isA11yLive = false
+      )
+    )
+  }
+
+  @Test
+  fun pro52_installerPositiveViewIdFallbackAndFastChildReleaseCheck() {
+    // Positive AlertDialog/PackageInstaller buttons match on install/update windows
+    assertTrue(
+      KidsGuardAccessibilityService.isSafePositiveInstallerButtonViewId(
+        viewIdLower = "android:id/button1",
+        windowTextLower = "обновить приложение kidsguard?"
+      )
+    )
+    assertTrue(
+      KidsGuardAccessibilityService.isSafePositiveInstallerButtonViewId(
+        viewIdLower = "com.miui.global.packageinstaller:id/btn_install",
+        windowTextLower = ""
+      )
+    )
+    // NEVER matches Cancel (button2) or Uninstall dialogs
+    assertFalse(
+      KidsGuardAccessibilityService.isSafePositiveInstallerButtonViewId(
+        viewIdLower = "android:id/button2",
+        windowTextLower = "обновить приложение kidsguard?"
+      )
+    )
+    assertFalse(
+      KidsGuardAccessibilityService.isSafePositiveInstallerButtonViewId(
+        viewIdLower = "android:id/button1",
+        windowTextLower = "удалить приложение kidsguard?"
       )
     )
   }

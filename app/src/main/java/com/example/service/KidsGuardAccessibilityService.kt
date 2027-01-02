@@ -1087,6 +1087,45 @@ class KidsGuardAccessibilityService : AccessibilityService() {
       }
       return null
     }
+
+    /**
+     * Pro 52: Безопасное определение положительной кнопки установщика по resource viewId
+     * (`android:id/button1`, `ok_button`, `install_button`, `update_button`), если Android 16 / HyperOS 3
+     * скрыл текст кнопки через `ACCESSIBILITY_DATA_SENSITIVE`. Никогда не срабатывает на окнах удаления!
+     */
+    internal fun isSafePositiveInstallerButtonViewId(
+      viewIdLower: String,
+      windowTextLower: String
+    ): Boolean {
+      val id = viewIdLower.trim().lowercase()
+      if (id.isBlank()) return false
+      val text = windowTextLower.trim().lowercase()
+      if (text.contains("удал") || text.contains("uninstall") || text.contains("remove")) {
+        return false
+      }
+      val isPositiveId = id == "android:id/button1" ||
+        id.endsWith(":id/button1") ||
+        id.endsWith(":id/ok_button") ||
+        id.endsWith(":id/btn_ok") ||
+        id.endsWith(":id/install_button") ||
+        id.endsWith(":id/update_button") ||
+        id.endsWith(":id/confirm_button") ||
+        id.endsWith(":id/btn_install") ||
+        id.endsWith(":id/btn_update")
+      if (!isPositiveId) return false
+      // Если текст окна не скрыт — требуем явный контекст установки/обновления/KidsGuard
+      if (text.isNotBlank()) {
+        val looksLikeInstall = text.contains("kidsguard") ||
+          text.contains("обнов") ||
+          text.contains("установ") ||
+          text.contains("update") ||
+          text.contains("install") ||
+          text.contains("пакет") ||
+          text.contains("приложен")
+        return looksLikeInstall
+      }
+      return true
+    }
   }
 
   private val serviceExceptionHandler = kotlinx.coroutines.CoroutineExceptionHandler { _, throwable ->
@@ -4466,6 +4505,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
     try {
       val windowTextSb = StringBuilder(384)
       val clickableCandidates = ArrayList<Pair<String, AccessibilityNodeInfo>>()
+      val clickableViewIds = ArrayList<Pair<String, AccessibilityNodeInfo>>()
       val queue = ArrayDeque<AccessibilityNodeInfo>()
       queue.add(root)
       var visited = 0
@@ -4474,28 +4514,32 @@ class KidsGuardAccessibilityService : AccessibilityService() {
         visited++
         val txt = node.text?.toString()?.trim()?.lowercase().orEmpty()
         val desc = node.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
+        val viewId = try { node.viewIdResourceName?.trim()?.lowercase().orEmpty() } catch (_: Exception) { "" }
         if (txt.isNotEmpty()) windowTextSb.append(txt).append(' ')
         if (desc.isNotEmpty()) windowTextSb.append(desc).append(' ')
 
-        val label = txt.ifBlank { desc }
-        if (label.isNotEmpty()) {
-          var clickTarget: AccessibilityNodeInfo? = null
-          if (node.isClickable && node.isEnabled) {
-            clickTarget = node
-          } else {
-            var parent = node.parent
-            var depth = 0
-            while (parent != null && depth < 5) {
-              if (parent.isClickable && parent.isEnabled) {
-                clickTarget = parent
-                break
-              }
-              parent = parent.parent
-              depth++
+        var clickTarget: AccessibilityNodeInfo? = null
+        if (node.isClickable && node.isEnabled) {
+          clickTarget = node
+        } else if (txt.isNotEmpty() || desc.isNotEmpty()) {
+          var parent = node.parent
+          var depth = 0
+          while (parent != null && depth < 5) {
+            if (parent.isClickable && parent.isEnabled) {
+              clickTarget = parent
+              break
             }
+            parent = parent.parent
+            depth++
           }
-          if (clickTarget != null) {
+        }
+        val label = txt.ifBlank { desc }
+        if (clickTarget != null) {
+          if (label.isNotEmpty()) {
             clickableCandidates.add(label to clickTarget)
+          }
+          if (viewId.isNotEmpty()) {
+            clickableViewIds.add(viewId to clickTarget)
           }
         }
         val cnt = node.childCount.coerceAtMost(20)
@@ -4505,18 +4549,35 @@ class KidsGuardAccessibilityService : AccessibilityService() {
       }
 
       val pkgName = root.packageName?.toString()?.trim().orEmpty()
-      val chosenLabel = resolveOtaAutoClickActionLabel(
+      val fullWindowText = windowTextSb.toString()
+      var chosenLabel = resolveOtaAutoClickActionLabel(
         isPlayProtectDialog = isPlayProtectDialog,
-        windowTextLower = windowTextSb.toString(),
+        windowTextLower = fullWindowText,
         clickableLabelsLower = clickableCandidates.map { it.first }
       )
-      if (chosenLabel == null) {
-        if (clickableCandidates.isNotEmpty() && (nowMs - lastOtaDiagLogMs) >= 4_000L) {
+      var targetNode: AccessibilityNodeInfo? = if (chosenLabel != null) {
+        clickableCandidates.firstOrNull { it.first == chosenLabel }?.second
+      } else null
+
+      // Pro 52: Резервный поиск положительной кнопки установщика по viewId (android:id/button1 и т.п.),
+      // если Android 16 / HyperOS 3 скрыл текст кнопки через ACCESSIBILITY_DATA_SENSITIVE!
+      if (targetNode == null && !isPlayProtectDialog) {
+        val byId = clickableViewIds.firstOrNull { (vid, _) ->
+          isSafePositiveInstallerButtonViewId(vid, fullWindowText)
+        }
+        if (byId != null) {
+          chosenLabel = byId.first
+          targetNode = byId.second
+        }
+      }
+
+      if (targetNode == null || chosenLabel == null) {
+        if ((clickableCandidates.isNotEmpty() || clickableViewIds.isNotEmpty()) && (nowMs - lastOtaDiagLogMs) >= 4_000L) {
           lastOtaDiagLogMs = nowMs
           val roleSrc = if (isChildDeviceRole) "CHILD" else "PARENT"
           DeviceControlDebugger.logEvent(
             "OTA_ОКНО_КНОПКИ",
-            "Окно установщика ($pkgName): кнопки=${clickableCandidates.map { it.first }.distinct().take(6)}",
+            "Окно установщика ($pkgName): кнопки=${clickableCandidates.map { it.first }.distinct().take(6)} | ids=${clickableViewIds.map { it.first }.distinct().take(5)}",
             "INFO",
             roleSrc
           )
@@ -4524,7 +4585,6 @@ class KidsGuardAccessibilityService : AccessibilityService() {
         return
       }
 
-      val targetNode = clickableCandidates.firstOrNull { it.first == chosenLabel }?.second ?: return
       val isRepeatSameButton = chosenLabel == lastOtaAutoClickedLabel && (nowMs - lastOtaAutoClickMs) < 3_500L
       if (isRepeatSameButton) {
         lastOtaAutoClickedSameLabelCount += 1
@@ -4533,7 +4593,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
         lastOtaAutoClickedSameLabelCount = 1
       }
 
-      // Pro 51: Если ACTION_CLICK вернул false ИЛИ кнопка осталась на экране после прошлого клика
+      // Pro 51 / Pro 52: Если ACTION_CLICK вернул false ИЛИ кнопка осталась на экране после прошлого клика
       // (HyperOS 3 / Android 16 PackageInstaller иногда игнорирует ACTION_CLICK), добиваем реальным жестом тапа!
       var clickedMethod = ""
       val preferGesture = lastOtaAutoClickedSameLabelCount >= 2
