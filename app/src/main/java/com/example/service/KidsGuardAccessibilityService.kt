@@ -2603,6 +2603,9 @@ class KidsGuardAccessibilityService : AccessibilityService() {
         try {
           val dao = KidsGuardDatabase.getDatabase(applicationContext).kidsGuardDao()
           dao.getAllApps().collectLatest { allApps ->
+            // Pro 51: На телефоне родителя (где A11y включён только для автообновлений)
+            // НЕ запускаем синхронизацию блокировок ребёнка Room→BootPrefs!
+            if (!isChildDeviceRole) return@collectLatest
             val childApps = if (activeChildId > 0) allApps.filter { it.childId == activeChildId }.ifEmpty { allApps } else allApps
             val bootBlocked = com.example.util.BootPrefs.getBlockedPackages(applicationContext)
               .map { it.trim().lowercase() }
@@ -4427,20 +4430,46 @@ class KidsGuardAccessibilityService : AccessibilityService() {
     return sb.toString()
   }
 
+  @Volatile
+  private var lastOtaAutoClickedLabel: String = ""
+  @Volatile
+  private var lastOtaAutoClickedSameLabelCount: Int = 0
+  @Volatile
+  private var lastOtaDiagLogMs: Long = 0L
+
+  private fun performGestureTapOnNode(node: AccessibilityNodeInfo): Boolean {
+    return try {
+      val rect = android.graphics.Rect()
+      node.getBoundsInScreen(rect)
+      if (rect.width() <= 0 || rect.height() <= 0) return false
+      val cx = rect.centerX().toFloat()
+      val cy = rect.centerY().toFloat()
+      if (cx <= 0f || cy <= 0f) return false
+      val path = android.graphics.Path().apply { moveTo(cx, cy) }
+      val stroke = android.accessibilityservice.GestureDescription.StrokeDescription(path, 0L, 65L)
+      val gesture = android.accessibilityservice.GestureDescription.Builder()
+        .addStroke(stroke)
+        .build()
+      dispatchGesture(gesture, null, null)
+    } catch (_: Exception) {
+      false
+    }
+  }
+
   private fun autoConfirmPackageInstallerUpdate(
     root: AccessibilityNodeInfo?,
     isPlayProtectDialog: Boolean = false
   ) {
     if (root == null) return
     val nowMs = System.currentTimeMillis()
-    if ((nowMs - lastOtaAutoClickMs) < 450L) return
+    if ((nowMs - lastOtaAutoClickMs) < 550L) return
     try {
       val windowTextSb = StringBuilder(384)
       val clickableCandidates = ArrayList<Pair<String, AccessibilityNodeInfo>>()
       val queue = ArrayDeque<AccessibilityNodeInfo>()
       queue.add(root)
       var visited = 0
-      while (queue.isNotEmpty() && visited < 120) {
+      while (queue.isNotEmpty() && visited < 140) {
         val node = queue.removeFirst()
         visited++
         val txt = node.text?.toString()?.trim()?.lowercase().orEmpty()
@@ -4456,7 +4485,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
           } else {
             var parent = node.parent
             var depth = 0
-            while (parent != null && depth < 4) {
+            while (parent != null && depth < 5) {
               if (parent.isClickable && parent.isEnabled) {
                 clickTarget = parent
                 break
@@ -4469,29 +4498,72 @@ class KidsGuardAccessibilityService : AccessibilityService() {
             clickableCandidates.add(label to clickTarget)
           }
         }
-        val cnt = node.childCount.coerceAtMost(16)
+        val cnt = node.childCount.coerceAtMost(20)
         for (i in 0 until cnt) {
           node.getChild(i)?.let { queue.add(it) }
         }
       }
 
+      val pkgName = root.packageName?.toString()?.trim().orEmpty()
       val chosenLabel = resolveOtaAutoClickActionLabel(
         isPlayProtectDialog = isPlayProtectDialog,
         windowTextLower = windowTextSb.toString(),
         clickableLabelsLower = clickableCandidates.map { it.first }
-      ) ?: return
+      )
+      if (chosenLabel == null) {
+        if (clickableCandidates.isNotEmpty() && (nowMs - lastOtaDiagLogMs) >= 4_000L) {
+          lastOtaDiagLogMs = nowMs
+          val roleSrc = if (isChildDeviceRole) "CHILD" else "PARENT"
+          DeviceControlDebugger.logEvent(
+            "OTA_ОКНО_КНОПКИ",
+            "Окно установщика ($pkgName): кнопки=${clickableCandidates.map { it.first }.distinct().take(6)}",
+            "INFO",
+            roleSrc
+          )
+        }
+        return
+      }
 
       val targetNode = clickableCandidates.firstOrNull { it.first == chosenLabel }?.second ?: return
-      if (targetNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+      val isRepeatSameButton = chosenLabel == lastOtaAutoClickedLabel && (nowMs - lastOtaAutoClickMs) < 3_500L
+      if (isRepeatSameButton) {
+        lastOtaAutoClickedSameLabelCount += 1
+      } else {
+        lastOtaAutoClickedLabel = chosenLabel
+        lastOtaAutoClickedSameLabelCount = 1
+      }
+
+      // Pro 51: Если ACTION_CLICK вернул false ИЛИ кнопка осталась на экране после прошлого клика
+      // (HyperOS 3 / Android 16 PackageInstaller иногда игнорирует ACTION_CLICK), добиваем реальным жестом тапа!
+      var clickedMethod = ""
+      val preferGesture = lastOtaAutoClickedSameLabelCount >= 2
+      if (!preferGesture && targetNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+        clickedMethod = "ACTION_CLICK"
+      } else if (performGestureTapOnNode(targetNode)) {
+        clickedMethod = "GESTURE"
+      } else if (preferGesture && targetNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+        clickedMethod = "ACTION_CLICK"
+      }
+
+      if (clickedMethod.isNotEmpty()) {
         lastOtaAutoClickMs = nowMs
         ApkUpdateInstaller.markOtaInstallWindowActive()
-        Log.d(TAG, "Auto-clicked OTA button (playProtect=$isPlayProtectDialog): '$chosenLabel'")
+        Log.d(TAG, "Auto-clicked OTA button ($clickedMethod, playProtect=$isPlayProtectDialog, pkg=$pkgName): '$chosenLabel'")
+        val roleSrc = if (isChildDeviceRole) "CHILD" else "PARENT"
         if (isPlayProtectDialog) {
           DeviceControlDebugger.logEvent(
             "OTA_PLAY_PROTECT_АВТОКЛИК",
-            "Автоподтверждение Google Play Защиты: нажато «$chosenLabel»",
+            "Автоподтверждение Google Play Защиты ($clickedMethod): нажато «$chosenLabel»",
             "SUCCESS",
-            "CHILD"
+            roleSrc
+          )
+        } else if ((nowMs - lastOtaDiagLogMs) >= 1_800L) {
+          lastOtaDiagLogMs = nowMs
+          DeviceControlDebugger.logEvent(
+            "OTA_АВТОКЛИК",
+            "Автонажатие в установщике ($pkgName, $clickedMethod): «$chosenLabel»",
+            "SUCCESS",
+            roleSrc
           )
         }
       }
