@@ -108,16 +108,219 @@ object ApkUpdateInstaller {
   const val BACKUP_HOSTS_BLOCKER_URL: String =
     "https://github.com/donmax76/KidsGuard2/raw/main/hosts_blocker.py"
   const val PERMANENT_GITHUB_APK_URL: String =
+    "https://github.com/donmax76/KidsGuard2/releases/download/latest/KidsGuard-latest.apk"
+  const val BACKUP_GITHUB_APK_URL: String =
     "https://github.com/donmax76/KidsGuard2/releases/latest/download/KidsGuard-latest.apk"
+  const val GITHUB_RELEASE_MANIFEST_URL: String =
+    "https://github.com/donmax76/KidsGuard2/releases/download/latest/latest-release.json"
+  const val GITHUB_RELEASE_MANIFEST_FALLBACK_URL: String =
+    "https://github.com/donmax76/KidsGuard2/releases/latest/download/latest-release.json"
   const val FILEBIN_FOLDER_URL: String = PERMANENT_GITHUB_APK_URL
 
-  val PUBLIC_DIRECT_APK_URL: String = BuildConfig.LIVE_APK_URL
-  const val BACKUP_DIRECT_APK_URL: String = PERMANENT_GITHUB_APK_URL
+  val PUBLIC_DIRECT_APK_URL: String = PERMANENT_GITHUB_APK_URL
+  const val BACKUP_DIRECT_APK_URL: String = BACKUP_GITHUB_APK_URL
   const val AISTUDIO_SHARED_APK_URL: String = "https://ais-pre-ztt4dep7rn6touykp67du6-524198014443.europe-west2.run.app/KidsGuard-latest.apk"
 
-  val SHARED_APK_URL: String = PUBLIC_DIRECT_APK_URL
+  val SHARED_APK_URL: String = PERMANENT_GITHUB_APK_URL
   val DEV_APK_URL: String = BuildConfig.LIVE_APK_URL
   val PRE_APK_URL: String = BuildConfig.PRE_APK_URL
+
+  internal const val AUTO_RELEASE_CHECK_COOLDOWN_MS: Long = 30L * 60_000L
+  internal const val AUTO_RELEASE_RETRY_BACKOFF_MS: Long = 20L * 60_000L
+
+  data class GitHubReleaseManifest(
+    val versionCode: Int,
+    val versionName: String,
+    val apkUrl: String
+  )
+
+  @Volatile
+  private var lastGitHubReleaseCheckMs: Long = 0L
+
+  @Volatile
+  private var lastAutoAttemptedVersionCode: Int = 0
+
+  @Volatile
+  private var lastAutoAttemptedAtMs: Long = 0L
+
+  private val gitHubCheckInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+
+  /**
+   * Pro 48: Парсинг манифеста `latest-release.json` из GitHub Releases.
+   * Пропускает только доверенные URL (GitHub Releases `donmax76/KidsGuard2`).
+   */
+  internal fun parseGitHubReleaseManifest(rawJson: String): GitHubReleaseManifest? {
+    return try {
+      val obj = org.json.JSONObject(rawJson.trim())
+      val code = obj.optInt("versionCode", 0)
+      val name = obj.optString("versionName", "").trim()
+      if (code <= 0 && name.isBlank()) return null
+      val rawUrl = obj.optString("apkUrl", "").trim()
+      val safeUrl = if (rawUrl.isNotBlank() && isTrustedOtaApkUrl(rawUrl)) {
+        rawUrl
+      } else {
+        PERMANENT_GITHUB_APK_URL
+      }
+      GitHubReleaseManifest(
+        versionCode = code,
+        versionName = name.ifBlank { "3.3.37 Pro $code" },
+        apkUrl = safeUrl
+      )
+    } catch (_: Exception) {
+      null
+    }
+  }
+
+  /**
+   * Pro 48: Проверяет, новее ли сборка в GitHub Releases, чем установленный на этом устройстве APK.
+   */
+  internal fun isRemoteReleaseNewer(
+    installedVersionCode: Int,
+    installedVersionName: String,
+    remoteVersionCode: Int,
+    remoteVersionName: String
+  ): Boolean {
+    if (remoteVersionCode > 0 && installedVersionCode > 0) {
+      return remoteVersionCode > installedVersionCode
+    }
+    if (remoteVersionName.isBlank()) return false
+    return !shouldSkipSameOrOlderChildOta(installedVersionName, remoteVersionName)
+  }
+
+  /**
+   * Pro 48: Анти-спам и защита от зацикливания автопроверки GitHub Releases (раз в 30 мин,
+   * и не чаще 1 раза в 20 мин повторная попытка для той же версии).
+   */
+  internal fun shouldRunAutoGitHubReleaseCheck(
+    nowMs: Long,
+    lastCheckMs: Long,
+    isOtaActive: Boolean,
+    forceCheck: Boolean = false,
+    minIntervalMs: Long = AUTO_RELEASE_CHECK_COOLDOWN_MS
+  ): Boolean {
+    if (isOtaActive) return false
+    if (forceCheck) return true
+    if (lastCheckMs <= 0L) return true
+    return (nowMs - lastCheckMs) >= minIntervalMs
+  }
+
+  internal fun shouldAttemptAutoInstallForRemoteVersion(
+    remoteVersionCode: Int,
+    lastAttemptedCode: Int,
+    lastAttemptedAtMs: Long,
+    nowMs: Long,
+    retryBackoffMs: Long = AUTO_RELEASE_RETRY_BACKOFF_MS
+  ): Boolean {
+    if (remoteVersionCode <= 0) return false
+    if (lastAttemptedCode != remoteVersionCode) return true
+    return (nowMs - lastAttemptedAtMs) >= retryBackoffMs
+  }
+
+  /**
+   * Pro 48: Полностью автоматическая проверка нового релиза на GitHub (latest-release.json)
+   * и автоматическая загрузка + установка БЕЗ нажатий на кнопки в приложении:
+   * - На телефоне РЕБЁНКА: 100% без нажатий (Device Owner или PackageInstaller + A11y-автокликер;
+   *   при выключенном экране тихо скачивает и сам устанавливает в момент разблокировки).
+   * - На телефоне РОДИТЕЛЯ: автоматически скачивает и запускает установку (0 нажатий при включённой
+   *   службе Спец. возможностей KidsGuard или Device Owner; иначе сразу открывает системное окно «Обновить»).
+   */
+  fun checkAndAutoInstallGitHubRelease(
+    context: Context,
+    isChildRole: Boolean,
+    childId: Long = 0L,
+    forceCheck: Boolean = false
+  ) {
+    if (com.example.location.LiveLocationTracker.isEmulator()) return
+    val appCtx = context.applicationContext
+    if (isChildRole && !DirectP2pSocketEngine.isChildNetworkAllowedNow()) return
+    val nowMs = System.currentTimeMillis()
+    if (!shouldRunAutoGitHubReleaseCheck(
+        nowMs = nowMs,
+        lastCheckMs = lastGitHubReleaseCheckMs,
+        isOtaActive = isOtaInstallWindowActive(nowMs) || _updateProgress.value != null,
+        forceCheck = forceCheck
+      )
+    ) {
+      return
+    }
+    if (!gitHubCheckInFlight.compareAndSet(false, true)) return
+    lastGitHubReleaseCheckMs = nowMs
+
+    scope.launch {
+      try {
+        val manifest = fetchLatestGitHubReleaseManifest() ?: return@launch
+        val installedCode = BuildConfig.VERSION_CODE
+        val installedName = AppVersionInfo.installedApkVersion(appCtx)
+        if (!isRemoteReleaseNewer(installedCode, installedName, manifest.versionCode, manifest.versionName)) {
+          _isUpdateAvailable.value = false
+          return@launch
+        }
+
+        _isUpdateAvailable.value = true
+        _updateVersion.value = manifest.versionName
+        _latestCloudUrl.value = manifest.apkUrl
+
+        val attemptNow = System.currentTimeMillis()
+        if (!shouldAttemptAutoInstallForRemoteVersion(
+            remoteVersionCode = manifest.versionCode,
+            lastAttemptedCode = lastAutoAttemptedVersionCode,
+            lastAttemptedAtMs = lastAutoAttemptedAtMs,
+            nowMs = attemptNow
+          )
+        ) {
+          return@launch
+        }
+        lastAutoAttemptedVersionCode = manifest.versionCode
+        lastAutoAttemptedAtMs = attemptNow
+
+        val roleTag = if (isChildRole) "CHILD" else "PARENT"
+        Log.i(TAG, "GitHub Release auto-update detected ($roleTag): $installedName ($installedCode) -> ${manifest.versionName} (${manifest.versionCode})")
+        DeviceControlDebugger.logEventImmediate(
+          "OTA_GITHUB_НАЙДЕНО",
+          "Найден новый релиз GitHub v${manifest.versionName} (code=${manifest.versionCode} > $installedCode, роль=$roleTag) — запуск автозагрузки и установки",
+          "INFO",
+          roleTag
+        )
+        downloadAndInstallLatestApk(
+          context = appCtx,
+          customUrl = "${manifest.apkUrl}|$BACKUP_GITHUB_APK_URL",
+          isSilentChildUpdate = isChildRole,
+          targetChildId = if (isChildRole) childId else 0L,
+          targetVersionOverride = manifest.versionName
+        )
+      } catch (e: Exception) {
+        Log.w(TAG, "checkAndAutoInstallGitHubRelease notice: ${e.message}")
+      } finally {
+        gitHubCheckInFlight.set(false)
+      }
+    }
+  }
+
+  private fun fetchLatestGitHubReleaseManifest(): GitHubReleaseManifest? {
+    val urls = listOf(GITHUB_RELEASE_MANIFEST_URL, GITHUB_RELEASE_MANIFEST_FALLBACK_URL)
+    val client = DirectP2pSocketEngine.newSharedOkHttpBuilder()
+      .connectTimeout(7, java.util.concurrent.TimeUnit.SECONDS)
+      .readTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
+      .followRedirects(true)
+      .followSslRedirects(true)
+      .build()
+    for (url in urls) {
+      try {
+        val req = okhttp3.Request.Builder()
+          .url(url)
+          .header("Cache-Control", "no-cache")
+          .header("Accept", "application/json")
+          .build()
+        client.newCall(req).execute().use { resp ->
+          if (resp.isSuccessful) {
+            val body = resp.body?.string().orEmpty()
+            parseGitHubReleaseManifest(body)?.let { return it }
+          }
+        }
+      } catch (_: Exception) {}
+    }
+    return null
+  }
 
   @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
   private val scope = CoroutineScope(Dispatchers.IO.limitedParallelism(2) + SupervisorJob())
@@ -134,7 +337,7 @@ object ApkUpdateInstaller {
   private val _updateVersion = MutableStateFlow(BuildConfig.VERSION_NAME)
   val updateVersion: StateFlow<String> = _updateVersion.asStateFlow()
 
-  private val _latestCloudUrl = MutableStateFlow(PUBLIC_DIRECT_APK_URL)
+  private val _latestCloudUrl = MutableStateFlow(PERMANENT_GITHUB_APK_URL)
   val latestCloudUrl: StateFlow<String> = _latestCloudUrl.asStateFlow()
 
   const val DEFAULT_OTA_INSTALL_WINDOW_MS: Long = 90_000L

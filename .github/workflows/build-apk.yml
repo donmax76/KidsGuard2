@@ -180,21 +180,47 @@ jobs:
           name: KidsGuard-Parent-Windows
           path: release-assets/win-parent
 
+      - name: Generate latest-release.json metadata from version.properties
+        id: rel_meta
+        run: |
+          source version.properties
+          VER_NAME="${VERSION_MAJOR}.${VERSION_MINOR}.${VERSION_PATCH} Pro ${VERSION_BUILD}"
+          PUBLISHED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          mkdir -p release-assets
+          cat > release-assets/latest-release.json <<EOF
+          {
+            "versionCode": ${VERSION_CODE},
+            "versionName": "${VER_NAME}",
+            "build": ${VERSION_BUILD},
+            "apkUrl": "https://github.com/donmax76/KidsGuard2/releases/download/latest/KidsGuard-latest.apk",
+            "publishedAt": "${PUBLISHED_AT}"
+          }
+          EOF
+          cat release-assets/latest-release.json
+          echo "version_name=${VER_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+
       - name: Publish permanent latest release assets
         if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || github.event_name == 'workflow_dispatch'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
-          name: KidsGuard Latest APK
+          name: KidsGuard Latest APK (v${{ steps.rel_meta.outputs.version_name }})
           body: |
+            Актуальная сборка: **v${{ steps.rel_meta.outputs.version_name }}** (versionCode `${{ steps.rel_meta.outputs.version_code }}`)
+
             Автоматически обновляемая постоянная ссылка на актуальный KidsGuard APK:
-            https://github.com/donmax76/KidsGuard2/releases/latest/download/KidsGuard-latest.apk
+            https://github.com/donmax76/KidsGuard2/releases/download/latest/KidsGuard-latest.apk
+
+            Манифест автообновления (GitHub Releases Auto-OTA):
+            https://github.com/donmax76/KidsGuard2/releases/download/latest/latest-release.json
 
             Постоянные автообновляемые ссылки плагина KidsGuard для Lampa TV (ввести один раз):
             • jsDelivr CDN: https://cdn.jsdelivr.net/gh/donmax76/KidsGuard2@main/lampa.js
             • GitHub Pages: https://donmax76.github.io/KidsGuard2/lampa.js
           make_latest: true
           files: |
+            release-assets/latest-release.json
             release-assets/apk/KidsGuard-latest.apk
             release-assets/apk/app/build/outputs/apk/debug/*.apk
             release-assets/pc-agent/dist/hosts_blocker.exe
@@ -211,6 +237,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
+            release-assets/latest-release.json
             release-assets/apk/KidsGuard-latest.apk
             release-assets/apk/app/build/outputs/apk/debug/*.apk
             release-assets/pc-agent/dist/hosts_blocker.exe

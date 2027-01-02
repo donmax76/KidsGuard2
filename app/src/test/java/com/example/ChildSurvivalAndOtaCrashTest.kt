@@ -448,4 +448,46 @@ class ChildSurvivalAndOtaCrashTest {
       KidsGuardWatchdogReceiver.resolveDefaultWatchdogDelayMs(screenInteractive = false)
     )
   }
+
+  @Test
+  fun pro48_githubReleaseAutoUpdaterManifestAndPolicy() {
+    // 1. Valid latest-release.json parses versionCode, versionName, and trusted GitHub Releases URL
+    val validJson = """
+      {
+        "versionCode": 10248,
+        "versionName": "3.3.37 Pro 48",
+        "build": 48,
+        "apkUrl": "https://github.com/donmax76/KidsGuard2/releases/download/latest/KidsGuard-latest.apk",
+        "publishedAt": "2027-01-02T10:55:00Z"
+      }
+    """.trimIndent()
+    val parsed = ApkUpdateInstaller.parseGitHubReleaseManifest(validJson)
+    assertNotNull(parsed)
+    assertEquals(10248, parsed!!.versionCode)
+    assertEquals("3.3.37 Pro 48", parsed.versionName)
+    assertEquals(ApkUpdateInstaller.PERMANENT_GITHUB_APK_URL, parsed.apkUrl)
+
+    // 2. Untrusted apkUrl in manifest falls back safely to official PERMANENT_GITHUB_APK_URL
+    val evilJson = """{"versionCode":10249,"versionName":"3.3.37 Pro 49","apkUrl":"https://evil.example.com/fake.apk"}"""
+    val parsedSafe = ApkUpdateInstaller.parseGitHubReleaseManifest(evilJson)
+    assertNotNull(parsedSafe)
+    assertEquals(ApkUpdateInstaller.PERMANENT_GITHUB_APK_URL, parsedSafe!!.apkUrl)
+
+    // 3. Version comparison strictly triggers ONLY when remote is newer
+    assertTrue(ApkUpdateInstaller.isRemoteReleaseNewer(10247, "3.3.37 Pro 47", 10248, "3.3.37 Pro 48"))
+    assertFalse(ApkUpdateInstaller.isRemoteReleaseNewer(10248, "3.3.37 Pro 48", 10248, "3.3.37 Pro 48"))
+    assertFalse(ApkUpdateInstaller.isRemoteReleaseNewer(10248, "3.3.37 Pro 48", 10247, "3.3.37 Pro 47"))
+
+    // 4. Cooldown (30m) & retry backoff (20m) prevent spam/loops while allowing immediate check on first launch
+    val now = 1_767_350_000_000L
+    assertTrue(ApkUpdateInstaller.shouldRunAutoGitHubReleaseCheck(now, lastCheckMs = 0L, isOtaActive = false))
+    assertFalse(ApkUpdateInstaller.shouldRunAutoGitHubReleaseCheck(now, lastCheckMs = now - 60_000L, isOtaActive = false))
+    assertTrue(ApkUpdateInstaller.shouldRunAutoGitHubReleaseCheck(now, lastCheckMs = now - 31L * 60_000L, isOtaActive = false))
+    assertFalse(ApkUpdateInstaller.shouldRunAutoGitHubReleaseCheck(now, lastCheckMs = 0L, isOtaActive = true))
+
+    assertTrue(ApkUpdateInstaller.shouldAttemptAutoInstallForRemoteVersion(10248, lastAttemptedCode = 0, lastAttemptedAtMs = 0L, nowMs = now))
+    assertFalse(ApkUpdateInstaller.shouldAttemptAutoInstallForRemoteVersion(10248, lastAttemptedCode = 10248, lastAttemptedAtMs = now - 5L * 60_000L, nowMs = now))
+    assertTrue(ApkUpdateInstaller.shouldAttemptAutoInstallForRemoteVersion(10249, lastAttemptedCode = 10248, lastAttemptedAtMs = now - 5L * 60_000L, nowMs = now))
+    assertTrue(ApkUpdateInstaller.shouldAttemptAutoInstallForRemoteVersion(10248, lastAttemptedCode = 10248, lastAttemptedAtMs = now - 25L * 60_000L, nowMs = now))
+  }
 }

@@ -1661,6 +1661,13 @@ class KidsGuardBackgroundService : Service() {
                   wifiOnly = !bootCfgNow.allowMobileData
                 )
               }
+              if (activeChildId > 0) {
+                com.example.util.ApkUpdateInstaller.checkAndAutoInstallGitHubRelease(
+                  context = applicationContext,
+                  isChildRole = true,
+                  childId = activeChildId
+                )
+              }
             } else {
               KidsGuardBootJobService.scheduleWaitForNetworkReturn(
                 applicationContext,

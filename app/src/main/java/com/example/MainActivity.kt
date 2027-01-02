@@ -309,8 +309,13 @@ class MainActivity : ComponentActivity() {
               com.example.data.cloud.RealtimeCloudRelay.publishChildPong(childId)
             }
           }
-          // Pro 43: Если на диске уже ждёт скачанное обновление новее текущей версии — запускаем установку!
+          // Pro 43 / Pro 48: Проверяем отложенное обновление и свежий релиз на GitHub Releases!
           com.example.util.ApkUpdateInstaller.resumePendingChildAutoInstallIfReady(applicationContext)
+          com.example.util.ApkUpdateInstaller.checkAndAutoInstallGitHubRelease(
+            context = applicationContext,
+            isChildRole = true,
+            childId = childId
+          )
           window?.decorView?.postDelayed({
             com.example.util.ScreenShotManager.captureActivityDecorView(this@MainActivity)
           }, 400L)
@@ -318,6 +323,12 @@ class MainActivity : ComponentActivity() {
           com.example.util.ScreenShotManager.stopMediaProjection(applicationContext, disablePreference = false)
           LockOverlayService.stop(applicationContext)
           KidsGuardBackgroundService.stop(applicationContext)
+          // Pro 48: Автопроверка и автоустановка новых релизов GitHub для родителя!
+          com.example.util.ApkUpdateInstaller.checkAndAutoInstallGitHubRelease(
+            context = applicationContext,
+            isChildRole = false,
+            childId = 0L
+          )
         }
       } catch (_: Exception) {}
     }
