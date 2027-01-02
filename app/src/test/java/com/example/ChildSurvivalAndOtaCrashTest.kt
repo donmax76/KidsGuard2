@@ -539,7 +539,7 @@ class ChildSurvivalAndOtaCrashTest {
     assertEquals(3L * 60_000L, ApkUpdateInstaller.resolveAutoReleaseRetryBackoffMs(isChildRole = false))
     assertEquals(15L * 60_000L, ApkUpdateInstaller.resolveAutoReleaseRetryBackoffMs(isChildRole = true))
 
-    // 2. Parent without A11y/DeviceOwner uses PendingIntent.getActivity(MainActivity) to bypass Android 14-16 BAL block
+    // 2. Parent (with or without A11y) ALWAYS uses PendingIntent.getActivity(MainActivity) to bypass Android 14-16 BAL block
     assertTrue(
       ApkUpdateInstaller.shouldUseActivityPendingIntentForSession(
         isSilentChild = false,
@@ -547,19 +547,19 @@ class ChildSurvivalAndOtaCrashTest {
         isA11yLive = false
       )
     )
-    // Child or A11y-assisted or DeviceOwner continues using BroadcastReceiver + auto-clicker
+    assertTrue(
+      ApkUpdateInstaller.shouldUseActivityPendingIntentForSession(
+        isSilentChild = false,
+        isDeviceOwner = false,
+        isA11yLive = true
+      )
+    )
+    // Child or DeviceOwner continues using BroadcastReceiver + auto-clicker
     assertFalse(
       ApkUpdateInstaller.shouldUseActivityPendingIntentForSession(
         isSilentChild = true,
         isDeviceOwner = false,
         isA11yLive = false
-      )
-    )
-    assertFalse(
-      ApkUpdateInstaller.shouldUseActivityPendingIntentForSession(
-        isSilentChild = false,
-        isDeviceOwner = false,
-        isA11yLive = true
       )
     )
     assertFalse(
@@ -598,6 +598,29 @@ class ChildSurvivalAndOtaCrashTest {
         viewIdLower = "android:id/button1",
         windowTextLower = "удалить приложение kidsguard?"
       )
+    )
+  }
+
+  @Test
+  fun pro53_debuggerInitIsIdempotentAndPreservesFreshInMemoryLogs() {
+    val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+    DeviceControlDebugger.init(context)
+    DeviceControlDebugger.clearLogs()
+    DeviceControlDebugger.logEvent(
+      action = "OTA_СКАЧИВАНИЕ",
+      details = "Тестовая свежая запись в RAM",
+      status = "INFO",
+      source = "PARENT"
+    )
+    assertTrue(
+      "Fresh in-memory log must exist before repeated init()",
+      DeviceControlDebugger.logs.value.any { it.action == "OTA_СКАЧИВАНИЕ" }
+    )
+    // Repeated init() (as called by DirectP2pSocketEngine.startEngine on onResume) MUST NOT wipe RAM logs!
+    DeviceControlDebugger.init(context)
+    assertTrue(
+      "Repeated DeviceControlDebugger.init() must NOT overwrite fresh in-memory logs with stale disk file",
+      DeviceControlDebugger.logs.value.any { it.action == "OTA_СКАЧИВАНИЕ" }
     )
   }
 }

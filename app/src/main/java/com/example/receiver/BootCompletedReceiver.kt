@@ -47,10 +47,11 @@ class BootCompletedReceiver : BroadcastReceiver() {
       val statusName = decodePackageInstallerStatus(status)
 
       Log.i(TAG, "OTA PackageInstaller callback: sessionId=$sessionId, status=$status ($statusName), message='$statusMessage', otherPkg='$otherPkg'")
-      DeviceControlDebugger.logEvent(
+      DeviceControlDebugger.logEventImmediate(
         "OTA_INSTALL_STATUS",
         "Session #$sessionId -> $statusName ($status): $statusMessage",
-        if (status == PackageInstaller.STATUS_SUCCESS) "SUCCESS" else if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) "INFO" else "ERROR"
+        if (status == PackageInstaller.STATUS_SUCCESS) "SUCCESS" else if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) "INFO" else "ERROR",
+        "CHILD"
       )
 
       when (status) {
@@ -80,7 +81,7 @@ class BootCompletedReceiver : BroadcastReceiver() {
               Log.i(TAG, "Launched PackageInstaller STATUS_PENDING_USER_ACTION confirmation intent (viaA11y=$launchedViaA11y)")
             } catch (e: Exception) {
               Log.e(TAG, "Failed launching confirmIntent: ${e.message}", e)
-              DeviceControlDebugger.logEvent("OTA_CONFIRM_INTENT_ERROR", "Ошибка запуска окна подтверждения: ${e.message}", "ERROR")
+              DeviceControlDebugger.logEventImmediate("OTA_CONFIRM_INTENT_ERROR", "Ошибка запуска окна подтверждения: ${e.message}", "ERROR", "CHILD")
               ApkUpdateInstaller.launchActionViewFallback(appContext)
             }
           } else {

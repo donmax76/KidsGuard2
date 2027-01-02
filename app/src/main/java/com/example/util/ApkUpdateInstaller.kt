@@ -139,16 +139,17 @@ object ApkUpdateInstaller {
   }
 
   /**
-   * Pro 50: На Android 14–16 (Samsung One UI) BroadcastReceiver заблокирован системой (BAL)
-   * от вызова `startActivity(confirmIntent)` без AccessibilityService.
-   * Поэтому на родителе (когда нет A11y/DeviceOwner) коллбэк PackageInstaller доставляем
-   * напрямую в foreground `MainActivity` (`PendingIntent.getActivity`)!
+   * Pro 50 / Pro 53: На Android 14–16 (Samsung One UI) BroadcastReceiver и даже AccessibilityService без
+   * видимого оверлея могут быть заблокированы системой (BAL) от вызова `startActivity(confirmIntent)`.
+   * Поэтому на родителе (`!isSilentChild && !isDeviceOwner`) ВСЕГДА доставляем коллбэк PackageInstaller
+   * напрямую в foreground `MainActivity` (`PendingIntent.getActivity`), которая запускает установщик
+   * и сразу включает 45-секундный A11y-автокликер!
    */
   internal fun shouldUseActivityPendingIntentForSession(
     isSilentChild: Boolean,
     isDeviceOwner: Boolean,
     isA11yLive: Boolean
-  ): Boolean = !isSilentChild && !isDeviceOwner && !isA11yLive
+  ): Boolean = !isSilentChild && !isDeviceOwner
 
   private val _pendingForegroundConfirmIntent = kotlinx.coroutines.flow.MutableSharedFlow<Intent>(extraBufferCapacity = 2)
   val pendingForegroundConfirmIntent: kotlinx.coroutines.flow.SharedFlow<Intent> = _pendingForegroundConfirmIntent
@@ -374,7 +375,7 @@ object ApkUpdateInstaller {
   }
 
   @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-  private val scope = CoroutineScope(Dispatchers.IO.limitedParallelism(2) + SupervisorJob())
+  private val scope = CoroutineScope(Dispatchers.IO.limitedParallelism(3) + SupervisorJob())
 
   private val _updateProgress = MutableStateFlow<Int?>(null)
   val updateProgress: StateFlow<Int?> = _updateProgress.asStateFlow()
@@ -484,8 +485,7 @@ object ApkUpdateInstaller {
   @Volatile
   private var parentApkServerSocket: ServerSocket? = null
 
-  @Volatile
-  private var isParentApkServerRunning: Boolean = false
+  private val isParentApkServerRunning = java.util.concurrent.atomic.AtomicBoolean(false)
 
   fun normalizeVersion(ver: String?): String {
     if (ver.isNullOrBlank()) return ""
@@ -551,19 +551,18 @@ object ApkUpdateInstaller {
    * directly from the Parent's phone over Wi-Fi/Hotspot without any external server dependency.
    */
   fun startParentLanApkServer(context: Context) {
-    if (isParentApkServerRunning) return
-    isParentApkServerRunning = true
+    if (!isParentApkServerRunning.compareAndSet(false, true)) return
     val appCtx = context.applicationContext
-    scope.launch {
+    Thread({
       try {
         val server = ServerSocket()
         server.reuseAddress = true
         server.bind(InetSocketAddress(PARENT_APK_HTTP_PORT))
         parentApkServerSocket = server
         Log.d(TAG, "Parent P2P APK HTTP server started on port $PARENT_APK_HTTP_PORT")
-        while (isActive && !server.isClosed) {
+        while (!Thread.currentThread().isInterrupted && !server.isClosed) {
           val client = server.accept()
-          launch(Dispatchers.IO) {
+          scope.launch(Dispatchers.IO) {
             try {
               client.soTimeout = 30_000
               val reader = BufferedReader(InputStreamReader(client.getInputStream()))
@@ -602,8 +601,11 @@ object ApkUpdateInstaller {
         }
       } catch (e: Exception) {
         Log.d(TAG, "Parent APK HTTP server bind notice: ${e.message}")
-        isParentApkServerRunning = false
+        isParentApkServerRunning.set(false)
       }
+    }, "kg-parent-apk-http").apply {
+      isDaemon = true
+      start()
     }
   }
 
@@ -1132,11 +1134,12 @@ object ApkUpdateInstaller {
           )
         ).distinct()
 
-        DeviceControlDebugger.logEvent(
+        val otaRoleSrc = if (isSilentChildUpdate || dbRole == "CHILD") "CHILD" else "PARENT"
+        DeviceControlDebugger.logEventImmediate(
           "OTA_СКАЧИВАНИЕ",
           "Скачивание обновления по активному каналу (${DirectP2pSocketEngine.status.value.activeTransportLabel}): ${urlsToTry.joinToString(", ")}",
           "INFO",
-          "CHILD"
+          otaRoleSrc
         )
 
         var downloaded = false
@@ -1145,18 +1148,20 @@ object ApkUpdateInstaller {
             if (isValidApkArchive(context, apkFile)) {
               downloaded = true
               Log.i(TAG, "Successfully downloaded valid APK from $targetUrl (${apkFile.length()} bytes)")
-              DeviceControlDebugger.logEvent(
+              DeviceControlDebugger.logEventImmediate(
                 "OTA_DOWNLOAD_OK",
                 "APK скачан с $targetUrl (${apkFile.length() / 1024} КБ)",
-                "SUCCESS"
+                "SUCCESS",
+                otaRoleSrc
               )
               break
             } else {
               Log.w(TAG, "Downloaded file from $targetUrl failed APK archive validation")
-              DeviceControlDebugger.logEvent(
+              DeviceControlDebugger.logEventImmediate(
                 "OTA_INVALID_ARCHIVE",
                 "Файл с $targetUrl не прошёл проверку ZIP/PackageArchiveInfo",
-                "ERROR"
+                "ERROR",
+                otaRoleSrc
               )
               apkFile.delete()
             }
@@ -1167,7 +1172,7 @@ object ApkUpdateInstaller {
           clearOtaInstallWindow()
           _updateProgress.value = null
           _updateStatusText.value = "Не удалось скачать пакет обновления"
-          DeviceControlDebugger.logEvent("OTA_DOWNLOAD_FAIL", "Все зеркала недоступны: $urlsToTry", "ERROR")
+          DeviceControlDebugger.logEventImmediate("OTA_DOWNLOAD_FAIL", "Все зеркала недоступны: $urlsToTry", "ERROR", otaRoleSrc)
           if (!isSilentChildUpdate) {
             withContext(Dispatchers.Main) {
               Toast.makeText(
@@ -1748,19 +1753,23 @@ object ApkUpdateInstaller {
       session.commit(statusPendingIntent.intentSender)
       session = null // Prevent closing/abandoning in catch/finally after successful commit
 
-      Log.i(TAG, "Committed PackageInstaller.Session id=$sessionId (bytes=$totalWritten, isDeviceOwner=$isDeviceOwner, isSilentChild=$isSilentChild)")
-      DeviceControlDebugger.logEvent(
+      val sessionRoleSrc = if (isSilentChild) "CHILD" else "PARENT"
+      Log.i(TAG, "Committed PackageInstaller.Session id=$sessionId (bytes=$totalWritten, isDeviceOwner=$isDeviceOwner, isSilentChild=$isSilentChild, viaActivity=$useActivityCallback)")
+      DeviceControlDebugger.logEventImmediate(
         "OTA_SESSION_COMMIT",
-        "Сессия #$sessionId передана в PackageInstaller (размер=${totalWritten / 1024} КБ, DeviceOwner=$isDeviceOwner)",
-        "SUCCESS"
+        "Сессия #$sessionId передана в PackageInstaller (размер=${totalWritten / 1024} КБ, DeviceOwner=$isDeviceOwner, viaActivity=$useActivityCallback)",
+        "SUCCESS",
+        sessionRoleSrc
       )
       return
     } catch (e: Exception) {
+      val sessionRoleSrc = if (isSilentChild) "CHILD" else "PARENT"
       Log.e(TAG, "PackageInstaller.Session commit failed (sessionId=$sessionId): ${e.message}", e)
-      DeviceControlDebugger.logEvent(
+      DeviceControlDebugger.logEventImmediate(
         "OTA_SESSION_COMMIT_ERROR",
         "Ошибка commit сессии #$sessionId: ${e.javaClass.simpleName}: ${e.message}",
-        "ERROR"
+        "ERROR",
+        sessionRoleSrc
       )
       try {
         session?.abandon()

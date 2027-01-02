@@ -351,8 +351,17 @@ class MainActivity : ComponentActivity() {
   private fun handleSessionInstallerIntent(intent: Intent?) {
     if (intent == null) return
     val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, -999)
+    val sessionId = intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1)
+    val statusMessage = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: "no message"
     when (status) {
       PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+        com.example.util.ApkUpdateInstaller.markOtaInstallWindowActive()
+        com.example.util.DeviceControlDebugger.logEventImmediate(
+          "OTA_INSTALL_STATUS",
+          "MainActivity Session #$sessionId -> STATUS_PENDING_USER_ACTION (-1): запуск окна подтверждения",
+          "INFO",
+          "PARENT"
+        )
         val confirmIntent: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
           intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
         } else {
@@ -362,16 +371,39 @@ class MainActivity : ComponentActivity() {
         if (confirmIntent != null) {
           confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
           try {
+            com.example.service.KidsGuardAccessibilityService.instance?.let { a11y ->
+              a11y.prepareForSilentUpdate()
+              a11y.startOtaAutoClickWatcher(45_000L)
+            }
             startActivity(confirmIntent)
-          } catch (_: Exception) {}
+          } catch (e: Exception) {
+            com.example.util.DeviceControlDebugger.logEventImmediate(
+              "OTA_CONFIRM_INTENT_ERROR",
+              "MainActivity не смог открыть окно подтверждения: ${e.message}",
+              "ERROR",
+              "PARENT"
+            )
+          }
         }
       }
       PackageInstaller.STATUS_SUCCESS -> {
         com.example.util.ApkUpdateInstaller.markOtaInstallWindowActive(20_000L)
+        com.example.util.DeviceControlDebugger.logEventImmediate(
+          "OTA_INSTALL_STATUS",
+          "MainActivity Session #$sessionId -> STATUS_SUCCESS (0)",
+          "SUCCESS",
+          "PARENT"
+        )
       }
       -999 -> Unit
       else -> {
         com.example.util.ApkUpdateInstaller.clearOtaInstallWindow()
+        com.example.util.DeviceControlDebugger.logEventImmediate(
+          "OTA_INSTALL_STATUS",
+          "MainActivity Session #$sessionId -> ERROR ($status): $statusMessage",
+          "ERROR",
+          "PARENT"
+        )
       }
     }
   }

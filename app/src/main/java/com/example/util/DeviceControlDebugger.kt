@@ -116,9 +116,12 @@ object DeviceControlDebugger {
     }
   }
 
+  private val isInitialized = java.util.concurrent.atomic.AtomicBoolean(false)
+
   fun init(context: Context) {
     val ctx = context.applicationContext
     appContext = ctx
+    if (!isInitialized.compareAndSet(false, true)) return
     try {
       val sCtx = storageContext(ctx)
       val prefs = sCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)

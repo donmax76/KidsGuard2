@@ -4575,7 +4575,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
         if ((clickableCandidates.isNotEmpty() || clickableViewIds.isNotEmpty()) && (nowMs - lastOtaDiagLogMs) >= 4_000L) {
           lastOtaDiagLogMs = nowMs
           val roleSrc = if (isChildDeviceRole) "CHILD" else "PARENT"
-          DeviceControlDebugger.logEvent(
+          DeviceControlDebugger.logEventImmediate(
             "OTA_ОКНО_КНОПКИ",
             "Окно установщика ($pkgName): кнопки=${clickableCandidates.map { it.first }.distinct().take(6)} | ids=${clickableViewIds.map { it.first }.distinct().take(5)}",
             "INFO",
@@ -4611,7 +4611,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
         Log.d(TAG, "Auto-clicked OTA button ($clickedMethod, playProtect=$isPlayProtectDialog, pkg=$pkgName): '$chosenLabel'")
         val roleSrc = if (isChildDeviceRole) "CHILD" else "PARENT"
         if (isPlayProtectDialog) {
-          DeviceControlDebugger.logEvent(
+          DeviceControlDebugger.logEventImmediate(
             "OTA_PLAY_PROTECT_АВТОКЛИК",
             "Автоподтверждение Google Play Защиты ($clickedMethod): нажато «$chosenLabel»",
             "SUCCESS",
@@ -4619,7 +4619,7 @@ class KidsGuardAccessibilityService : AccessibilityService() {
           )
         } else if ((nowMs - lastOtaDiagLogMs) >= 1_800L) {
           lastOtaDiagLogMs = nowMs
-          DeviceControlDebugger.logEvent(
+          DeviceControlDebugger.logEventImmediate(
             "OTA_АВТОКЛИК",
             "Автонажатие в установщике ($pkgName, $clickedMethod): «$chosenLabel»",
             "SUCCESS",
