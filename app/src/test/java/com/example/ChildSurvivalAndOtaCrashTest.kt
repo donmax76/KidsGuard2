@@ -604,9 +604,9 @@ class ChildSurvivalAndOtaCrashTest {
   @Test
   fun pro53_debuggerInitIsIdempotentAndPreservesFreshInMemoryLogs() {
     val context = ApplicationProvider.getApplicationContext<android.content.Context>()
-    DeviceControlDebugger.init(context)
-    DeviceControlDebugger.clearLogs()
-    DeviceControlDebugger.logEvent(
+    com.example.util.DeviceControlDebugger.init(context)
+    com.example.util.DeviceControlDebugger.clearLogs()
+    com.example.util.DeviceControlDebugger.logEvent(
       action = "OTA_СКАЧИВАНИЕ",
       details = "Тестовая свежая запись в RAM",
       status = "INFO",
@@ -614,13 +614,13 @@ class ChildSurvivalAndOtaCrashTest {
     )
     assertTrue(
       "Fresh in-memory log must exist before repeated init()",
-      DeviceControlDebugger.logs.value.any { it.action == "OTA_СКАЧИВАНИЕ" }
+      com.example.util.DeviceControlDebugger.logs.value.any { it.action == "OTA_СКАЧИВАНИЕ" }
     )
     // Repeated init() (as called by DirectP2pSocketEngine.startEngine on onResume) MUST NOT wipe RAM logs!
-    DeviceControlDebugger.init(context)
+    com.example.util.DeviceControlDebugger.init(context)
     assertTrue(
       "Repeated DeviceControlDebugger.init() must NOT overwrite fresh in-memory logs with stale disk file",
-      DeviceControlDebugger.logs.value.any { it.action == "OTA_СКАЧИВАНИЕ" }
+      com.example.util.DeviceControlDebugger.logs.value.any { it.action == "OTA_СКАЧИВАНИЕ" }
     )
   }
 }
